@@ -25,7 +25,7 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 public class AskList {
     static final TreeMap<String, String> lines = new TreeMap<>();
     static void add(String kind, String thing, String where, String proof) {
-        if (kind.equals("movement rule")) proof = "^movement\\." + quote(thing) + "/"; // vanilla's own player says which of them it came by; the others stay unasked
+        if (kind.equals("movement rule")) proof = "^(movement|riding)\\." + quote(thing) + "/"; // vanilla's own player, on foot and riding, says which of them it came by; the others stay unasked
         lines.merge(kind + "\t" + thing + "\t" + where, proof, (a, b) -> a.isEmpty() ? b : b.isEmpty() || a.equals(b) ? a : a + "|" + b);
     }
     static void add(String kind, String thing, String where) { add(kind, thing, where, ""); }
@@ -45,10 +45,79 @@ public class AskList {
     }
 
     // ---- packets ----
+    /** What the sign_in family asks vanilla's login and cookie handlers. */
+    static final Set<String> SIGNING_IN = Set.of("handles login/hello",
+        "handles login/custom_query",
+        "handles login/cookie_request",
+        "handles login/login_compression",
+        "handles login/game_profile",
+        "handles login/login_disconnect",
+        "handles configuration/cookie_request",
+        "handles configuration/store_cookie",
+        "handles play/cookie_request",
+        "handles play/store_cookie",
+        "sends login/hello",
+        "sends login/key",
+        "sends login/cookie_response",
+        "sends login/custom_query_answer",
+        "sends login/login_acknowledged",
+        "sends configuration/client_information",
+        "sends configuration/custom_payload",
+        "sends configuration/cookie_response",
+        "sends play/cookie_response",
+        "sends handshake/intention");
+    /** What the sends family has the client's own senders say, to compare with vanilla's bytes. */
+    static final Set<String> SAID = Set.of("sends play/chat_command",
+        "sends play/client_command",
+        "sends play/command_suggestion",
+        "sends play/container_button_click",
+        "sends play/container_close",
+        "sends play/edit_book",
+        "sends play/interact",
+        "sends play/paddle_boat",
+        "sends play/pick_item",
+        "sends play/place_recipe",
+        "sends play/player_action",
+        "sends play/player_command",
+        "sends play/recipe_book_change_settings",
+        "sends play/rename_item",
+        "sends play/select_trade",
+        "sends play/set_beacon",
+        "sends play/set_carried_item",
+        "sends play/set_creative_mode_slot",
+        "sends play/sign_update",
+        "sends play/swing",
+        "sends play/use_item",
+        "sends play/use_item_on");
+    /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
+    static final Set<String> HANDLED = Set.of("handles play/change_difficulty",
+        "handles play/container_set_content",
+        "handles play/container_set_slot",
+        "handles play/game_event",
+        "handles play/initialize_border",
+        "handles play/player_abilities",
+        "handles play/set_action_bar_text",
+        "handles play/set_border_center",
+        "handles play/set_border_size",
+        "handles play/set_carried_item",
+        "handles play/set_chunk_cache_center",
+        "handles play/set_default_spawn_position",
+        "handles play/set_experience",
+        "handles play/set_health",
+        "handles play/set_simulation_distance",
+        "handles play/set_subtitle_text",
+        "handles play/set_time",
+        "handles play/set_title_text",
+        "handles play/set_titles_animation",
+        "handles play/tab_list");
     static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
         p.listPackets((type, n) -> {
             boolean in = type.flow() == PacketFlow.CLIENTBOUND;
             String proof = !in && phase.equals("play") ? "^multiplayer_wire_actions\\..*_" + Integer.toHexString(n) + "$" : "";
+            String told = (in ? "handles " : "sends ") + phase + "/" + type.id().getPath();
+            if (SAID.contains(told)) proof = "^sends\\." + told + ", ";
+            if (HANDLED.contains(told)) proof = "^handles\\." + told + ", ";
+            if (SIGNING_IN.contains(told)) proof = "^sign_in\\." + told + ", ";
             add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
         });
     }
@@ -143,13 +212,12 @@ public class AskList {
             String name = s.contents().name().getPath();
             if (used.containsKey(s) || s.contents().createTicker() != null) add("block picture", name, "assets/minecraft/textures/" + name + ".png", "^textures\\." + quote(name) + ", ");
         }
-        // What each level event sounds like is asked; what it throws up is not yet.
         for (Field f : net.minecraft.world.level.block.LevelEvent.class.getDeclaredFields()) {
             if (f.getType() != int.class) continue;
             int n = f.getInt(null);
             String at = "net/minecraft/client/renderer/LevelRenderer.levelEvent", name = f.getName().toLowerCase(Locale.ROOT) + " " + n;
             add("level event", name + ", heard", at, n == 2001 ? "^block-sounds\\..*/broken, " : n == 3008 ? "^block-sounds\\..*/brushed away, " : "^block-sounds\\.level event " + n + "/");
-            add("level event", name + ", seen", at);
+            add("level event", name + ", seen", at, "^level-events\\.level event " + n + " ");
         }
     }
 
@@ -223,6 +291,7 @@ public class AskList {
         lines.keySet().removeIf(k -> k.startsWith("sky renderer\t") && !k.matches("(?i).*(sky|star|cloud|rain|snow|weather|border|outline|breaking|global|levelevent).*"));
         String[][] sky = { { "renderSnowAndRain", "^weather\\." }, { "tickRain", "^rainfall\\." }, { "renderClouds", "^clouds\\." }, { "buildClouds", "^clouds\\." }, { "playJukeboxSong", "^block-sounds\\.level event 1010/" },
             { "renderSky", "^sky\\..*/(sky|sun|moon|sunrise|stars|where the stars are|below the horizon)$" }, { "createStars", "^sky\\..*/where the stars are$" }, { "drawStars", "^sky\\..*/where the stars are$" }, { "createLightSky", "^sky\\..*/sky$" }, { "createDarkSky", "^sky\\..*/below the horizon$" }, { "renderEndSky", "^sky\\..*the_end.*/sky$" },
+            { "renderHitOutline", "^overlays\\..*/outline$" }, { "renderShape", "^overlays\\..*/outline$" }, { "renderWorldBorder", "^overlays\\.the border, " }, { "levelEvent", "^level-events\\." }, { "shootParticles", "^level-events\\.level event (2000|2010) " },
             { "globalLevelEvent", "^block-sounds\\.level event (1023|1028|1038)/" } };
         for (String[] w : sky) add("sky renderer", "LevelRenderer." + w[0], "net/minecraft/client/renderer/LevelRenderer." + w[0], w[1]);
         // `PistonHeadRenderer` is asked among the pistons, not the block entities.
@@ -303,7 +372,12 @@ public class AskList {
         }
         pack("sounds.json");
         pack("sounds");
-        for (var r : RegistryDataLoader.WORLDGEN_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
+        var sent = new HashSet<Object>(); for (var r : RegistryDataLoader.SYNCHRONIZED_REGISTRIES) sent.add(r.key());
+        for (var r : RegistryDataLoader.WORLDGEN_REGISTRIES) {
+            String kind = r.key().location().getPath();
+            if (sent.contains(r.key())) add("data pack kind", kind, "net/minecraft/resources/RegistryDataLoader", "^registries\\." + quote(kind) + "/");
+            else add("data pack kind", kind, "net/minecraft/resources/RegistryDataLoader");
+        }
         for (var r : RegistryDataLoader.DIMENSION_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
         add("data pack kind", "tags", "net/minecraft/tags/TagLoader");
         add("data pack kind", "recipe", "net/minecraft/world/item/crafting/RecipeManager");

@@ -1,0 +1,69 @@
+namespace voxel_client
+
+/// Every asked block with a block entity, alone in the same level: the section's own quads and what `build_entity_meshes` adds.
+priv fn answer_block_entities(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let sky = q.byte(); let blk = q.byte()
+    let view_yaw = f32.from_bits(q.int().to_u32()); let view_pitch = f32.from_bits(q.int().to_u32())
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let key = SectionKey { cx: 0i32, sy: 4i32, cz: 0i32 }
+    let cases = q.int()
+    for _ in 0..cases {
+        let state = q.short().to_u16()
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = view_yaw; world.view_pitch_deg = view_pitch
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in 3i32..6i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        world.cam_z = -5_000.0f32 // whoever looks is far off: a spawner turns only near one
+        let held = air.clone()
+        held.set(8i64, 1i64, 8i64, state)
+        world.sections.insert(key, held)
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []
+        let ticks = 0
+        let steps = q.short()
+        let built = false
+        for _ in 0u32..steps {
+            let step = q.byte()
+            if step == 2u8 {
+                built = true
+                let puts = q.short()
+                for _ in 0u32..puts {
+                    let x = q.byte().to_i32() - 56; let y = q.byte().to_i32() + 1; let z = q.byte().to_i32() - 56
+                    let _ = world.set_block(x, y, z, q.short().to_u16())
+                }
+                continue
+            }
+            if step == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32); world.game_time += 1i64 }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let _ = apply_combat_play_packet(pid, q.raw.slice(q.at - len + body, q.at), 1, mut view, mut combat, mut chat, mut world)
+        }
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        write_drawn(mut out, m.solid, packer.pixels)
+        write_drawn(mut out, m.see_through, packer.pixels)
+        // What stands around it is asked with the blocks.
+        if built {
+            for _ in 0..3 { out.push_u32_le(0u32) }
+        } else if build_section_mesh_job(world.sections, key, false) is .Some(job) {
+            let own = mesh_section_job(job, reg)
+            write_drawn(mut out, own.opaque, packer.pixels)
+            write_drawn(mut out, own.cutout, packer.pixels)
+            write_drawn(mut out, own.translucent, packer.pixels)
+        } else {
+            for _ in 0..3 { out.push_u32_le(0u32) }
+        }
+    }
+}
+
+fn route_block_entities(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    write_tiles(mut out, packer)
+    write_models(mut out, reg)
+    answer_block_entities(mut q, mut out, reg, packer)
+    0u8
+}

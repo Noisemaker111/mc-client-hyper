@@ -1,0 +1,31 @@
+namespace voxel_client
+
+/// The clouds around an eye, with the shader and the frame they are drawn by.
+priv fn answer_clouds(mut q: Question, mut out: std.bytes.Bytes, packer: DynamicAtlasPacker) {
+    let shader = std.bytes.of_str(wgsl_voxel_shader())
+    out.push_u32_le(shader.len().to_u32())
+    out.push_bytes(shader)
+    let cases = q.int()
+    for _ in 0..cases {
+        let dim = q.byte()
+        let how = q.byte()
+        let x = f32.from_bits(q.int().to_u32())
+        let y = f32.from_bits(q.int().to_u32())
+        let z = f32.from_bits(q.int().to_u32())
+        let ticks = q.int()
+        let partial = f32.from_bits(q.int().to_u32())
+        let cam = Camera.from_angles(math.Vec3.new(x, y, z), 0.0f32, 0.0f32, 1280u32, 720u32)
+        let m = SkyMoment { dim, biome_kind: vanilla_biome_kind_for_wire_id(0i32), time_of_day: 6000i64, rain_level: 0.0f32, thunder_level: 0.0f32, chunks: 12u32, eye_block: 0u16, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false }
+        out.push_bytes(frame_uniforms(cam, m, frame_sky(cam, m), 0.0f32).view_of())
+        let mesh = if dim_has_clouds(dim) {
+            build_vanilla_clouds_mesh(packer.clouds_bitmap.view_of(), math.Vec3.new(x, y, z), CLOUD_HEIGHT, ((ticks % 102_400i32).to_f32() + partial) * CLOUD_DRIFT_A_TICK, how == 2u8)
+        } else { ChunkMesh.empty() }
+        out.push_u32_le((mesh.vertices.len() / 4u64).to_u32())
+        out.push_bytes(pack_vertices_bytes(mesh.vertices.view_of()).view_of())
+    }
+}
+
+fn route_clouds(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_clouds(mut q, mut out, packer)
+    0u8
+}

@@ -1,0 +1,64 @@
+namespace voxel_client
+
+/// What rain throws up and how it is heard, tick after tick, over ground of one block.
+priv fn answer_rainfall(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let cases = q.int()
+    for _ in 0..cases {
+        let bk = vanilla_biome_kind_for_wire_id(q.byte().to_i32())
+        let floor = q.short().to_u16()
+        let ground = q.int()
+        let x = f32.from_bits(q.int().to_u32())
+        let y = f32.from_bits(q.int().to_u32())
+        let z = f32.from_bits(q.int().to_u32())
+        let rain = f32.from_bits(q.int().to_u32())
+        let fancy = q.byte() == 1u8
+        let particles = q.byte()
+        let from = q.int()
+        let ticks = q.byte().to_i32()
+        let world = VoxelWorld.new()
+        let low = (ground - 32i32) / 16i32
+        let high = (ground + 48i32) / 16i32
+        let (mx, mz) = (std.f32.floor(x / 16.0f32).to_i32(), std.f32.floor(z / 16.0f32).to_i32())
+        for i in 0i32..9i32 {
+            let (cx, cz) = (mx + i % 3i32 - 1i32, mz + i / 3i32 - 1i32)
+            for sy in low..=high {
+                let c = Chunk.new_empty()
+                let top = ground - sy * 16i32
+                for cell in 0i64..256i64 { for h in 0i64..16i64 {
+                    if h < top.to_i64() - 1i64 { c.set(cell % 16i64, h, cell / 16i64, 1u16) }
+                    if h == top.to_i64() - 1i64 { c.set(cell % 16i64, h, cell / 16i64, floor) }
+                } }
+                for b in 0u64..64u64 { c.set_biome_quart(b % 4u64, b / 16u64, b / 4u64 % 4u64, bk) }
+                world.sections.insert(SectionKey { cx, sy, cz }, c)
+            }
+            let ys: Vec<i32> = Vec.new()
+            for sy in low..=high { ys.push(sy) }
+            world.column_ys.insert(ChunkColKey { cx, cz }, ys)
+        }
+        let sound_time = 0i32
+        for t in from..from + ticks {
+            let thrown: Vec<RainDrop> = Vec.new()
+            let heard = rain_tick(world, reg, math.Vec3.new(x, y, z), t, rain, fancy, particles, mut sound_time, mut thrown)
+            out.push_u32_le(thrown.len().to_u32())
+            for d in thrown {
+                out.push_byte(if d.smoke { 1u8 } else { 0u8 })
+                for v in [d.x, d.y, d.z] { out.push_u64_le(v.to_bits()) }
+            }
+            match heard {
+                .Some(h) => {
+                    out.push_byte(1u8)
+                    out.push_byte(if h.above { 1u8 } else { 0u8 })
+                    for v in [h.x, h.y, h.z] { out.push_u64_le(v.to_bits()) }
+                    out.push_u32_le(h.volume.to_bits())
+                    out.push_u32_le(h.pitch.to_bits())
+                }
+                .None => out.push_byte(0u8)
+            }
+        }
+    }
+}
+
+fn route_rainfall(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_rainfall(mut q, mut out, reg)
+    0u8
+}

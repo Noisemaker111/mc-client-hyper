@@ -1,0 +1,38 @@
+namespace voxel_client
+
+/// Light after blocks change: `VoxelWorld.set_block` for each, then `VoxelWorld.run_light_checks`, and `VoxelWorld.get_light`
+/// of every cell of the asked box. The world starts as air over eight blocks of stone.
+priv fn answer_light(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let world = VoxelWorld.new()
+    let steps = q.int()
+    for _ in 0..steps {
+        if q.byte() == 1u8 {
+            world = VoxelWorld.new()
+            for cx in 0i32..3i32 { for cz in 0i32..3i32 {
+                for sy in 0i32..4i32 {
+                    let c = Chunk.new_empty()
+                    if sy == 0i32 { for y in 0i64..8i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { c.set(x, y, z, STATE_STONE); c.set_sky_light(x, y, z, 0u8) } } } }
+                    world.sections.insert(SectionKey { cx, sy, cz }, move c)
+                }
+                world.column_ys.insert(ChunkColKey { cx, cz }, [0i32, 1i32, 2i32, 3i32])
+            } }
+        }
+        let puts = q.short()
+        for _ in 0u32..puts {
+            let x = q.byte().to_i32(); let y = q.byte().to_i32(); let z = q.byte().to_i32()
+            let _ = world.set_block(x, y, z, q.short().to_u16())
+        }
+        world.run_light_checks(reg)
+        let x0 = q.byte().to_i32(); let y0 = q.byte().to_i32(); let z0 = q.byte().to_i32()
+        let wide = q.byte().to_i32(); let high = q.byte().to_i32(); let deep = q.byte().to_i32()
+        for y in y0..y0 + high { for z in z0..z0 + deep { for x in x0..x0 + wide {
+            let (sky, block) = world.get_light(x, y, z)
+            out.push_byte((sky << 4u8) | block)
+        } } }
+    }
+}
+
+fn route_light(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_light(mut q, mut out, reg)
+    0u8
+}

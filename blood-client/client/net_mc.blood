@@ -191,6 +191,10 @@ pub linear struct McClientConn {
     /// The server says the game is won, and waits for a respawn request.
     pub won: bool = false
     pub health: f32
+    /// The hand a use is being held in: 1 main, 2 off, 0 neither.
+    pub using_hand: u8 = 0u8
+    /// The hotbar slot the main hand was on when it began.
+    pub using_hotbar: u32 = 0u32
     pub food: i32
     pub saturation: f32
     pub armor: i32
@@ -221,6 +225,7 @@ pub linear struct McClientConn {
     pub dimension: u8
     pub respawn_count: u64
     pub container: ContainerScreenState
+    pub slot_components: SlotComponents = SlotComponents {}
     pub boss_bar: BossBarState
     pub scoreboard: Scoreboard
     pub mob_effects: MobEffectsState
@@ -725,6 +730,7 @@ priv fn chat_color_name_to_section(name: str) -> str {
     if name == "light_purple" { return "§d" }
     if name == "yellow" { return "§e" }
     if name == "white" { return "§f" }
+    if name.starts_with("#") && name.len() == 7u64 { return "§${name}" }
     ""
 }
 
@@ -1151,12 +1157,21 @@ pub fn apply_set_entity_data_packet(
     let crystal_bz = 0
     let crystal_sb_seen = false
     let crystal_sb = true
+    let display = is_display(etype)
+    let before = if display && world.displays.lookup(eid) is .Some(kept) { kept } else { DisplayLook {} }
+    let after = before
+    let delta: Option<i32> = .None
 
     while cur < payload.len() {
         let idx = payload[cur]
         cur += 1u64
         if idx == 0xffu8 { break }
         let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
+        if display && read_display_entry(mut after, mut delta, etype, idx, ser, payload, p1) is .Some(next) {
+            cur = next
+            applied = true
+            continue
+        }
         // `Entity.DATA_SILENT`, and `Guardian.DATA_ID_ATTACK_TARGET`: who its beam is on, or nobody (0).
         if idx == 4u8 && ser == 8 && p1 < payload.len() {
             if payload[p1] != 0u8 { world.silent.insert(eid) } else { let _ = world.silent.remove(eid) }
@@ -1278,6 +1293,16 @@ pub fn apply_set_entity_data_packet(
                 applied = true
             }
             cur = after
+            continue
+        }
+        if !is_self && etype == ENTITY_TYPE_PLAYER && idx == 18u8 && ser == 0 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.lefty = payload[p1] == 0u8
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
             continue
         }
         // `LivingEntity.DATA_ARROW_COUNT_ID` (12) and `DATA_STINGER_COUNT_ID` (13).
@@ -1930,12 +1955,6 @@ pub fn apply_set_entity_data_packet(
             cur = p2
             continue
         }
-        if etype == ENTITY_TYPE_TEXT_DISPLAY && idx == 15u8 && ser == 0 && p1 < payload.len() {
-            // `Display.DATA_BILLBOARD_RENDER_CONSTRAINTS_ID`: fixed, vertical, horizontal, center.
-            world.set_entity_variant(eid, payload[p1] & 3u8)
-            cur = p1 + 1u64
-            continue
-        }
         if etype == ENTITY_TYPE_TEXT_DISPLAY && idx == 23u8 && ser == 5 {
             let .Ok((text, p2)) = try extract_network_nbt_text(payload, p1) else { break }
             world.entity_texts.insert(eid, text)
@@ -2063,6 +2082,11 @@ pub fn apply_set_entity_data_packet(
 
         let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
         cur = next_c
+    }
+    if display {
+        let age = if world.entities.lookup(eid) is .Some(e) { e.age.to_i32() } else { 0 }
+        world.displays.insert(eid, DisplayLook.told(before, after, delta, age))
+        world.entities_dirty = true
     }
 
     if etype == ENTITY_TYPE_END_CRYSTAL && (crystal_beam_seen || crystal_sb_seen) {
@@ -2317,18 +2341,25 @@ pub fn decode_open_screen_packet(payload: [u8]) -> (u8, i32, str) fails { NetErr
 pub fn decode_container_set_content_packet(
     payload: [u8],
 ) -> (u8, i32, Vec<ContainerSlotItem>, ContainerSlotItem) fails { NetError } {
+    let pool = SlotComponents { remember: false }
+    inventory_content(mut pool, payload)?
+}
+
+fn inventory_content(mut pool: SlotComponents,
+    payload: [u8],
+) -> (u8, i32, Vec<ContainerSlotItem>, ContainerSlotItem) fails { NetError } {
     let (wid, p1) = mc_read_u8(payload, 0u64)?
     let (state_id, p2) = mc_read_varint(payload, p1)?
     let (cnt, cur) = mc_read_varint(payload, p2)?
     if cnt < 0 || cnt > 256 { fail .InvalidLength }
     let slots: Vec<ContainerSlotItem> = Vec.with_capacity(cnt.to_u64())
     for _ in 0u64..cnt.to_u64() {
-        let (st, np) = mc_read_wire_slot_1211(payload, cur)?
+        let (st, np) = pool.read(payload, cur)?
         slots.push(st)
         cur = np
     }
     let carried = if cur < payload.len() {
-        let (c_st, _end) = mc_read_wire_slot_1211(payload, cur)?
+        let (c_st, _end) = pool.read(payload, cur)?
         c_st
     } else {
         ContainerSlotItem.empty()
@@ -2340,10 +2371,17 @@ pub fn decode_container_set_content_packet(
 pub fn decode_container_set_slot_packet(
     payload: [u8],
 ) -> (u8, i32, i16, ContainerSlotItem) fails { NetError } {
+    let pool = SlotComponents { remember: false }
+    inventory_slot(mut pool, payload)?
+}
+
+fn inventory_slot(mut pool: SlotComponents,
+    payload: [u8],
+) -> (u8, i32, i16, ContainerSlotItem) fails { NetError } {
     let (wid, p1) = mc_read_u8(payload, 0u64)?
     let (state_id, p2) = mc_read_varint(payload, p1)?
     let (slot_idx, p3) = mc_read_i16_be(payload, p2)?
-    let (item, _p4) = mc_read_wire_slot_1211(payload, p3)?
+    let (item, _p4) = pool.read(payload, p3)?
     (wid, state_id, slot_idx, item)
 }
 
@@ -3103,7 +3141,10 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (qpitch, p7) = mc_read_u8(payload, p6)?
         let (qyaw, p8) = mc_read_u8(payload, p7)?
         let (qhead, _p9) = mc_read_u8(payload, p8)?
-        if etype == ENTITY_TYPE_FISHING_BOBBER && (try mc_read_varint(payload, p8 + 1u64)) is .Ok((owner, _)) && owner == self_entity_id { world.own_bobber = eid }
+        if etype == ENTITY_TYPE_FISHING_BOBBER && (try mc_read_varint(payload, p8 + 1u64)) is .Ok((owner, _)) {
+            world.hooks.insert(eid, owner)
+            if owner == self_entity_id { world.own_bobber = eid }
+        }
         if eid != self_entity_id {
             // `DefaultPlayerSkin.get`: `floorMod(UUID.hashCode(), 18)`.
             let (hi, _) = mc_read_u64_be(payload, p1)?
@@ -3790,15 +3831,7 @@ pub fn build_container_click_payload(
     mode: i32,
     carried: ContainerSlotItem,
 ) -> Vec<u8> {
-    let p = std.bytes.Bytes.with_capacity(24u64)
-    p.push_byte(window_id)
-    mc_write_varint(mut p, state_id)
-    p.push_u16_be(slot_idx.to_u16())
-    p.push_byte(button)
-    mc_write_varint(mut p, mode)
-    mc_write_varint(mut p, 0) // 0 client-predicted changed slots (authoritative server resyncs)
-    mc_write_wire_slot_1211(mut p, carried)
-    std.bytes.Bytes.into_vec(move p)
+    click_payload(window_id, state_id, slot_idx, button, mode, carried, SlotComponents {}, [], [])
 }
 
 /// Builds a Play C2S `ChatMessage` (`0x06`, protocol 767 unsigned chat message) payload.
@@ -3902,7 +3935,8 @@ pub fn McClientConn.send_container_click(
     mode: i32,
 ) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
-    let p = build_container_click_payload(window_id, state_id, slot_idx, button, mode, conn.container.carried)
+    if window_id != conn.container.window_id { return false }
+    let p = predicted_click_packet(mut conn.container, conn.slot_components, window_id, state_id, slot_idx, button, mode, conn.game_mode == 1u8)
     queue_packet(mut conn.tx, C2S_CONTAINER_CLICK, p.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
 }
@@ -4119,7 +4153,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             }
         }
     } else if packet_id == S2C_CONTAINER_SET_CONTENT {
-        if (try decode_container_set_content_packet(raw)) is .Ok((wid, st_id, slots, carried)) {
+        conn.slot_components.reclaim(conn.container)
+        if (try inventory_content(mut conn.slot_components, raw)) is .Ok((wid, st_id, slots, carried)) {
             conn.container.apply_set_content(wid, st_id, slots.view_of(), carried)
             if wid == 0u8 { conn.container.has_server_inventory = true }
             conn.container.apply_content_books(wid, raw)
@@ -4127,7 +4162,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     } else if packet_id == S2C_CONTAINER_SET_DATA {
         if (try decode_container_set_data_packet(raw)) is .Ok((wid, prop, val)) { conn.container.apply_set_data(wid, prop, val) }
     } else if packet_id == S2C_CONTAINER_SET_SLOT {
-        if (try decode_container_set_slot_packet(raw)) is .Ok((wid, st_id, sidx, item)) { conn.container.apply_set_slot(wid, st_id, sidx, item); conn.container.apply_slot_book(wid, sidx, raw) }
+        conn.slot_components.reclaim(conn.container)
+        if (try inventory_slot(mut conn.slot_components, raw)) is .Ok((wid, st_id, sidx, item)) { conn.container.apply_set_slot(wid, st_id, sidx, item); conn.container.apply_slot_book(wid, sidx, raw) }
     } else if packet_id == S2C_SET_TIME {
         if (try decode_set_time_packet(raw)) is .Ok((wage, tod)) {
             conn.world_age = wage
@@ -4288,6 +4324,12 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let (fcx, fcz) = decode_forget_chunk_packet(raw)
         let _ = world.unload_chunk(fcx, fcz)
     } else if apply_combat_play_packet(packet_id, raw, conn.entity_id, mut conn.view_distance, mut conn.combat, mut conn.chat_messages, mut world) {
+        // `EntityEvent.USE_ITEM_COMPLETE` for this player: what was held in use is used up now.
+        if packet_id == S2C_ENTITY_EVENT && raw.len() >= 5u64 && raw[4u64] == 9u8 && conn.using_hand != 0u8 && (try mc_read_i32_be(raw, 0u64)) is .Ok((eid, _)) && eid == conn.entity_id {
+            let slot: u64 = if conn.using_hand == 1u8 { 36u64 + (conn.using_hotbar % 9u32).to_u64() } else { 45u64 }
+            predict_finish_use(mut conn.container, slot, conn.game_mode == 1u8)
+            conn.using_hand = 0u8
+        }
     } else if packet_id == S2C_PLAYER_INFO_UPDATE {
         let _ = try apply_player_listing_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world, mut conn.player_status_by_uuid)
     } else if packet_id == S2C_PLAYER_INFO_REMOVE {

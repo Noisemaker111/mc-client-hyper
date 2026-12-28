@@ -523,6 +523,26 @@ pub fn chat_formatting_rgb(code: u8) -> Option<(f32, f32, f32)> {
     ))
 }
 
+/// The colour a `§` code at `at` (the byte after the sign) stands for, and where the text goes on: a letter code,
+/// or `#rrggbb` for a colour with no letter.
+/// @derived net/minecraft/network/chat/TextColor.parseColor
+pub fn format_code(raw: [u8], at: u64) -> (Option<u32>, u64) {
+    if raw[at] == 35u8 && at + 7u64 <= raw.len() {
+        let rgb = 0u32
+        for i in at + 1u64..at + 7u64 {
+            let c = raw[i]
+            let digit = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { 0u8 }
+            rgb = rgb * 16u32 + digit.to_u32()
+        }
+        return (.Some(rgb), at + 7u64)
+    }
+    if chat_formatting_rgb(raw[at]) is .Some((r, g, b)) {
+        let rgb = ((r * 255.0f32 + 0.5f32).to_i32() << 16) | ((g * 255.0f32 + 0.5f32).to_i32() << 8) | (b * 255.0f32 + 0.5f32).to_i32()
+        return (.Some(rgb.to_u32()), at + 1u64)
+    }
+    (.None, at)
+}
+
 pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
     let raw: [u8] = text
     let total_px: u32 = 0u32
@@ -531,9 +551,15 @@ pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
     while i < raw.len() {
         if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
             let code = raw[i + 2u64]
+            let (colour, past_colour) = format_code(raw, i + 2u64)
+            if colour is .Some(_) {
+                bold = false
+                i = past_colour
+                continue
+            }
             if code == 108u8 {
                 bold = true
-            } else if code == 114u8 || chat_formatting_rgb(code) is .Some(_) {
+            } else if code == 114u8 {
                 bold = false
             }
             // The whole letter after the sign is the code, however many bytes it is.
@@ -592,6 +618,13 @@ pub fn push_mc_text(
     while i < raw.len() {
         if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
             let code = raw[i + 2u64]
+            let (colour, past_colour) = format_code(raw, i + 2u64)
+            if colour is .Some(rgb) {
+                cr = ((rgb >> 16u32) & 255u32).to_f32() / 255.0f32; cg = ((rgb >> 8u32) & 255u32).to_f32() / 255.0f32; cb = (rgb & 255u32).to_f32() / 255.0f32
+                bold = false; italic = false; underlined = false; struck = false
+                i = past_colour
+                continue
+            }
             if code == 108u8 { // 'l' bold
                 bold = true
             } else if code == 109u8 { // 'm' strikethrough
@@ -602,8 +635,6 @@ pub fn push_mc_text(
                 italic = true
             } else if code == 114u8 { // 'r' reset
                 cr = r; cg = g; cb = b; bold = false; italic = false; underlined = false; struck = false
-            } else if chat_formatting_rgb(code) is .Some((nr, ng, nb)) {
-                cr = nr; cg = ng; cb = nb; bold = false; italic = false; underlined = false; struck = false
             }
             // The whole letter after the sign is the code, however many bytes it is.
             let (_, past) = letter_at(raw, i + 2u64)

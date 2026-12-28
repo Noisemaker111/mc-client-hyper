@@ -1,0 +1,36 @@
+namespace voxel_client
+
+test "a split and merge keep the component limit and update the visible hotbar" {
+    let c = ContainerScreenState.new()
+    c.open_server_window(1u8, 2, "Chest")
+    c.open_slots[54] = ContainerSlotItem { item_id: 1, count: 7, max_stack: 8, damage: 3 }
+    c.open_slots[0] = ContainerSlotItem { item_id: 1, count: 6, max_stack: 8, damage: 3 }
+    predict_container_slot_click(mut c, 54, 1u8, 0)
+    assert c.player_slots[36].count == 3 && c.carried.count == 4
+    predict_container_slot_click(mut c, 0, 0u8, 0)
+    assert c.open_slots[0].count == 8 && c.carried.count == 2 && c.carried.damage == 3
+    c.apply_set_slot(1u8, 2, 54i16, ContainerSlotItem.empty())
+    assert c.player_slots[36].is_empty()
+}
+
+test "a click sends the changed slot and cursor with their original component bytes" {
+    let c = ContainerScreenState.new()
+    let pool = SlotComponents {}
+    // Stack of seven with custom model data 172. The renderer does not store that component.
+    let raw: Vec<u8> = [0u8, 1u8, 0u8, 9u8, 7u8, 1u8, 1u8, 0u8, 13u8, 172u8, 1u8]
+    let .Ok((wid, state, slot, stack)) = try inventory_slot(mut pool, raw.view_of()) else { assert false; return }
+    c.apply_set_slot(wid, state, slot, stack)
+    let sent = predicted_click_packet(mut c, pool, wid, state, slot, 1u8, 0, false)
+    let want: Vec<u8> = [
+        0u8, 1u8, 0u8, 9u8, 1u8, 0u8,
+        1u8, 0u8, 9u8, 3u8, 1u8, 1u8, 0u8, 13u8, 172u8, 1u8,
+        4u8, 1u8, 1u8, 0u8, 13u8, 172u8, 1u8,
+    ]
+    assert sent == want
+    pool.reclaim(c)
+    raw[9] = 173u8
+    let .Ok((_, _, _, other)) = try inventory_slot(mut pool, raw.view_of()) else { assert false; return }
+    c.player_slots[10] = other
+    predict_container_slot_click(mut c, 10, 0u8, 0)
+    assert c.carried.count == 7 && c.player_slots[10].count == 4
+}

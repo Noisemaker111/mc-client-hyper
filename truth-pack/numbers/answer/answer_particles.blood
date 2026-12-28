@@ -1,0 +1,139 @@
+namespace voxel_client
+
+/// Every live quad of the engine, as the game uploads it.
+priv fn look_at_particles(engine: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, cam: Camera, mut all: std.bytes.Bytes) {
+    let (r, u) = (cam.right(), cam.up())
+    let quads = std.bytes.Bytes.with_capacity(65_536u64)
+    let _ = engine.render(world, reg.particle_art, (r.x, r.y, r.z), (u.x, u.y, u.z), 1.0f32, mut quads)
+    all.push_bytes(quads.view_of())
+}
+
+/// One tick of a block case: the block beside the viewer is hit as often as `ClientLevel.animateTick` would hit it
+/// (one in 4,096 of its 667 near tries, one in 32,768 of its 667 far ones), with its block entity's tick.
+priv fn step_particles(mut engine: ParticleEngine, mut luck: ParticleRandom, world: VoxelWorld, reg: BakedRegistry, kind: u8) {
+    if kind == 3u8 {
+        engine.animate_tick(world, reg, 8, 65, 8)
+    } else {
+        for _ in 0u32..667u32 {
+            if luck.below(4_096u32) == 0 { engine.animate_block(world, reg, 8, 65, 8) }
+            if luck.below(32_768u32) == 0 { engine.animate_block(world, reg, 8, 65, 8) }
+        }
+        engine.tick_block_entity(world, reg, 8, 65, 8)
+    }
+    engine.tick(world, reg)
+}
+
+/// How many particles say where they go and how they look, whatever the luck.
+priv const ENOUGH_PARTICLES: u64 = 6_000u64
+
+/// What is in the air for each asked block, packet, broken block and biome, at each asked tick; a case without ticks is
+/// run for 400 ticks and then looked at every few ticks, and one with ticks is done over and over. Both go on until enough
+/// is seen, as `AskParticles.run` does. The scorer runs the particle shader on it.
+pub fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let shader = std.bytes.of_str(wgsl_engine_particle_shader())
+    out.push_u32_le(shader.len().to_u32())
+    out.push_bytes(shader)
+    out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
+    out.push_bytes(packer.pixels.view_of())
+    let (ex, ey, ez) = (8.5f32, 66.5f32, 12.5f32)
+    let cam = Camera.from_angles(math.Vec3.new(ex, ey, ez), 3.14159265f32, 0.0f32, 1280u32, 720u32)
+    let noon = SkyMoment { dim: DIM_OVERWORLD, biome_kind: BIOME_PLAINS, time_of_day: 6_000i64, rain_level: 0.0f32, thunder_level: 0.0f32, chunks: 12u32, eye_block: 0u16, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false }
+    out.push_bytes(frame_uniforms(cam, noon, frame_sky(cam, noon), 0.0f32).view_of())
+    let cases = q.int()
+    for n in 0..cases {
+        let kind = q.byte()
+        let biome = q.byte()
+        let block = q.short().to_u16()
+        let under = q.short().to_u16()
+        let everywhere = q.short().to_u16()
+        let len = q.short().to_u64()
+        q.at += len
+        let packet = q.raw.slice(q.at - len, q.at)
+        let ticks: Vec<u32> = Vec.new()
+        for _ in 0u8..q.byte() { ticks.push(q.short()) }
+
+        let world = VoxelWorld.new()
+        if kind == 3u8 {
+            let bk = vanilla_biome_kind_for_wire_id(biome.to_i32())
+            for i in 0i32..81i32 {
+                let (cx, cz) = (i % 9i32 - 4i32, i / 9i32 - 4i32)
+                for level in 0i32..6i32 {
+                    let sy = level + 1i32
+                    let c = Chunk.new_empty()
+                    if everywhere != 0u16 {
+                        for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { c.set(x, y, z, everywhere) } } }
+                    }
+                    for y in 0u64..4u64 { for z in 0u64..4u64 { for x in 0u64..4u64 { c.set_biome_quart(x, y, z, bk) } } }
+                    world.sections.insert(SectionKey { cx, sy, cz }, c)
+                }
+                world.column_ys.insert(ChunkColKey { cx, cz }, [1i32, 2i32, 3i32, 4i32, 5i32, 6i32])
+            }
+            if everywhere == 0u16 { world.dimension = DIM_NETHER }
+        } else if kind == 0u8 || kind == 4u8 {
+            let _ = world.set_block(8, 65, 8, block)
+            if under != 0u16 { let _ = world.set_block(8, 64, 8, under) }
+        }
+
+        let engine = ParticleEngine.new(n.to_u64() + 1u64)
+        engine.set_eye(8.5, 66.5, 12.5)
+        let luck = ParticleRandom { seed: n.to_u64() + 1_000u64 }
+        let all = std.bytes.Bytes.new()
+        if ticks.len() == 0u64 {
+            for _ in 0u32..400u32 { step_particles(mut engine, mut luck, world, reg, kind) }
+            let runs: u32 = if kind == 3u8 { 400u32 } else { 8_000u32 }
+            let every: u32 = if kind == 3u8 { 40u32 } else { 10u32 }
+            let moments: u32 = 0u32
+            let t: u32 = 0u32
+            while t < runs || (t < 240_000u32 && all.len() > 0u64 && all.len() < ENOUGH_PARTICLES * 80u64) {
+                step_particles(mut engine, mut luck, world, reg, kind)
+                if t % every == 0u32 { look_at_particles(engine, world, reg, cam, mut all); moments += 1u32 }
+                t += 1u32
+            }
+            out.push_u32_le(1u32)
+            out.push_u32_le(moments)
+            out.push_u32_le(all.len().to_u32() / 80u32)
+            out.push_bytes(std.bytes.Bytes.into_vec(move all).view_of())
+        } else {
+            let seen: Vec<Vec<u8>> = Vec.new()
+            for _ in 0u64..ticks.len() { seen.push(Vec.new()) }
+            let tries: u32 = 0u32
+            let more = true
+            while tries < 60u32 || (tries < 1_000u32 && more) {
+                tries += 1u32
+                engine.clear()
+                if kind == 1u8 { engine.add_packet(packet.slice(1u64, packet.len()), world, reg) } // after the packet's number
+                if kind == 4u8 {
+                    let told = Question { raw: packet.clone(), at: 0u64 }
+                    engine.level_event(world, reg, LevelEvent { kind: told.int(), x: 8, y: 65, z: 8, data: told.int() })
+                }
+                if kind == 2u8 { engine.destroy_block(world, reg, 8, 65, 8, block) }
+                let i: u64 = 0u64
+                let t: u32 = 1u32
+                while i < ticks.len() {
+                    engine.tick(world, reg)
+                    if t == ticks[i] {
+                        let now = std.bytes.Bytes.new()
+                        look_at_particles(engine, world, reg, cam, mut now)
+                        let bytes = now.view_of()
+                        for k in 0u64..bytes.len() { seen[i].push(bytes[k]) }
+                        i += 1u64
+                    }
+                    t += 1u32
+                }
+                more = false
+                for k in 0u64..ticks.len() { if seen[k].len() > 0u64 && seen[k].len() < ENOUGH_PARTICLES * 80u64 { more = true } }
+            }
+            out.push_u32_le(ticks.len().to_u32())
+            for i in 0u64..ticks.len() {
+                out.push_u32_le(tries)
+                out.push_u32_le(seen[i].len().to_u32() / 80u32)
+                out.push_bytes(seen[i].view_of())
+            }
+        }
+    }
+}
+
+fn route_particles(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_particles(mut q, mut out, reg, packer)
+    0u8
+}

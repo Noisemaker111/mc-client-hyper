@@ -150,6 +150,7 @@ final class Packed {
             System.out.println(kind + ": " + before.size() + " held, " + changed.size() + " touched");
         }
         AskEntities.write(Path.of(args[0], "packs.asked.gz"), asks); AskEntities.write(Path.of(args[0], "packs.said.gz"), says);
+        Sent.ask(Path.of(args[0]));
         System.exit(0);
     }
 
@@ -175,4 +176,59 @@ final class Packed {
         return out;
     }
     static byte[] sum(byte[] b) throws Exception { return java.nio.ByteBuffer.allocate(12).putInt(b.length).put(java.security.MessageDigest.getInstance("SHA-1").digest(b), 0, 8).array(); }
+}
+
+/** What data packs made, as a server sends it to whoever joins, and what the game then holds of it: every kind, in order, with its value written out as its own codec writes it. */
+final class Sent {
+    static void ask(Path to) throws Exception {
+        var data = new MultiPackResourceManager(PackType.SERVER_DATA, List.of(ServerPacksSource.createVanillaPackSource()));
+        var layers = net.minecraft.server.RegistryLayer.createRegistryAccess();
+        var before = layers.getAccessForLoading(net.minecraft.server.RegistryLayer.WORLDGEN);
+        var server = layers.replaceFrom(net.minecraft.server.RegistryLayer.WORLDGEN, RegistryDataLoader.load(data, before, RegistryDataLoader.WORLDGEN_REGISTRIES)).compositeAccess();
+        var asks = new ByteArrayOutputStream(); var asked = new DataOutputStream(asks);
+        var says = new ByteArrayOutputStream(); var said = new DataOutputStream(says);
+        // Known to share no packs, as this client says it does, a server sends every value whole.
+        var plain = new LinkedHashMap<ResourceKey<? extends Registry<?>>, List<RegistrySynchronization.PackedRegistryEntry>>();
+        RegistrySynchronization.packRegistries(server.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE), server, Set.of(), plain::put);
+        // Then another server, with a thing of its own in every kind and all of it the other way round.
+        var other = new LinkedHashMap<ResourceKey<? extends Registry<?>>, List<RegistrySynchronization.PackedRegistryEntry>>();
+        plain.forEach((kind, all) -> {
+            var turned = new ArrayList<>(all); Collections.reverse(turned);
+            turned.add(1, new RegistrySynchronization.PackedRegistryEntry(ResourceLocation.fromNamespaceAndPath("of_a_pack", "added"), all.get(0).data()));
+            other.put(kind, turned);
+        });
+        var servers = List.of(plain, other);
+        asked.writeByte(servers.size()); said.writeByte(servers.size());
+        for (var sent : servers) {
+            asked.writeByte(sent.size()); said.writeByte(sent.size());
+            for (var e : sent.entrySet()) {
+                var b = Unpooled.buffer();
+                net.minecraft.network.protocol.configuration.ClientboundRegistryDataPacket.STREAM_CODEC.encode(new net.minecraft.network.FriendlyByteBuf(b), new net.minecraft.network.protocol.configuration.ClientboundRegistryDataPacket(e.getKey(), e.getValue()));
+                asked.writeUTF(e.getKey().location().getPath()); asked.writeInt(b.readableBytes()); b.readBytes(asked, b.readableBytes());
+            }
+            var held = RegistryDataLoader.load(sent, data, before, RegistryDataLoader.SYNCHRONIZED_REGISTRIES);
+            var all = new RegistryAccess.ImmutableRegistryAccess(java.util.stream.Stream.concat(before.registries(), held.registries()));
+            for (var kind : sent.keySet()) for (var of : RegistryDataLoader.SYNCHRONIZED_REGISTRIES) if (of.key().equals(kind)) hold(said, all, of);
+        }
+        AskEntities.write(to.resolve("registries.asked.gz"), asks); AskEntities.write(to.resolve("registries.said.gz"), says);
+    }
+    private static <T> void hold(DataOutputStream said, RegistryAccess all, RegistryDataLoader.RegistryData<T> of) throws IOException {
+        var held = all.registryOrThrow(of.key()); var ops = all.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE);
+        said.writeUTF(of.key().location().getPath()); said.writeInt(held.size());
+        for (T one : held) { // in the order of their numbers
+            said.writeUTF(held.getKey(one).toString());
+            byte[] text = written(of.elementCodec().encodeStart(ops, one).getOrThrow()).getBytes("UTF-8");
+            said.writeInt(text.length); said.write(text);
+        }
+        System.out.println(of.key().location() + ": " + held.size() + " held");
+    }
+    /** As JSON, numbers of every width alike. */
+    private static String written(net.minecraft.nbt.Tag t) {
+        return switch (t) {
+            case net.minecraft.nbt.CompoundTag c -> { var out = new StringJoiner(",", "{", "}"); for (String k : new TreeSet<>(c.getAllKeys())) out.add(new com.google.gson.JsonPrimitive(k) + ":" + written(c.get(k))); yield out.toString(); }
+            case net.minecraft.nbt.CollectionTag<?> l -> { var out = new StringJoiner(",", "[", "]"); for (var one : l) out.add(written(one)); yield out.toString(); }
+            case net.minecraft.nbt.NumericTag n -> n instanceof net.minecraft.nbt.LongTag ? Long.toString(n.getAsLong()) : Double.toString(n.getAsDouble());
+            default -> new com.google.gson.JsonPrimitive(t.getAsString()).toString();
+        };
+    }
 }

@@ -1828,26 +1828,27 @@ priv fn emit_hand_item(
         || ent.entity_type == ENTITY_TYPE_EVOKER || ent.entity_type == ENTITY_TYPE_ILLUSIONER
     // An illager's arms are its own model's, which does not breathe as a man's do.
     let at = if illager { illager_hand_frame(ent, left) }
-        else { biped_root_pose(ent).apply_model_part(arm.x + shift, arm.y + if anim.crouch { 3.2f32 } else { 0.0f32 }, arm.z, xr, yr, zr) }
-    emit_item_from_hand(mut verts, mut inds, at, item, left, reg, sky8, blk8)
+        else { biped_root_pose(ent).apply_model_part(arm.x + shift + side * anim.arm_in, arm.y + if anim.crouch { 3.2f32 } else { 0.0f32 }, arm.z + side * anim.arm_back, xr, yr, zr) }
+    // `ItemProperties` `cast`: the rod in the main hand, else the one in the other.
+    let rod = item.to_u32().to_u64().to_i32() == ITEM_ID_FISHING_ROD
+    let cast = ent.casting && rod && (item == ent.main_item || ent.main_item.to_u32().to_u64().to_i32() != ITEM_ID_FISHING_ROD)
+    emit_item_from_hand(mut verts, mut inds, at, item, left, reg, sky8, blk8, cast)
 }
 
 /// The rest of `renderArmWithItem`, once the pose stands where the arm's `translateToHand` leaves it.
 priv fn emit_item_from_hand(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, hand: Pose4, item: u16, left: bool, reg: BakedRegistry, sky8: u8, blk8: u8,
-) -> u64 {
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, hand: Pose4, item: u16, left: bool, reg: BakedRegistry, sky8: u8, blk8: u8, cast: bool) -> u64 {
     let side: f32 = if left { -1.0f32 } else { 1.0f32 }
     let at = hand.mul(Pose4.rot_x(-1.5707963f32)).mul(Pose4.rot_y(3.1415927f32))
         .mul(Pose4.translation(side / 16.0f32, 0.125f32, -0.625f32))
-    emit_item_shown(mut verts, mut inds, at, item, left, false, reg, sky8, blk8)
+    emit_item_shown(mut verts, mut inds, at, item, left, false, reg, sky8, blk8, cast)
 }
 
 /// `ItemRenderer.render`: the model's display transform for where it is seen, then the model about its middle.
 /// @derived net/minecraft/client/renderer/entity/ItemRenderer.render
 priv fn emit_item_shown(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, at: Pose4, item: u16, left: bool, ground: bool,
-    reg: BakedRegistry, sky8: u8, blk8: u8,
-) -> u64 {
+    reg: BakedRegistry, sky8: u8, blk8: u8, cast: bool) -> u64 {
     if item == 0u16 { return 0u64 }
     let id = item.to_u32().to_u64().to_i32()
     // A trident lying or carried in a mouth is its flat picture.
@@ -1900,6 +1901,11 @@ priv fn emit_item_shown(
     }
     if tile > 0u32 {
         if id == ITEM_ID_CROSSBOW && reg.looks.len() > id.to_u64() { tile = reg.looks[id.to_u64()].layers[0u64] }
+        if cast {
+            let held = ContainerSlotItem { item_id: id, count: 1, turn: 1.0f32 }
+            let look = reg.look_of(held, ItemUse.none())
+            if look < reg.looks.len() && reg.looks[look].layers.len() > 0u64 { tile = reg.looks[look].layers[0u64] }
+        }
         return emit_item_model_generator_mesh(pose, tile, sky8, blk8, reg, mut verts, mut inds)
     }
     append_posed_item_block(mut verts, mut inds, reg, block, pose, sky8, blk8)
@@ -1909,10 +1915,10 @@ priv fn emit_item_shown(
 pub fn emit_held_items(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
     let main: u16 = if ent.entity_type == ENTITY_TYPE_SKELETON && ent.main_item == 801u16 { 0u16 } else { ent.main_item }
     let first = verts.len()
-    let q = emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
+    let q = emit_hand_item(mut verts, mut inds, ent, main, ent.lefty, reg, sky8, blk8)
     if reg.entity_foil(ent.foils, FOIL_MAIN, main.to_i32()) { glint_over(mut verts, first, item_glint_tile(main.to_i32())) }
     let other = verts.len()
-    q += emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+    q += emit_hand_item(mut verts, mut inds, ent, ent.off_item, !ent.lefty, reg, sky8, blk8)
     if reg.entity_foil(ent.foils, FOIL_OFF, ent.off_item.to_i32()) { glint_over(mut verts, other, item_glint_tile(ent.off_item.to_i32())) }
     q
 }
@@ -2547,7 +2553,7 @@ pub fn append_minecart_contents_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
         let q = append_minecart_contents(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
-            + append_display_entity(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
+            + append_display_entity(mut mesh.vertices, mut mesh.indices, world, ent, reg, sky8, blk8)
             + append_carried_block(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
@@ -2571,25 +2577,29 @@ priv fn append_carried_block(
     append_posed_block_model(mut verts, mut inds, reg, ent.item_state, pose, sky8, blk8)
 }
 
-/// `block_display` and `item_display` with an identity transformation: the block fills the unit
-/// cube from the entity's position; the item is centred on it, turned half round.
+/// `block_display` and `item_display`: the block fills the unit cube of the display's own space; the item is
+/// centred on its origin, turned half round.
 /// @derived net/minecraft/client/renderer/entity/DisplayRenderer
 priv fn append_display_entity(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, around_sky: u8, around_blk: u8,
 ) -> u64 {
     if ent.item_state == STATE_AIR { return 0u64 }
-    let at = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+    let look = if world.displays.lookup(ent.entity_id) is .Some(kept) { kept } else { DisplayLook {} }
+    let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+    let shown = look.at(ent.age.to_i32(), 1.0f32 + part)
+    let at = display_root(world, ent, look, shown)
+    let (sky8, blk8) = display_light(look, around_sky, around_blk)
     if ent.entity_type == ENTITY_TYPE_BLOCK_DISPLAY {
         return append_posed_block_model(mut verts, mut inds, reg, ent.item_state, at, sky8, blk8)
     }
     if ent.entity_type != ENTITY_TYPE_ITEM_DISPLAY { return 0u64 }
     let pose = at.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    let shown = reg.resolve_item_state(ent.item_state)
-    if shown >= 30_000u16 {
-        return emit_item_model_generator_mesh(pose, (shown - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
+    let held = reg.resolve_item_state(ent.item_state)
+    if held >= 30_000u16 {
+        return emit_item_model_generator_mesh(pose, (held - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
     }
-    if shown == STATE_AIR { return 0u64 }
-    append_posed_block_model(mut verts, mut inds, reg, shown, pose, sky8, blk8)
+    if held == STATE_AIR { return 0u64 }
+    append_posed_block_model(mut verts, mut inds, reg, held, pose, sky8, blk8)
 }
 
 /// The block a chest, TNT, hopper, furnace, spawner or command-block cart carries, at three quarters size.

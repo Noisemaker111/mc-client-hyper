@@ -1,0 +1,173 @@
+/// `Display` entities (text, item and block): what their data says of how they stand, face, glide and are lit.
+/// @derived net/minecraft/world/entity/Display
+namespace voxel_client
+
+/// What of a display glides from one setting to the next.
+@derive(Copy)
+pub struct DisplayPose {
+    pub tx: f32 = 0.0f32
+    pub ty: f32 = 0.0f32
+    pub tz: f32 = 0.0f32
+    pub sx: f32 = 1.0f32
+    pub sy: f32 = 1.0f32
+    pub sz: f32 = 1.0f32
+    /// The turn before the scaling and the one after, each `(x, y, z, w)`.
+    pub left: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub right: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    /// A text display's letters' opacity as its signed byte, and its backdrop's ARGB.
+    pub opacity: i32 = -1
+    pub background: u32 = 0x40000000u32
+}
+
+@derive(Copy)
+pub struct DisplayLook {
+    pub from: DisplayPose = DisplayPose {}
+    pub to: DisplayPose = DisplayPose {}
+    /// The entity age the glide starts at, and how many ticks it takes.
+    pub start: i32 = 0
+    pub duration: i32 = 0
+    /// `BillboardConstraints`: fixed, vertical, horizontal, center.
+    pub billboard: u8 = 0u8
+    /// Packed `Brightness` that replaces the light around it, or -1.
+    pub brightness: i32 = -1
+    pub line_width: i32 = 200
+    /// Shadow 1, see-through 2, default backdrop 4, left 8, right 16.
+    pub flags: u8 = 0u8
+}
+
+pub fn is_display(entity_type: i32) -> bool {
+    entity_type == ENTITY_TYPE_BLOCK_DISPLAY || entity_type == ENTITY_TYPE_ITEM_DISPLAY || entity_type == ENTITY_TYPE_TEXT_DISPLAY
+}
+
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// @derived org/joml/Quaternionf.slerp
+priv fn turn_between(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let cosom = a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] + a[3u64] * b[3u64]
+    let along = if cosom < 0.0f32 { -cosom } else { cosom }
+    let s0 = 1.0f32 - t
+    let s1 = t
+    if 1.0f32 - along > 0.000001f32 {
+        let sin_squared = 1.0f32 - along * along
+        let over = 1.0f32 / std.f32.sqrt(sin_squared)
+        let omega = std.f32.atan2(sin_squared * over, along)
+        s0 = std.f32.sin((1.0f32 - t) * omega) * over
+        s1 = std.f32.sin(t * omega) * over
+    }
+    if cosom < 0.0f32 { s1 = -s1 }
+    [s0 * a[0u64] + s1 * b[0u64], s0 * a[1u64] + s1 * b[1u64], s0 * a[2u64] + s1 * b[2u64], s0 * a[3u64] + s1 * b[3u64]]
+}
+
+/// @derived net/minecraft/util/FastColor$ARGB32.lerp
+priv fn colour_between(a: u32, b: u32, t: f32) -> u32 {
+    let out = 0u32
+    for shift in [0u32, 8u32, 16u32, 24u32] {
+        let x = ((a >> shift) & 255u32).to_i32()
+        let y = ((b >> shift) & 255u32).to_i32()
+        let v = x + std.f32.floor(t * (y - x).to_f32()).to_i32()
+        out = out | ((v.to_u32() & 255u32) << shift)
+    }
+    out
+}
+
+/// What it shows `part` of a tick into the tick of its `age`.
+/// @derived net/minecraft/world/entity/Display.calculateInterpolationProgress
+pub fn DisplayLook.at(look: DisplayLook, age: i32, part: f32) -> DisplayPose {
+    let t = if look.duration <= 0 { 1.0f32 } else { std.f32.max(0.0f32, std.f32.min(1.0f32, ((age - look.start).to_f32() + part) / look.duration.to_f32())) }
+    let a = look.from
+    let b = look.to
+    DisplayPose {
+        tx: mix(a.tx, b.tx, t), ty: mix(a.ty, b.ty, t), tz: mix(a.tz, b.tz, t),
+        sx: mix(a.sx, b.sx, t), sy: mix(a.sy, b.sy, t), sz: mix(a.sz, b.sz, t),
+        left: turn_between(a.left, b.left, t), right: turn_between(a.right, b.right, t),
+        opacity: a.opacity + std.f32.floor(t * (b.opacity - a.opacity).to_f32()).to_i32(),
+        background: colour_between(a.background, b.background, t),
+    }
+}
+
+/// The turn a quaternion makes, as `Matrix4f.rotate` writes it.
+/// @derived org/joml/Matrix4f.rotate
+priv fn Pose4.turn(q: [f32; 4]) -> Pose4 {
+    let x = q[0u64]; let y = q[1u64]; let z = q[2u64]; let w = q[3u64]
+    Pose4 {
+        m00: w * w + x * x - z * z - y * y, m01: 2.0f32 * (x * y - z * w), m02: 2.0f32 * (x * z + y * w), m03: 0.0f32,
+        m10: 2.0f32 * (x * y + z * w), m11: y * y - z * z + w * w - x * x, m12: 2.0f32 * (y * z - x * w), m13: 0.0f32,
+        m20: 2.0f32 * (x * z - y * w), m21: 2.0f32 * (y * z + x * w), m22: z * z - y * y - x * x + w * w, m23: 0.0f32,
+    }
+}
+
+/// Where a display's own space stands in the world: at the entity, facing as its billboard says, then its transformation.
+/// @derived net/minecraft/client/renderer/entity/DisplayRenderer.render & .calculateOrientation
+pub fn display_root(world: VoxelWorld, ent: RemoteEntity, look: DisplayLook, shown: DisplayPose) -> Pose4 {
+    let d2r = 0.017453292f32
+    let turned = look.billboard == 1u8 || look.billboard == 3u8
+    let tipped = look.billboard >= 2u8
+    let yaw = if turned { -(world.view_yaw_deg - 180.0f32) } else { -ent.yaw_deg }
+    let pitch = if tipped { -world.view_pitch_deg } else { ent.pitch_deg }
+    Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.rot_y(yaw * d2r))
+        .mul(Pose4.rot_x(pitch * d2r))
+        .mul(Pose4.translation(shown.tx, shown.ty, shown.tz))
+        .mul(Pose4.turn(shown.left))
+        .mul(Pose4.scaling(shown.sx, shown.sy, shown.sz))
+        .mul(Pose4.turn(shown.right))
+}
+
+/// The light a display is drawn in: its brightness override, else what was sampled around it.
+pub fn display_light(look: DisplayLook, sky8: u8, blk8: u8) -> (u8, u8) {
+    if look.brightness == -1 { return (sky8, blk8) }
+    let packed = look.brightness.to_u32()
+    (vanilla_light_to_u8(((packed >> 20u32) & 15u32).to_f32()), vanilla_light_to_u8(((packed >> 4u32) & 15u32).to_f32()))
+}
+
+priv fn read_floats(payload: [u8], at: u64, mut out: Vec<f32>, n: u64) -> bool {
+    for i in 0u64..n {
+        let .Ok((v, _)) = try mc_read_f32_be(payload, at + i * 4u64) else { return false }
+        out.push(v)
+    }
+    true
+}
+
+/// One of the display's own entries of a `SetEntityData` packet, and where the next starts.
+pub fn read_display_entry(mut look: DisplayLook, mut delta: Option<i32>, entity_type: i32, idx: u8, ser: i32, payload: [u8], at: u64) -> Option<u64> {
+    let text = entity_type == ENTITY_TYPE_TEXT_DISPLAY
+    if ser == 1 && (idx == 8u8 || idx == 9u8 || idx == 16u8 || (text && (idx == 24u8 || idx == 25u8))) {
+        let .Ok((v, next)) = try mc_read_varint(payload, at) else { return .None }
+        if idx == 8u8 { delta = .Some(v) }
+        if idx == 9u8 { look.duration = v }
+        if idx == 16u8 { look.brightness = v }
+        if idx == 24u8 { look.line_width = v }
+        if idx == 25u8 { look.to.background = v.to_u32() }
+        return .Some(next)
+    }
+    if ser == 0 && at < payload.len() && (idx == 15u8 || (text && (idx == 26u8 || idx == 27u8))) {
+        let v = payload[at]
+        if idx == 15u8 { look.billboard = v & 3u8 }
+        if idx == 26u8 { look.to.opacity = if v > 127u8 { v.to_i32() - 256 } else { v.to_i32() } }
+        if idx == 27u8 { look.flags = v }
+        return .Some(at + 1u64)
+    }
+    let read: Vec<f32> = []
+    if ser == 29 && (idx == 11u8 || idx == 12u8) {
+        if !read_floats(payload, at, mut read, 3u64) { return .None }
+        if idx == 11u8 { look.to.tx = read[0u64]; look.to.ty = read[1u64]; look.to.tz = read[2u64] }
+        else { look.to.sx = read[0u64]; look.to.sy = read[1u64]; look.to.sz = read[2u64] }
+        return .Some(at + 12u64)
+    }
+    if ser == 30 && (idx == 13u8 || idx == 14u8) {
+        if !read_floats(payload, at, mut read, 4u64) { return .None }
+        let turn: [f32; 4] = [read[0u64], read[1u64], read[2u64], read[3u64]]
+        if idx == 13u8 { look.to.left = turn } else { look.to.right = turn }
+        return .Some(at + 16u64)
+    }
+    .None
+}
+
+/// Takes a packet's worth of new settings: a display seen before glides from what it showed.
+/// @derived net/minecraft/world/entity/Display.tick & .createInterpolatedRenderState
+pub fn DisplayLook.told(before: DisplayLook, after: DisplayLook, delta: Option<i32>, age: i32) -> DisplayLook {
+    let look = after
+    if delta is .Some(d) { look.start = age + 1 + d }
+    look.from = if age > 0 && look.duration > 0 { before.at(age, 1.0f32) } else { look.to }
+    look
+}

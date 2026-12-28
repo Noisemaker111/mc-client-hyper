@@ -164,6 +164,50 @@ final class AskParticles {
         cases.add(new Case("under water", 3, plains, AIR, AIR, Blocks.WATER.defaultBlockState(), new byte[0], new int[0]));
     }
 
+    /** Hears what an event would put in the air, and puts nothing there. */
+    static final class Told extends ParticleEngine {
+        static StringBuilder all;
+        Told() { super(null, null); }
+        @Override public Particle createParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { all.append(o.getType() + (o instanceof net.minecraft.core.particles.SimpleParticleType ? "" : o instanceof ItemParticleOption i ? "" + i.getItem().getItem() : o instanceof BlockParticleOption i ? "" + i.getState() : o instanceof SculkChargeParticleOptions i ? "" + i.roll() : "")).append(String.format(" %.3f %.3f %.3f %.3f %.3f %.3f;", a, b, c, d, e, f)); return null; }
+        @Override public void destroy(BlockPos p, BlockState s) { all.append("broken ").append(s); }
+    }
+    static LevelRenderer renderer;
+    static byte[] event(int number, int data) { return java.nio.ByteBuffer.allocate(8).putInt(number).putInt(data).array(); }
+
+    /** Every level event a server can send, told everything it might be, at blocks of every sort it asks about: once for each thing it shows. */
+    static void events() throws Exception {
+        AIR = Blocks.AIR.defaultBlockState(); plains = World.biomeId("plains");
+        var mc = Vanilla.minecraft; Class<?> game = net.minecraft.client.Minecraft.class;
+        renderer = (LevelRenderer) Vanilla.get(level, ClientLevel.class, "levelRenderer");
+        Vanilla.set(renderer, LevelRenderer.class, "level", level); Vanilla.set(renderer, LevelRenderer.class, "playingJukeboxSongs", new HashMap<>());
+        Vanilla.set(mc, game, "soundManager", Vanilla.blank(Noises.Ears.class)); Vanilla.set(mc, game, "gui", Vanilla.blank(Noises.Bare.class));
+        var numbers = new TreeSet<Integer>();
+        for (var f : net.minecraft.world.level.block.LevelEvent.class.getDeclaredFields()) if (f.getType() == int.class) numbers.add((Integer) f.get(null));
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        var blocks = new ArrayList<BlockState>(List.of(AIR, stone));
+        for (Block b : List.of(Blocks.GRASS_BLOCK, Blocks.WATER, Blocks.WHEAT, Blocks.STONE_SLAB, Blocks.COMPOSTER, Blocks.TURTLE_EGG, Blocks.SCULK, Blocks.SCULK_VEIN, Blocks.LIGHTNING_ROD)) blocks.add(b.defaultBlockState());
+        blocks.add(Blocks.POINTED_DRIPSTONE.defaultBlockState().setValue(PointedDripstoneBlock.TIP_DIRECTION, net.minecraft.core.Direction.DOWN));
+        var quiet = Vanilla.blank(Told.class);
+        for (int number : numbers) {
+            var shown = new HashSet<String>();
+            for (int data : new int[] { 0, 1, 2, 3, 5, 10, 15, 64, 65, 100, 128, 319, 448, 1000, 0x3355cc, -1 }) for (BlockState b : blocks) {
+                if (shown.size() >= 6) break; // all of it said a few ways says the same
+                if (number == 1500 && !b.is(Blocks.COMPOSTER)) continue; // no other block sends it
+                if ((number == 2001 || number == 3008) && data != Block.getId(b)) { if (data != 0) continue; }
+                int told = number == 2001 || number == 3008 ? Block.getId(b) : data;
+                level.block = b; level.under = stone; level.everywhere = AIR; level.random.setSeed(5);
+                Told.all = new StringBuilder(); Vanilla.set(mc, game, "particleEngine", quiet);
+                try { show(number, told); } catch (IndexOutOfBoundsException e) { continue; } // no server says that: vanilla has no answer
+                if (Told.all.isEmpty() || !shown.add(Told.all.toString())) continue;
+                cases.add(new Case("level event " + number + " with " + told + " at " + BuiltInRegistries.BLOCK.getKey(b.getBlock()).getPath(), 4, plains, b, stone, AIR, event(number, told), new int[] { 1, 5, 15, 40 }));
+            }
+            if (shown.isEmpty()) cases.add(new Case("level event " + number + " shows nothing", 4, plains, AIR, stone, AIR, event(number, 0), new int[] { 1, 5 }));
+        }
+        Vanilla.set(mc, game, "particleEngine", engine);
+        System.out.println("level events " + numbers.size() + ", ways to show them " + cases.size());
+    }
+    static void show(int number, int data) { if (number == 1023 || number == 1028 || number == 1038) renderer.globalLevelEvent(number, Stage.AT, data); else renderer.levelEvent(number, Stage.AT, data); }
+
     static void start(Case c) {
         engine.setLevel(level); // forgets every particle
         var biome = Stage.access.registryOrThrow(Registries.BIOME).getHolderOrThrow(World.biomes.get(c.biome).key());
@@ -211,6 +255,7 @@ final class AskParticles {
         for (int again = 0; again < TRIES || again < MOST_TRIES && all.stream().anyMatch(s -> !s.particles.isEmpty() && s.particles.size() < ENOUGH); again++) {
             start(c);
             if (c.kind == 1) ((ClientboundLevelParticlesPacket) BlockEntities.codecPacket(c.packet)).handle(Stage.connection);
+            else if (c.kind == 4) { var told = java.nio.ByteBuffer.wrap(c.packet); show(told.getInt(), told.getInt()); }
             else engine.destroy(Stage.AT, c.block);
             for (int t = 1, i = 0; i < c.ticks.length; t++) { engine.tick(); if (t == c.ticks[i]) all.get(i++).look(); }
         }
@@ -250,7 +295,13 @@ final class AskParticles {
         level.particles = true;
         AskEntities.codec = (net.minecraft.network.codec.StreamCodec) net.minecraft.network.protocol.game.GameProtocols.CLIENTBOUND_TEMPLATE.bind(net.minecraft.network.RegistryFriendlyByteBuf.decorator(Stage.access)).codec();
 
-        questions();
+        keep(Path.of(args[0]), "particles", AskParticles::questions);
+        keep(Path.of(args[0]), "level-events", AskParticles::events);
+    }
+
+    interface Questions { void ask() throws Exception; }
+    static void keep(Path to, String family, Questions questions) throws Exception {
+        cases.clear(); questions.ask();
         Map<String, Set<String>> left = new TreeMap<>();
         var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
         var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
@@ -259,7 +310,7 @@ final class AskParticles {
             List<Seen> all;
             try { all = run(c); } catch (RuntimeException e) { left.computeIfAbsent(e + " " + Arrays.stream(e.getStackTrace()).limit(3).toList(), k -> new TreeSet<>()).add(c.thing); continue; }
             Set<String> kinds = new TreeSet<>(); for (Seen s : all) kinds.addAll(s.kinds.keySet());
-            if (kinds.isEmpty()) { left.computeIfAbsent("nothing in the air", k -> new TreeSet<>()).add(c.thing); if (c.kind != 0) continue; }
+            if (kinds.isEmpty()) { left.computeIfAbsent("nothing in the air", k -> new TreeSet<>()).add(c.thing); if (c.kind != 0 && c.kind != 4) continue; }
             q.writeByte(c.kind); q.writeByte(c.biome); q.writeShort(Block.getId(c.block)); q.writeShort(Block.getId(c.under)); q.writeShort(Block.getId(c.everywhere)); q.writeShort(c.packet.length); q.write(c.packet); q.writeByte(c.ticks.length); for (int t : c.ticks) q.writeShort(t);
             o.writeUTF(c.thing); o.writeUTF(String.join(", ", kinds)); o.writeByte(c.ticks.length); for (int t : c.ticks) o.writeShort(t);
             for (Seen s : all) s.write(o);
@@ -267,8 +318,8 @@ final class AskParticles {
         }
         var whole = new ByteArrayOutputStream(); new DataOutputStream(whole).writeInt(n); asked.writeTo(whole);
         var told = new ByteArrayOutputStream(); new DataOutputStream(told).writeInt(n); said.writeTo(told);
-        AskEntities.write(Path.of(args[0]).resolve("particles.asked.gz"), whole); AskEntities.write(Path.of(args[0]).resolve("particles.said.gz"), told);
-        System.out.println("particles " + n + ", raw " + said.size());
+        AskEntities.write(to.resolve(family + ".asked.gz"), whole); AskEntities.write(to.resolve(family + ".said.gz"), told);
+        System.out.println(family + " " + n + ", raw " + said.size());
         left.forEach((why, what) -> System.out.println("left out, " + why + ": " + what));
     }
 }

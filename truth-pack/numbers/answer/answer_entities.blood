@@ -1,0 +1,60 @@
+namespace voxel_client
+
+/// Every asked entity in an empty, evenly lit level: the packets go through the client's own handlers, its own ticks run,
+/// and `build_entity_meshes` draws.
+priv fn answer_entities(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let paintings: Vec<str> = []
+    let n = q.int().to_u64()
+    let _ = parse_painting_registry_packet(q.raw.slice(q.at, q.at + n), mut paintings)
+    q.at += n
+    let sky = q.byte(); let blk = q.byte()
+    let view_yaw = f32.from_bits(q.int().to_u32()); let view_pitch = f32.from_bits(q.int().to_u32())
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let cases = q.int()
+    for _ in 0..cases {
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = view_yaw; world.view_pitch_deg = view_pitch
+        world.painting_registry = paintings.clone()
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in 3i32..6i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        // What is thrown falls or climbs a hundred blocks before the last look at it.
+        for sy in -4i32..12i32 { if sy < 3i32 || sy >= 6i32 { world.sections.insert(SectionKey { cx: 0i32, sy, cz: 0i32 }, air.clone()) } }
+        let names: Map<str, str> = Map.new(); let by_uuid: Map<str, i32> = Map.new()
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []; let air_ticks = 300
+        let ticks = 0
+        let steps = q.short()
+        for _ in 0u32..steps {
+            if q.byte() == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32); step_dropped_items(mut world, reg) }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let payload = q.raw.slice(q.at - len + body, q.at)
+            // The order `McClientConn.poll` takes them in.
+            if pid == S2C_SET_ENTITY_DATA {
+                let _ = apply_set_entity_data_packet(payload, 1, mut air_ticks, mut world)
+            } else if apply_combat_play_packet(pid, payload, 1, mut view, mut combat, mut chat, mut world) {
+            } else if pid == S2C_PLAYER_INFO_UPDATE {
+                let _ = try apply_player_info_update_packet(payload, mut names, by_uuid, mut world)
+            } else {
+                let _ = try apply_entity_packet_with_names(pid, payload, 1, names, mut by_uuid, mut world)
+            }
+        }
+        // Vanilla's entities are drawn a whole tick after their last one, and count their age from their own first.
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        write_drawn(mut out, m.solid, packer.pixels)
+        write_drawn(mut out, m.see_through, packer.pixels)
+    }
+}
+
+fn route_entities(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    write_tiles(mut out, packer)
+    write_models(mut out, reg)
+    answer_entities(mut q, mut out, reg, packer)
+    0u8
+}

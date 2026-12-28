@@ -1,0 +1,89 @@
+namespace voxel_client
+
+/// What the card holds of each block picture at each tick, and of its smaller copies: `load_vanilla_assets_from_bytes` for what is there at first,
+/// then `AnimatedTile.sample_at_tick` and `mix_frames` as `tick_animations_gpu` puts them. The pictures' names come from packing them once more, in the same order.
+priv fn answer_textures(mut q: Question, mut out: std.bytes.Bytes, jar: [u8]) {
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(jar, opts)? } catch { _e => return }
+    let scratch = zip.DecodeScratch.new()
+    let raw_buf: Vec<u8> = Vec.with_capacity(8_192u64)
+    let png_buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
+    let reg = build_vanilla_registry_with_packer(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
+    let _ = reg.sharp_tiles(mut packer)
+    packer.load_conduit(archive, opts, mut scratch, mut png_buf)
+    load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
+    let assets = try { load_vanilla_assets_from_bytes(jar, "")? } catch { _e => return }
+    let row = ATLAS_WIDTH.to_u64()
+    let n = q.short()
+    for _ in 0u32..n {
+        let name = q.text()
+        let across = q.byte().to_u64(); let down = q.byte().to_u64()
+        let tiles: Vec<u32> = []
+        if packer.tile_cache.lookup(name) is .Some(cached) {
+            if across * down == 1u64 { tiles.push(cached.0) } else if cached.0 >= TILE_QUARTERED && across * down == 4u64 { for k in 0u32..4u32 { tiles.push(cached.0 % TILE_QUARTERED + k) } }
+        } else {
+            for i in 0u64..assets.animated_tiles.len() { if assets.animated_tiles[i].name == name { tiles.push(assets.animated_tiles[i].tile_id) } }
+        }
+        let found = tiles.len() == across * down && tiles[0u64] != TILE_MISSING
+        let ticks = q.short()
+        out.push_byte(if found { 1u8 } else { 0u8 })
+        if !found { q.at += ticks.to_u64() * 2u64; continue }
+        // The animated tile each belongs to, and what the card held before anything moved: its picture, then its smaller copies.
+        let moving: Vec<u64> = []
+        let still: Vec<Vec<u8>> = []
+        for t in tiles {
+            let which = assets.animated_tiles.len()
+            for i in 0u64..assets.animated_tiles.len() { if assets.animated_tiles[i].tile_id == t { which = i } }
+            moving.push(which)
+            for id in [t, t + MIP_SLOT_OFFSET] {
+                // A conduit's wind lies past the blocks' tiles and has no smaller copies.
+                if id >= t + MIP_SLOT_OFFSET && t >= ATLAS_MAX_TILES { still.push(Vec.filled<u8>(1_024u64, 0u8)); continue }
+                let pixels: Vec<u8> = Vec.with_capacity(1_024u64)
+                for y in 0u64..16u64 {
+                    let at = ((id / ATLAS_TILES_PER_ROW).to_u64() * 16u64 + y) * row * 4u64 + (id % ATLAS_TILES_PER_ROW).to_u64() * 64u64
+                    for b in 0u64..64u64 { pixels.push(assets.atlas_img.pixels[at + b]) }
+                }
+                still.push(move pixels)
+            }
+        }
+        let sharp = true
+        for y in 0u64..8u64 { for x in 0u64..8u64 { if still[1u64][(y * 16u64 + x) * 4u64 + 3u64] != 1u8 { sharp = false } } }
+        out.push_byte(if sharp { 1u8 } else { 0u8 })
+        for _ in 0u32..ticks {
+            let tick = q.short().to_u64()
+            let now: Vec<Vec<u8>> = []
+            for k in 0u64..tiles.len() {
+                if moving[k] == assets.animated_tiles.len() { now.push(still[k * 2u64].clone()); now.push(still[k * 2u64 + 1u64].clone()); continue }
+                let a = assets.animated_tiles[moving[k]]
+                let m = a.sample_at_tick(tick)
+                if m.passed == 0u32 { now.push(a.frames_rgba[m.frame.to_u64()].clone()) } else {
+                    let mixed: Vec<u8> = Vec.with_capacity(1_024u64)
+                    mix_frames(a.frames_rgba[m.frame.to_u64()].view_of(), a.frames_rgba[m.next.to_u64()].view_of(), m.passed, m.time, mut mixed)
+                    now.push(move mixed)
+                }
+                if a.smaller.is_empty() { now.push(still[k * 2u64 + 1u64].clone()) } else if m.passed == 0u32 { now.push(a.smaller[m.frame.to_u64()].clone()) } else {
+                    let mixed: Vec<u8> = Vec.with_capacity(1_024u64)
+                    mix_frames(a.smaller[m.frame.to_u64()].view_of(), a.smaller[m.next.to_u64()].view_of(), m.passed, m.time, mut mixed)
+                    now.push(move mixed)
+                }
+            }
+            let xs: [u64; 5] = [0u64, 0u64, 8u64, 12u64, 14u64]
+            for level in 0u64..5u64 {
+                let size = 16u64 >> level
+                let whole: Vec<u8> = Vec.with_capacity(across * down * size * size * 4u64)
+                for y in 0u64..down * size { for x in 0u64..across * size {
+                    let tile = (y / size * across + x / size) * 2u64 + (if level == 0u64 { 0u64 } else { 1u64 })
+                    let at = (y % size * 16u64 + xs[level] + x % size) * 4u64
+                    for c in 0u64..4u64 { whole.push(now[tile][at + c]) }
+                } }
+                write_sum(mut out, whole.view_of())
+            }
+        }
+    }
+}
+
+fn route_textures(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_textures(mut q, mut out, raw)
+    0u8
+}

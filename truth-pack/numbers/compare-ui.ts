@@ -33,9 +33,9 @@ class Window {
 
   private put(at: number, r: number, g: number, b: number, a: number, mark: number, how: number) {
     const rgb = this.rgb, i = at * 3;
-    if (how === DARKENS) { rgb[i]! *= 1 - r / 255; rgb[i + 1]! *= 1 - g / 255; rgb[i + 2]! *= 1 - b / 255; this.top[at] = mark; return; }
+    if (how === DARKENS) { rgb[i]! *= 1 - r / 255; rgb[i + 1]! *= 1 - g / 255; rgb[i + 2]! *= 1 - b / 255; if (this.top[at] !== -2) this.top[at] = mark; return; }
     if (a < 0.5) return;
-    if (how === TURNS) { rgb[i] = 255 - rgb[i]!; rgb[i + 1] = 255 - rgb[i + 1]!; rgb[i + 2] = 255 - rgb[i + 2]!; this.top[at] = mark; return; }
+    if (how === TURNS) { rgb[i] = 255 - rgb[i]!; rgb[i + 1] = 255 - rgb[i + 1]!; rgb[i + 2] = 255 - rgb[i + 2]!; if (this.top[at] !== -2) this.top[at] = mark; return; }
     const share = a >= 255 ? 1 : a / 255;
     rgb[i]! += (r - rgb[i]!) * share; rgb[i + 1]! += (g - rgb[i + 1]!) * share; rgb[i + 2]! += (b - rgb[i + 2]!) * share;
     if (this.top[at] !== -2 || share > 0.99) this.top[at] = mark; // what lets something unknown through is unknown too
@@ -194,3 +194,5 @@ export function compareUi(said: Buffer, answered: Buffer, report: Report, openJa
   }
   if (o.at !== answered.length) throw new Error(`the client answered ${answered.length - o.at} bytes more than was asked`);
 }
+
+export const families = { "ui": compareUi };

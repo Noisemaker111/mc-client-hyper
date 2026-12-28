@@ -82,6 +82,9 @@ final class Stage extends ClientLevel {
     List<Object[]> fallen;
     /** Whether it is a real piece of world, whose blocks are put down and change as they do in play; and what has broken in it. */
     boolean real;
+    /** A level event is only particles and sound, which no renderer here draws. */
+    boolean silentEvents;
+    @Override public void levelEvent(net.minecraft.world.entity.player.Player by, int type, BlockPos at, int data) { if (!silentEvents) super.levelEvent(by, type, at, data); }
     List<Object[]> broken;
     @Override public void addDestroyBlockEffect(BlockPos p, BlockState s) { if (real) broken.add(new Object[] { p, s }); else super.addDestroyBlockEffect(p, s); }
     @Override public BlockState getBlockState(BlockPos p) { return real ? super.getBlockState(p) : around != null ? around.getOrDefault(p, Blocks.AIR.defaultBlockState()) : floor != null ? p.getY() < ground - 1 ? Blocks.STONE.defaultBlockState() : p.getY() < ground ? floor : everywhere : p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
