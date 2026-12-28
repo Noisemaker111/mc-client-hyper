@@ -1,10 +1,19 @@
 /// Resource packs: the zips the player picked laid over the game's own jar, so that everything read from the jar
 /// (textures, models, block states, fonts, words, pictures of screens) reads the pack's file where it has one.
-/// Language files join key by key; any other file replaces the one under it.
+/// Language files and `sounds.json` join key by key; any other file replaces the one under it.
 /// @derived net/minecraft/server/packs/resources/MultiPackResourceManager & net/minecraft/client/resources/language/ClientLanguage.loadFrom & net/minecraft/client/Options.loadSelectedResourcePacks
 namespace voxel_client
 
-priv fn is_words(path: str) -> bool { path.contains("/lang/") && path.ends_with(".json") }
+/// Files whose lines join the ones under them rather than replacing them: words, and what each sound event plays.
+priv fn is_joined(path: str) -> bool { (path.contains("/lang/") && path.ends_with(".json")) || (path.ends_with("/sounds.json") && path.split("/").len() == 3u64) }
+
+/// The file a name stands for: `block/stone` lies with the game's own, `a_pack:block/stone` in that pack's name space.
+/// @derived net/minecraft/resources/FileToIdConverter.idToFile
+pub fn asset_file(folder: str, name: str, end: str) -> str {
+    let parts = name.split(":")
+    if parts.len() != 2u64 { return "assets/minecraft/${folder}/${name}${end}" }
+    "assets/${parts[0u64]}/${folder}/${parts[1u64]}${end}"
+}
 
 /// Where the stack keeps every pack's version of an atlas file, for all their sources count.
 pub fn joined_file(path: str) -> str { "joined/${path}" }
@@ -27,7 +36,7 @@ priv fn object_body(raw: [u8]) -> Vec<u8> {
     out
 }
 
-/// Two language files as one object, the upper one's words last so that they win.
+/// Two such files as one object, the upper one's lines last so that they win.
 priv fn joined_words(under: [u8], over: [u8]) -> Vec<u8> {
     let a = object_body(under)
     let b = object_body(over)
@@ -212,12 +221,14 @@ pub fn stacked_packs(base: [u8], packs: [Vec<u8>]) -> Option<Vec<u8>> {
             let .Some(at) = files.lookup(path) else { continue }
             let .Ok(plain) = try pack.bytes_at(at, opts) else { continue }
             let text = plain
-            if is_words(path) && (try whole.bytes(path, opts)) is .Ok(under) { text = joined_words(under.view_of(), text.view_of()) }
+            if is_joined(path) && (try whole.bytes(path, opts)) is .Ok(under) { text = joined_words(under.view_of(), text.view_of()) }
             // How a picture moves or stretches counts only from its own pack or one above.
             let card_of = "$path.mcmeta"
             if path.ends_with(".png") && files.lookup(card_of).is_none() { let _ = whole.remove(card_of) }
             if is_atlas(path) {
-                let below = match try whole.bytes(joined_file(path), opts) { .Ok(all) => all, .Err(_) => (try whole.bytes(path, opts)).ok() ?? [] }
+                let below: Vec<u8> = []
+                if (try whole.bytes(joined_file(path), opts)) is .Ok(all) { below = all }
+                else if (try whole.bytes(path, opts)) is .Ok(own) { below = own }
                 let both: Vec<u8> = []
                 for part in ["{\"joined\":", if below.len() > 0u64 { std.text.from_utf8_lossy(below.view_of()) } else { "{}" }, ",\"joined\":", std.text.from_utf8_lossy(text.view_of()), "}"] {
                     let raw: [u8] = part
@@ -275,18 +286,21 @@ priv fn read_words(raw: [u8], mut out: Vec<(str, str)>) fails { std.json.Bad } {
     }
 }
 
-/// The folders of `assets/minecraft` this client reads anything from.
+/// The folders and files of `assets/minecraft` this client reads anything from.
 priv fn is_read(kind: str) -> bool {
     match kind {
-        "atlases" | "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "sounds" | "texts" => true,
+        "atlases" | "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "sounds" | "sounds.json" | "texts" => true,
         "textures/block" | "textures/colormap" | "textures/entity" | "textures/environment" | "textures/font" | "textures/gui" => true,
         "textures/item" | "textures/map" | "textures/misc" | "textures/mob_effect" | "textures/models" | "textures/painting" | "textures/particle" | "textures/trims" => true,
         _ => false,
     }
 }
 
+/// Whether a file of this kind also counts in a pack's own name space. Letters are only ever drawn from the game's own font.
+priv fn is_read_anywhere(kind: str) -> bool { is_read(kind) && kind != "font" && kind != "font/include" && kind != "textures/font" }
+
 /// Everything of one kind the client holds with `packs` picked, lowest first (the game's jar is the lowest): the
-/// English words as key and words, any other file as its path, size and SHA-1.
+/// English words as key and words, any other file as its path, size and SHA-1. Another name space goes before its paths.
 pub fn pack_loads(packs: Vec<Vec<u8>>, kind: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     if packs.len() == 0u64 || !is_read(kind) { return out }
@@ -295,11 +309,15 @@ pub fn pack_loads(packs: Vec<Vec<u8>>, kind: str) -> Vec<(str, str)> {
     let .Some(whole) = stacked_packs(packs[0u64].view_of(), over.view_of()) else { return out }
     let opts = jar_zip_options()
     let .Ok(archive) = try zip.Archive.from_bytes_with(whole.view_of(), opts) else { return out }
-    let under = "assets/minecraft/${kind}/"
     let count = archive.entries().len()
     for i in 0u64..count {
         let path = archive.entries()[i].path.clone()
-        if !path.starts_with(under) || path.ends_with("/") || (kind == "lang" && path != "assets/minecraft/lang/en_us.json") { continue }
+        let parts = path.split("/")
+        if parts.len() < 3u64 || parts[0u64] != "assets" || path.ends_with("/") || (kind == "lang" && path != "assets/minecraft/lang/en_us.json") { continue }
+        let space = parts[1u64].clone()
+        let file = path["assets/".len() + space.len() + 1u64..path.len()].clone()
+        if file != kind && !file.starts_with("${kind}/") { continue }
+        if space != "minecraft" && !is_read_anywhere(kind) { continue }
         let .Ok(plain) = try archive.bytes_at(i, opts) else { continue }
         if kind == "lang" {
             let words = words_of(plain.view_of())
@@ -309,7 +327,7 @@ pub fn pack_loads(packs: Vec<Vec<u8>>, kind: str) -> Vec<(str, str)> {
         let sum = std.crypto.sha1(plain.view_of())
         let said = "${plain.len()} "
         for b in 0u64..20u64 { push_hex_byte(mut said, sum[b]) }
-        out.push((path["assets/minecraft/".len()..path.len()].clone(), said))
+        out.push((if space == "minecraft" { file } else { "${space}:${file}" }, said))
     }
     out
 }
