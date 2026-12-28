@@ -44,6 +44,7 @@ pub const S2C_SET_SIMULATION_DISTANCE: i32 = 0x62
 pub const S2C_SET_SUBTITLE_TEXT: i32 = 0x63
 pub const S2C_SET_TITLE_TEXT: i32 = 0x65
 pub const S2C_SET_TITLES_ANIMATION: i32 = 0x66
+pub const S2C_CLEAR_TITLES: i32 = 0x0f
 pub const S2C_SOUND_ENTITY: i32 = 0x67
 pub const S2C_SOUND: i32 = 0x68
 pub const S2C_STOP_SOUND: i32 = 0x6c
@@ -58,7 +59,7 @@ pub const MOB_EFFECT_NIGHT_VISION: i32 = 15
 pub const ENTITY_REACH_BLOCKS: f32 = 3.0f32
 
 /// Live server-synced combat, knockback velocity, hurt-flash, spawn/center, break-burst, and sound counters.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct CombatSyncState {
     pub pending_vel: math.Vec3
     pub has_pending_vel: bool
@@ -81,6 +82,11 @@ pub struct CombatSyncState {
     pub passenger_updates: u64
     pub title_events: u64
     pub border_updates: u64
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub title_left: i32 = 0
+    pub action_bar: str = ""
+    pub action_bar_left: i32 = 0
     pub title_fade_in: i32
     pub title_stay: i32
     pub title_fade_out: i32
@@ -118,6 +124,39 @@ pub struct CombatSyncState {
     pub has_night_vision: bool
     pub player_dead: bool
     pub equipment_updates: u64
+}
+
+/// `Gui.setOverlayMessage`: the line over the hotbar stays 60 ticks.
+pub fn CombatSyncState.show_action_bar(mut combat: CombatSyncState, text: str) {
+    combat.action_bar = text.clone()
+    combat.action_bar_left = 60
+}
+
+/// `Gui.tick` for the title and action bar timers.
+pub fn CombatSyncState.tick_titles(mut combat: CombatSyncState) {
+    if combat.action_bar_left > 0 { combat.action_bar_left -= 1 }
+    if combat.title_left > 0 {
+        combat.title_left -= 1
+        if combat.title_left == 0 { combat.title = ""; combat.subtitle = "" }
+    }
+}
+
+/// The title's opacity: in over `fade_in` ticks, out over `fade_out`.
+/// @derived net/minecraft/client/gui/Gui.renderTitle
+pub fn CombatSyncState.title_alpha(combat: CombatSyncState) -> f32 {
+    let left = combat.title_left
+    if left <= 0 { return 0.0f32 }
+    if left > combat.title_fade_out + combat.title_stay && combat.title_fade_in > 0 {
+        return (combat.title_fade_in + combat.title_stay + combat.title_fade_out - left).to_f32() / combat.title_fade_in.to_f32()
+    }
+    if left <= combat.title_fade_out && combat.title_fade_out > 0 { return left.to_f32() / combat.title_fade_out.to_f32() }
+    1.0f32
+}
+
+/// @derived net/minecraft/client/gui/Gui.renderOverlayMessage
+pub fn CombatSyncState.action_bar_alpha(combat: CombatSyncState) -> f32 {
+    let left = combat.action_bar_left
+    if left >= 20 { 1.0f32 } else if left <= 0 { 0.0f32 } else { left.to_f32() / 20.0f32 }
 }
 
 /// Constructs default idle `CombatSyncState`.
@@ -964,11 +1003,24 @@ priv fn apply_world_sync_play_packet(
     }
     if pid == S2C_SET_ACTION_BAR_TEXT || pid == S2C_SET_TITLE_TEXT || pid == S2C_SET_SUBTITLE_TEXT {
         combat.title_events += 1u64
-        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) && !txt.is_empty() {
-            let tag = if pid == S2C_SET_ACTION_BAR_TEXT { "[Action] " } else if pid == S2C_SET_TITLE_TEXT { "[Title] " } else { "[Subtitle] " }
-            chat_messages.push("${tag}${txt}")
-            if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) {
+            if pid == S2C_SET_ACTION_BAR_TEXT {
+                combat.show_action_bar(txt)
+            } else if pid == S2C_SET_SUBTITLE_TEXT {
+                combat.subtitle = txt
+            } else {
+                // `Gui.setTitle`: the clock starts with the title, not the subtitle.
+                combat.title = txt
+                combat.title_left = combat.title_fade_in + combat.title_stay + combat.title_fade_out
+            }
         }
+        return true
+    }
+    if pid == S2C_CLEAR_TITLES {
+        combat.title = ""
+        combat.subtitle = ""
+        combat.title_left = 0
+        if raw.len() > 0u64 && raw[0u64] != 0u8 { combat.title_fade_in = 10; combat.title_stay = 70; combat.title_fade_out = 20 }
         return true
     }
     if pid == S2C_SET_TITLES_ANIMATION {
@@ -1252,8 +1304,7 @@ pub fn apply_combat_play_packet(
                 if found_local {
                     if combat.riding_vehicle_eid != veh_eid {
                         // Exact `en_us.json` `mount.onboard` (`"Press %1$s to Dismount"`) + `key.keyboard.left.shift` (`"Left Shift"`).
-                        chat_messages.push("[Action] Press Left Shift to Dismount")
-                        if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+                        combat.show_action_bar("Press Left Shift to Dismount")
                     }
                     combat.riding_vehicle_eid = veh_eid
                 } else if combat.riding_vehicle_eid == veh_eid {
@@ -1332,6 +1383,9 @@ pub fn apply_combat_play_packet(
                 if slot_id == 0u8 && world.entities.lookup(eid) is .Some(ent) {
                     let next_st = if item.count <= 0 || item.item_id <= 0 || item.item_id >= 25_536 { 0u16 } else { (40_000 + item.item_id).to_u16() }
                     if ent.item_state != next_st { ent.item_state = next_st; world.entities.insert(eid, ent); world.entities_dirty = true }
+                } else if slot_id == 6u8 && world.entities.lookup(eid) is .Some(ent) && ent.entity_type != ENTITY_TYPE_HORSE {
+                    let worn: u16 = if item.count > 0 && item.item_id > 0 && item.item_id < 65_535 { item.item_id.to_u64().to_u16() } else { 0u16 }
+                    if ent.body_item != worn { ent.body_item = worn; world.entities.insert(eid, ent); world.entities_dirty = true }
                 } else if slot_id == 6u8 && world.entities.lookup(eid) is .Some(ent) && ent.entity_type == ENTITY_TYPE_HORSE {
                     // Body slot: horse armour material in flag bits 4..6 (iron, gold, diamond, leather).
                     let material: u8 = if item.count > 0 && item.item_id >= 1_124 && item.item_id <= 1_127 { (item.item_id - 1_123).to_u8() } else { 0u8 }
@@ -1636,7 +1690,10 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     let ab_b = std.bytes.Bytes.with_capacity(16u64)
     ab_b.push_byte(8u8); ab_b.push_u16_be(2u16); ab_b.push_bytes(std.bytes.of_str("Go").view_of())
     assert apply_combat_play_packet(S2C_SET_ACTION_BAR_TEXT, ab_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.title_events == 1u64 && chat_log.len() == 4u64
+    assert cs.title_events == 1u64 && cs.action_bar == "Go" && cs.action_bar_left == 60
+    for _ in 0i32..41i32 { cs.tick_titles() }
+    // `Gui.renderOverlayMessage` fades over the last 20 ticks.
+    assert cs.action_bar_alpha() < 1.0f32 && cs.action_bar_alpha() > 0.9f32
     let ta_b = std.bytes.Bytes.with_capacity(12u64)
     ta_b.push_u32_be(5u32); ta_b.push_u32_be(40u32); ta_b.push_u32_be(10u32)
     assert apply_combat_play_packet(S2C_SET_TITLES_ANIMATION, ta_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
