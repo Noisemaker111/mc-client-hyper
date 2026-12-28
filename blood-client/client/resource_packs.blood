@@ -6,6 +6,11 @@ namespace voxel_client
 
 priv fn is_words(path: str) -> bool { path.contains("/lang/") && path.ends_with(".json") }
 
+/// Where the stack keeps every pack's version of an atlas file, for all their sources count.
+pub fn joined_file(path: str) -> str { "joined/${path}" }
+
+priv fn is_atlas(path: str) -> bool { path.starts_with("assets/minecraft/atlases/") }
+
 /// The fields of a JSON object, without its braces; empty for anything else.
 priv fn object_body(raw: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
@@ -211,6 +216,15 @@ pub fn stacked_packs(base: [u8], packs: [Vec<u8>]) -> Option<Vec<u8>> {
             // How a picture moves or stretches counts only from its own pack or one above.
             let card_of = "$path.mcmeta"
             if path.ends_with(".png") && files.lookup(card_of).is_none() { let _ = whole.remove(card_of) }
+            if is_atlas(path) {
+                let below = match try whole.bytes(joined_file(path), opts) { .Ok(all) => all, .Err(_) => (try whole.bytes(path, opts)).ok() ?? [] }
+                let both: Vec<u8> = []
+                for part in ["{\"joined\":", if below.len() > 0u64 { std.text.from_utf8_lossy(below.view_of()) } else { "{}" }, ",\"joined\":", std.text.from_utf8_lossy(text.view_of()), "}"] {
+                    let raw: [u8] = part
+                    for b in 0u64..raw.len() { both.push(raw[b]) }
+                }
+                let _ = try whole.put(joined_file(path), both.view_of(), .Stored)
+            }
             let _ = try whole.put(path, text.view_of(), .Stored)
         }
     }
@@ -264,9 +278,9 @@ priv fn read_words(raw: [u8], mut out: Vec<(str, str)>) fails { std.json.Bad } {
 /// The folders of `assets/minecraft` this client reads anything from.
 priv fn is_read(kind: str) -> bool {
     match kind {
-        "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "sounds" | "texts" => true,
+        "atlases" | "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "sounds" | "texts" => true,
         "textures/block" | "textures/colormap" | "textures/entity" | "textures/environment" | "textures/font" | "textures/gui" => true,
-        "textures/item" | "textures/map" | "textures/misc" | "textures/mob_effect" | "textures/models" | "textures/painting" | "textures/particle" => true,
+        "textures/item" | "textures/map" | "textures/misc" | "textures/mob_effect" | "textures/models" | "textures/painting" | "textures/particle" | "textures/trims" => true,
         _ => false,
     }
 }
