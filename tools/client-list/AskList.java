@@ -90,7 +90,11 @@ public class AskList {
         "sends play/use_item",
         "sends play/use_item_on");
     /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
-    static final Set<String> HANDLED = Set.of("handles play/player_info_update",
+    static final Set<String> HANDLED = Set.of("handles play/set_entity_motion",
+        "handles play/explode",
+        "handles play/add_experience_orb",
+        "handles play/take_item_entity",
+        "handles play/player_info_update",
         "handles play/player_info_remove",
         "handles play/award_stats",
         "handles play/hurt_animation",
