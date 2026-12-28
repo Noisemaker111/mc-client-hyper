@@ -43,12 +43,12 @@ final class AskBlocks {
 
     static boolean drawn(BlockState s) { return s.getRenderShape() == RenderShape.MODEL || !s.getFluidState().isEmpty(); }
 
-    /** All 26,684 states, each alone in daylight, three blocks apart, in sections far and near of zero. */
+    /** Every state that is not air, each alone in daylight, three blocks apart, in sections far and near of zero. */
     static void everyState() {
         World w = null;
         int n = 0;
         for (BlockState s : Block.BLOCK_STATE_REGISTRY) {
-            if (!drawn(s)) continue;
+            if (s.isAir()) continue; // what is never drawn (a barrier, a moving piston) is asked too: nothing may be there
             if (n % 125 == 0) worlds.add(w = new World("alone", n / 125 % 7 * 9 - 30, n / 125 % 5 + 3, n / 125 % 11 * 13 - 60, 1, 1, 1));
             int i = n++ % 125;
             BlockPos p = w.local(1 + i % 5 * 3, 1 + i / 25 * 3, 1 + i / 5 % 5 * 3);

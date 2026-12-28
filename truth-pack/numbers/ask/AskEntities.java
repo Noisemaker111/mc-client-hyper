@@ -218,9 +218,10 @@ final class Drawing implements MultiBufferSource {
         final List<int[]> look = new ArrayList<>(); // rgba, overlay u v, light block sky
         final List<Integer> under = new ArrayList<>(); // the step of Steps it was drawn under
         float[] p; int[] l;
+        float du, dv; // how far its render type has moved the texture along: a breeze's wind, a wither's armour
         @Override public VertexConsumer addVertex(float x, float y, float z) { p = new float[] { x, y, z, 0, 0, 0, 0, 0 }; l = new int[] { -1, 0, 10, 240, 240 }; at.add(p); look.add(l); under.add(Steps.now == null ? -1 : Steps.now.at); return this; }
         @Override public VertexConsumer setColor(int r, int g, int b, int a) { l[0] = r << 24 | g << 16 | b << 8 | a; return this; }
-        @Override public VertexConsumer setUv(float u, float v) { p[3] = u; p[4] = v; return this; }
+        @Override public VertexConsumer setUv(float u, float v) { p[3] = u + du; p[4] = v + dv; return this; }
         @Override public VertexConsumer setUv1(int u, int v) { l[1] = u; l[2] = v; return this; }
         @Override public VertexConsumer setUv2(int u, int v) { l[3] = u; l[4] = v; return this; }
         @Override public VertexConsumer setNormal(float x, float y, float z) { p[5] = x; p[6] = y; p[7] = z; return this; }
@@ -236,6 +237,14 @@ final class Drawing implements MultiBufferSource {
         if (t.getClass().getSimpleName().equals("CompositeRenderType")) {
             Object texture = Vanilla.get(Vanilla.get(t, t.getClass(), "state"), stateClass(), "textureState");
             if (texture.getClass().getSimpleName().equals("TextureStateShard")) b.texture = ((Optional<ResourceLocation>) Vanilla.get(texture, texture.getClass(), "texture")).map(ResourceLocation::getPath).orElse("");
+            var moved = (RenderStateShard) Vanilla.get(Vanilla.get(t, t.getClass(), "state"), stateClass(), "texturingState");
+            if (moved.getClass().getSimpleName().equals("OffsetTexturingStateShard")) {
+                Vanilla.set(null, com.mojang.blaze3d.systems.RenderSystem.class, "renderThread", Thread.currentThread());
+                moved.setupRenderState();
+                var by = com.mojang.blaze3d.systems.RenderSystem.getTextureMatrix();
+                b.du = by.m30(); b.dv = by.m31();
+                moved.clearRenderState();
+            }
         }
         b.source = WALK.walk(s -> s.filter(f -> f.getClassName().contains("renderer.entity.") || f.getClassName().contains("renderer.blockentity.") || f.getClassName().contains("BlockEntityWithoutLevel"))
             .filter(f -> !f.getMethodName().contains("lambda") && !f.getClassName().endsWith(".RenderLayer") && !f.getClassName().endsWith(".ItemRenderer")).findFirst().map(f -> f.getClassName().replaceAll(".*\\.", "") + "." + f.getMethodName()).orElse("?"));
