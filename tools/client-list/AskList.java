@@ -90,7 +90,14 @@ public class AskList {
         "sends play/use_item",
         "sends play/use_item_on");
     /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
-    static final Set<String> HANDLED = Set.of("handles play/block_update",
+    static final Set<String> HANDLED = Set.of("handles play/keep_alive",
+        "handles play/ping",
+        "handles play/move_entity_pos",
+        "handles play/move_entity_pos_rot",
+        "handles play/move_entity_rot",
+        "handles play/rotate_head",
+        "handles play/teleport_entity",
+        "handles play/block_update",
         "handles play/section_blocks_update",
         "handles play/add_entity",
         "handles play/remove_entities",
@@ -124,6 +131,9 @@ public class AskList {
         "handles play/set_title_text",
         "handles play/set_titles_animation",
         "handles play/tab_list");
+    /** What the client sends back on its own, seen on what the handles family had it take in. */
+    static final Map<String, String> REPLIED = Map.of("sends play/keep_alive", "keep_alive", "sends play/pong", "ping",
+        "sends play/accept_teleportation", "player_position", "sends play/move_player_pos_rot", "player_position");
     static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
         p.listPackets((type, n) -> {
             boolean in = type.flow() == PacketFlow.CLIENTBOUND;
@@ -132,6 +142,7 @@ public class AskList {
             if (SAID.contains(told)) proof = "^sends\\." + told + ", ";
             if (HANDLED.contains(told)) proof = "^handles\\." + told + ", ";
             if (SIGNING_IN.contains(told)) proof = "^sign_in\\." + told + ", ";
+            if (REPLIED.containsKey(told)) proof = "^handles\\.handles play/" + REPLIED.get(told) + ", reply$";
             add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
         });
     }
