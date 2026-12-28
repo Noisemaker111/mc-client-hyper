@@ -20,6 +20,7 @@ public final class DumpEntityModels {
         "allay", "enderman", "warden",
         "horse", "donkey", "skeleton_horse", "zombie_horse", "horse_armor",
         "slime", "slime#outer", "parrot", "armor_stand",
+        "cow", "mooshroom", "pig", "sheep", "sheep#fur", "chicken", "polar_bear", "panda", "spider", "cave_spider", "iron_golem", "snow_golem",
     };
 
     static Object get(Object of, String name) throws Exception {
