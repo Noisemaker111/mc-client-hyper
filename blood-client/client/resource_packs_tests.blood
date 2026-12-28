@@ -38,3 +38,21 @@ test "a pack's filter takes away what its pattern names" {
     assert !pattern_found("^block/a", "models/block/a.json")
     assert !pattern_found("a\\.json$", "a.json.mcmeta")
 }
+
+test "a pack's name space is its own: its files are found by its name, and its sounds join the game's" {
+    assert asset_file("models", "block/stone", ".json") == "assets/minecraft/models/block/stone.json"
+    assert asset_file("textures", "a_pack:block/lamp", ".png") == "assets/a_pack/textures/block/lamp.png"
+    let book = SoundBook { root: "", events: read_sounds_json(std.bytes.of_str("{\"hit\":{\"sounds\":[\"one\"]},\"gone\":{\"sounds\":[\"one\"]}}").view_of()), hashes: Map.new() }
+    let lower = pack_of([("assets/minecraft/sounds.json", "{\"hit\":{\"sounds\":[\"a_pack:two\"]}}"), ("assets/a_pack/sounds/two.ogg", "two"), ("pack.mcmeta", CARD)])
+    let upper = pack_of([("assets/minecraft/sounds.json", "{\"gone\":{\"replace\":true,\"sounds\":[\"three\"]}}"), ("assets/a_pack/sounds.json", "{\"new\":{\"sounds\":[\"two\"]}}"), ("pack.mcmeta", CARD)])
+    let whole = stacked_packs(pack_of([("assets/minecraft/texts/a.txt", "a")]).view_of(), [lower, upper]) ?? []
+    book.lay_over(whole.view_of())
+    // The event of both packs' lists has the game's own sound and the pack's; the replaced one only its new sound.
+    assert book.events.get_view("hit") is .Some(both) && both.len() == 2u64 && both[0u64].name == "one" && both[1u64].name == "a_pack:two"
+    assert book.events.get_view("gone") is .Some(one) && one.len() == 1u64 && one[0u64].name == "three"
+    assert book.events.get_view("a_pack:new") is .Some(_)
+    provide { std.sys.Host } {
+        assert book.file("a_pack:two") is .Some(ogg) && ogg.len() == 3u64
+        assert book.file("three") is .None
+    }
+}
