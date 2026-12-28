@@ -87,7 +87,11 @@ final class EveryScreen {
         Vanilla.set(mc, MC, "mainRenderTarget", Vanilla.blank(NoTarget.class));
         Vanilla.set(mc, MC, "downloadedPackSource", Vanilla.blank(NoPacks.class));
         var monitors = Vanilla.blank(ScreenManager.class);
-        Vanilla.set(monitors, ScreenManager.class, "monitors", new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>());
+        // One screen to stand on, as anyone who plays has: without it the video settings say there is none.
+        var monitor = Vanilla.blank(Monitor.class); var mode = new VideoMode(1920, 1080, 8, 8, 8, 60);
+        Vanilla.set(monitor, Monitor.class, "videoModes", List.of(mode)); Vanilla.set(monitor, Monitor.class, "currentMode", mode);
+        Vanilla.set(monitors, ScreenManager.class, "monitors", new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(Map.of(1L, monitor)));
+        Vanilla.set(mc.getWindow(), Window.class, "preferredFullscreenVideoMode", Optional.empty());
         Vanilla.set(mc.getWindow(), Window.class, "screenManager", monitors);
         Vanilla.set(mc, MC, "authenticationService", Vanilla.blank(Keys.class));
         Vanilla.set(mc, net.minecraft.util.thread.BlockableEventLoop.class, "pendingRunnables", new java.util.concurrent.ConcurrentLinkedQueue<>());
@@ -329,7 +333,7 @@ final class EveryScreen {
                     if (uv) { int t = at + format.getOffset(VertexFormatElement.UV0); u[i] = bytes.getFloat(t); v[i] = bytes.getFloat(t + 4); }
                     for (int d = 0; d < 4; d++) c[i] |= Math.clamp(Math.round(whole[d] * (coloured ? bytes.get(at + format.getOffset(VertexFormatElement.COLOR) + d) & 255 : 255)), 0, 255) << 8 * d;
                 }
-                String file = "";
+                String file = uv || coloured ? "" : "?"; // with neither picture nor colour (the End's sky behind the credits) only its shader knows
                 if (texture != null && !texture.white) {
                     file = texture.where.getPath();
                     var sprites = Vanilla.atlases.get(texture.where);
