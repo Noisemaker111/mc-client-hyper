@@ -100,8 +100,10 @@ pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hot
         if item.is_empty() { continue }
         let _ = conn.send_use_item(h.to_i32(), aim.yaw, aim.pitch)
         if item_use_takes(name, conn.food, creative, has_arrow, aim.gliding) {
-            out.swing = !is_held_use(name)
-            if is_held_use(name) { out.held = h.to_u8() + 1u8 }
+            // A loaded crossbow goes off at once.
+            let holds = is_held_use(name) && !(name == "crossbow" && item.charged != 0u8)
+            out.swing = !holds
+            if holds { out.held = h.to_u8() + 1u8 }
             return out
         }
     }
@@ -179,6 +181,12 @@ test "bread is eaten while looking at a block, and a shield in the other hand ri
         conn.container.player_slots[45u64] = pressed_stack("shield")
         let before = conn.packets_out
         assert conn.start_use(mut world, 0u32, aim).held == 2u8 && conn.packets_out - before == 6u64
+
+        let loaded = pressed_stack("crossbow")
+        loaded.charged = 1u8
+        conn.container.player_slots[36u64] = loaded
+        conn.container.player_slots[45u64] = ContainerSlotItem.empty()
+        assert conn.start_use(mut world, 0u32, UseAim {}).held == 0u8
 
         conn.food = 20
         conn.container.player_slots[36u64] = pressed_stack("bread")
