@@ -208,6 +208,8 @@ pub linear struct McClientConn {
     pub boss_bar: BossBarState
     pub scoreboard: Scoreboard
     pub mob_effects: MobEffectsState
+    /// The sign the server has asked the player to write on.
+    pub sign_edit: Option<SignEdit> = .None
     pub rain_level: f32
     pub thunder_level: f32
     pub weather_events_received: u64
@@ -3582,6 +3584,17 @@ pub fn build_container_button_click_payload(window_id: u8, button_id: u8) -> Vec
 }
 
 /// Queues and flushes Play C2S `ContainerButtonClick` (`0x0D`) for Enchanting Table / Loom / Stonecutter buttons.
+/// Sends what has been written on the sign being edited, and stops editing it.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen.removed
+pub fn McClientConn.send_sign_edit(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    let .Some(sign) = conn.sign_edit else { return true }
+    conn.sign_edit = .None
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_sign_update_payload(sign.x, sign.y, sign.z, sign.front, sign.lines[0u64].clone(), sign.lines[1u64].clone(), sign.lines[2u64].clone(), sign.lines[3u64].clone())
+    queue_packet(mut conn.tx, C2S_SIGN_UPDATE, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
 pub fn McClientConn.send_container_button_click(
     mut conn: McClientConn,
     window_id: u8,
@@ -3776,6 +3789,11 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.container.merchant_xp = vxp
         conn.container.merchant_offers = offers_vec
         let _ = apply_screen_sync_packet(packet_id, raw, mut conn.combat, mut conn.chat_messages)
+    } else if packet_id == S2C_OPEN_SIGN_EDITOR {
+        if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, at)) {
+            let (x, y, z) = mc_unpack_block_pos_1211(packed.to_u64())
+            conn.sign_edit = .Some(SignEdit.of(world, x, y, z, at < raw.len() && raw[at] != 0u8))
+        }
     } else if packet_id == S2C_OPEN_SCREEN {
         if (try decode_open_screen_packet(raw)) is .Ok((wid, wtype, title)) {
             let tag = if wtype == 19 { "__merchant__:${title}" } else if wtype == 9 { "__beacon__" } else if wtype == 17 { "__lectern__" } else { title }

@@ -19,6 +19,10 @@ pub const WIDGET_TAB: u8 = 9u8
 /// A black box behind text.
 pub const WIDGET_FILL: u8 = 10u8
 pub const WIDGET_CHECKBOX: u8 = 11u8
+/// A sign's board (its wood in `colour`) and one line written on it (`y` which of four, `h` 1 on a hanging sign).
+pub const WIDGET_SIGN_BOARD: u8 = 16u8
+pub const WIDGET_HANGING_BOARD: u8 = 17u8
+pub const WIDGET_SIGN_LINE: u8 = 18u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -45,6 +49,7 @@ pub struct UiWidget {
     pub opens: str = ""
     /// Inside the scrolling list, which cuts it off at the header and footer.
     pub listed: bool = false
+    pub colour: u32 = 0u32
 }
 
 /// The English string for `key`, or nothing.
@@ -142,6 +147,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if options_list_widgets(name, gui_w, gui_h, scroll, reg, video) is .Some(list) { return .Some(list) }
     if world_setup_widgets(name, words, turned.view_of(), gui_w, gui_h, scroll, reg) is .Some(setup) { return .Some(setup) }
     if block_editor_widgets(name, turned.view_of(), gui_w, gui_h, reg) is .Some(editor) { return .Some(editor) }
+    if sign_widgets(name, words, gui_w, gui_h, reg) is .Some(sign) { return .Some(sign) }
     if notice_widgets(name, words, gui_w, gui_h, reg) is .Some(notice) { return .Some(notice) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
@@ -169,7 +175,7 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 /// Whether `name` is a menu drawn over a world.
 pub fn is_world_menu(name: str) -> bool {
     name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
-        || is_world_setup_screen(name) || is_block_editor(name) || is_notice_screen(name) || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
+        || is_world_setup_screen(name) || is_sign_screen(name) || is_block_editor(name) || is_notice_screen(name) || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
         || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen"
 }
 
@@ -329,7 +335,7 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         // `LogoRenderer.renderLogo`: `minecraft.png` then `edition.png`.
         c.blit(mut mesh, gui_w / 2 - 128, 30, 256, 44, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32)
         c.blit(mut mesh, gui_w / 2 - 64, 67, 128, 14, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32)
-    } else if is_block_editor(name) {
+    } else if is_sign_screen(name) || is_block_editor(name) {
         push_transparent_background(mut mesh.vertices, mut mesh.indices)
     } else if create_world_tab(name) >= 0 {
         c.tabbed_backdrop(mut mesh, gui_w, gui_h, widgets, in_world)
@@ -415,7 +421,27 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         // A label may carry its own grey.
         let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT
         let shade = if label && w.value > 0.0f32 { w.value } else if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
-        if w.kind == WIDGET_FILL {
+        if w.kind == WIDGET_SIGN_BOARD {
+            // The board and its post, the sign's model seen from the front at 93.75 pixels to the block.
+            let (at, top) = (SPRITE_SIGN_X + w.colour * 64u32, SPRITE_SIGN_Y)
+            let x = w.x.to_f32()
+            push_sprite_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (x - 46.875f32) * c.scale, 66.25f32 * c.scale, 93.75f32 * c.scale, 46.875f32 * c.scale, at + 2u32, top + 2u32, 24u32, 12u32, 1.0f32)
+            push_sprite_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (x - 3.90625f32) * c.scale, 113.125f32 * c.scale, 7.8125f32 * c.scale, 54.6875f32 * c.scale, at + 2u32, top + 16u32, 2u32, 14u32, 1.0f32)
+        } else if w.kind == WIDGET_HANGING_BOARD {
+            c.blit(mut mesh, w.x - 36, 76, 72, 72, SPRITE_HANGING_X + w.colour * 16u32, SPRITE_SIGN_Y, 16u32, 16u32)
+        } else if w.kind == WIDGET_SIGN_LINE {
+            // A sign's text is 0.9765625 of the screen's and 10 to a line; a hanging sign's is the screen's own and 9.
+            let size = if w.h == 1 { 1.0f32 } else { 0.9765625f32 }
+            let y = if w.h == 1 { 107.0f32 + (w.y * 9).to_f32() } else { 90.0f32 + (w.y * 10 - 20).to_f32() * size }
+            let wide = ui_text_width(w.text.clone(), reg)
+            let x = w.x.to_f32() - (wide / 2).to_f32() * size
+            let (r, g, b) = (((w.colour >> 16u32) & 255u32).to_f32() / 255.0f32, ((w.colour >> 8u32) & 255u32).to_f32() / 255.0f32, (w.colour & 255u32).to_f32() / 255.0f32)
+            push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, x * c.scale, y * c.scale, c.scale * size, w.text.clone(), r, g, b, 1.0f32, false, reg)
+            // The cursor after the line being written.
+            if w.value > 0.0f32 {
+                push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (x + wide.to_f32() * size) * c.scale, y * c.scale, c.scale * size, "_", r, g, b, 1.0f32, false, reg)
+            }
+        } else if w.kind == WIDGET_FILL {
             // Black, edged in the grey of an unfocused `MultiLineTextWidget`'s outline.
             let edge = 160.0f32 / 255.0f32
             let sides: [(i32, i32, i32, i32, f32); 2] = [(0, 0, w.w, w.h, edge), (1, 1, w.w - 2, w.h - 2, 0.0f32)]

@@ -1312,7 +1312,16 @@ priv fn run_interactive_window_client(
         }
         if st.toggle_f3 { show_f3 = !show_f3 }
         let chat_bytes = poll_win32_chat_bytes()
-        if chat_bytes.len() > 0u64 {
+        // A sign being written on takes the keys; Escape closes it and sends what it says.
+        if conn.sign_edit is .Some(sign) {
+            let closed = sign.type_bytes(chat_bytes.view_of(), assets.registry)
+            conn.sign_edit = .Some(sign)
+            if closed || st.escape_pressed {
+                if connected { connected = conn.send_sign_edit() }
+                set_win32_typing(false)
+                paused = false
+            }
+        } else if chat_bytes.len() > 0u64 {
             if chat_input.apply_bytes(chat_bytes.view_of()) is .Some(submitted_chat) && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_chat_or_command(submitted_chat)
             }
@@ -1321,7 +1330,7 @@ priv fn run_interactive_window_client(
             if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
             else { conn.container.open_player_inventory() }
         }
-        if st.escape_pressed { if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } } else if !chat_input.open {
+        if st.escape_pressed && conn.sign_edit.is_none() { if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } } else if !chat_input.open {
             // Escape opens the pause menu, steps back through its screens, and closes it.
             if !paused { paused = true; menu_name = "PauseScreen"; menu_turned.clear() } else {
                 menu_name = menu_parent(menu_name, true)
@@ -1345,6 +1354,10 @@ priv fn run_interactive_window_client(
                 }
                 if action == ACTION_SLIDE { sliding = opens.clone() }
                 if action == ACTION_OPEN { menu_name = opens; menu_scroll = 0 }
+                if action == ACTION_DONE && is_sign_screen(menu_name) {
+                    if connected { connected = conn.send_sign_edit() }
+                    set_win32_typing(false)
+                }
                 if action == ACTION_DONE { menu_name = menu_parent(menu_name, true); menu_scroll = 0 }
                 if action == ACTION_DISCONNECT { leave = true }
             }
@@ -1367,6 +1380,11 @@ priv fn run_interactive_window_client(
         if connected {
             let wait_ns: u64 = if world.loaded_chunks.len() == 0u64 { 5_000_000u64 } else { 0u64 }
             connected = conn.poll_step(mut world, wait_ns)
+            if conn.sign_edit is .Some(sign) && !(paused && is_sign_screen(menu_name)) {
+                paused = true; menu_name = sign.screen(); menu_turned.clear(); menu_scroll = 0
+                conn.sign_edit = .Some(sign)
+                set_win32_typing(true)
+            }
             if conn.pos_synced_from_server {
                 conn.pos_synced_from_server = false
                 let sx = conn.player_x.to_f32(); let sy = conn.player_y.to_f32(); let sz = conn.player_z.to_f32()
