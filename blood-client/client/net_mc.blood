@@ -45,6 +45,7 @@ pub const S2C_SET_EXPERIENCE: i32 = 0x5c
 pub const S2C_SET_HEALTH: i32 = 0x5d
 pub const S2C_SET_TIME: i32 = 0x64
 pub const S2C_SYSTEM_CHAT: i32 = 0x6c
+pub const S2C_TAB_LIST: i32 = 0x6d
 pub const S2C_TELEPORT_ENTITY: i32 = 0x70
 pub const S2C_UPDATE_ATTRIBUTES: i32 = 0x75
 
@@ -208,6 +209,9 @@ pub linear struct McClientConn {
     pub combat: CombatSyncState = CombatSyncState.new()
     pub connect_ns: u64
     pub started_ns: u64
+    pub player_status_by_uuid: Map<str, PlayerStatus> = Map.new()
+    pub tab_header: str = ""
+    pub tab_footer: str = ""
     pub last_error: Option<NetError>
 }
 
@@ -2703,6 +2707,18 @@ pub fn apply_player_info_update_packet(
     player_entity_by_uuid: Map<str, i32>,
     mut world: VoxelWorld,
 ) -> u64 fails { NetError } {
+    let statuses: Map<str, PlayerStatus> = Map.new()
+    apply_player_listing_packet(payload, mut player_names_by_uuid, player_entity_by_uuid, mut world, mut statuses)?
+}
+
+/// `apply_player_info_update_packet`, also keeping what the player list shows of each player.
+pub fn apply_player_listing_packet(
+    payload: [u8],
+    mut player_names_by_uuid: Map<str, str>,
+    player_entity_by_uuid: Map<str, i32>,
+    mut world: VoxelWorld,
+    mut player_status_by_uuid: Map<str, PlayerStatus>,
+) -> u64 fails { NetError } {
     let (actions, p1) = mc_read_u8(payload, 0u64)?
     let (cnt, cur) = mc_read_varint(payload, p1)?
     if cnt < 0 || cnt > 1024 { fail .InvalidLength }
@@ -2749,18 +2765,23 @@ pub fn apply_player_info_update_packet(
                 cur = k2 + ks_len.to_u64()
             }
         }
+        let status = match player_status_by_uuid.lookup(uuid_hex) { .Some(known) => known, .None => PlayerStatus { game_mode: 0, ping: 0, listed: (actions & 0x08u8) == 0u8 } }
         if (actions & 0x04u8) != 0u8 {
-            let (_gm, n1) = mc_read_varint(payload, cur)?
+            let (mode, n1) = mc_read_varint(payload, cur)?
+            status.game_mode = mode
             cur = n1
         }
         if (actions & 0x08u8) != 0u8 {
-            let (_listed, n1) = mc_read_u8(payload, cur)?
+            let (listed, n1) = mc_read_u8(payload, cur)?
+            status.listed = listed != 0u8
             cur = n1
         }
         if (actions & 0x10u8) != 0u8 {
-            let (_ping, n1) = mc_read_varint(payload, cur)?
+            let (ping, n1) = mc_read_varint(payload, cur)?
+            status.ping = ping
             cur = n1
         }
+        player_status_by_uuid.insert(uuid_hex.clone(), status)
         if (actions & 0x20u8) != 0u8 {
             let (has_dn, n1) = mc_read_u8(payload, cur)?
             cur = n1
@@ -3672,6 +3693,11 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if (try decode_disguised_chat_packet(raw)) is .Ok(txt) {
             push_chat_message(mut conn.chat_messages, txt)
         }
+    } else if packet_id == S2C_TAB_LIST {
+        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((header, at)) {
+            conn.tab_header = header
+            if (try extract_network_nbt_text(raw, at)) is .Ok((footer, _)) { conn.tab_footer = footer }
+        }
     } else if packet_id == S2C_BLOCK_DESTRUCTION {
         if (try decode_block_destruction_packet(raw)) is .Ok((_beid, bx, by, bz, stage)) {
             if stage >= 0 && stage <= 9 {
@@ -3771,7 +3797,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let _ = world.unload_chunk(fcx, fcz)
     } else if apply_combat_play_packet(packet_id, raw, conn.entity_id, mut conn.view_distance, mut conn.combat, mut conn.chat_messages, mut world) {
     } else if packet_id == S2C_PLAYER_INFO_UPDATE {
-        let _ = try apply_player_info_update_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world)
+        let _ = try apply_player_listing_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world, mut conn.player_status_by_uuid)
     } else if packet_id == S2C_PLAYER_INFO_REMOVE {
         let _ = try apply_player_info_remove_packet(raw, mut conn.player_names_by_uuid, mut conn.player_entity_by_uuid)
     } else if packet_id == S2C_ADD_ENTITY || packet_id == S2C_MOVE_ENTITY_POS || packet_id == S2C_MOVE_ENTITY_POS_ROT || packet_id == S2C_MOVE_ENTITY_ROT || packet_id == S2C_TELEPORT_ENTITY || packet_id == S2C_ROTATE_HEAD || packet_id == S2C_REMOVE_ENTITIES {
