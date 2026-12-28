@@ -3849,6 +3849,25 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.container.merchant_xp = vxp
         conn.container.merchant_offers = offers_vec
         let _ = apply_screen_sync_packet(packet_id, raw, mut conn.combat, mut conn.chat_messages)
+    } else if packet_id == S2C_HORSE_SCREEN_OPEN {
+        // Which window, how many chest columns, and which mob it is of.
+        if (try mc_read_u8(raw, 0u64)) is .Ok((wid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((columns, p2)) {
+                if (try mc_read_i32_be(raw, p2)) is .Ok((eid, _end)) {
+                    if world.entities.lookup(eid) is .Some(mob) && columns >= 0 && columns <= 5 {
+                        let kind = mob.entity_type.to_u64()
+                        let title = match world.entity_names.lookup(eid) {
+                            .Some(named) => named,
+                            .None => {
+                                let names = ENTITY_TYPE_NAMES.split(" ")
+                                if kind < names.len() { "entity.minecraft.${names[kind]}" } else { "" }
+                            },
+                        }
+                        conn.container.open_horse_window(wid, columns.to_u32(), mob.entity_type, eid, title)
+                    }
+                }
+            }
+        }
     } else if packet_id == S2C_UPDATE_RECIPES {
         if (try decode_recipes(raw)) is .Ok(all) { conn.shelf.all = all }
     } else if packet_id == S2C_RECIPE_BOOK {

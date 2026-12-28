@@ -213,6 +213,12 @@ pub struct ContainerScreenState {
     pub enchant_lvl_1: i16 = 0i16
     pub enchant_lvl_2: i16 = 0i16
     pub dynamic_tex_path: str = ""
+    /// The mob whose inventory is open, for a mount's window.
+    pub mount_type: i32 = 0
+    pub mount_eid: i32 = 0
+    /// The mount as its window shows it, built again each frame as it turns to the mouse.
+    pub mount_model: Vec<Vertex> = []
+    pub mount_tilt: f32 = 0.0f32
     pub dynamic_panel_h: u32 = 166u32
     pub dynamic_wtype: i32 = -1
     pub merchant_offer_count: u8 = 0u8
@@ -312,6 +318,10 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
         enchant_lvl_1: st.enchant_lvl_1,
         enchant_lvl_2: st.enchant_lvl_2,
         dynamic_tex_path: st.dynamic_tex_path.clone(),
+        mount_type: st.mount_type,
+        mount_eid: st.mount_eid,
+        mount_model: st.mount_model.clone(),
+        mount_tilt: st.mount_tilt,
         dynamic_panel_h: st.dynamic_panel_h,
         dynamic_wtype: st.dynamic_wtype,
         merchant_offer_count: st.merchant_offer_count,
@@ -488,6 +498,11 @@ pub fn ContainerScreenState.open_server_window(
         }
         // `CrafterMenu` adds its result after the player's slots.
         if window_type == WINDOW_TYPE_CRAFTER_3X3 { st.open_slots.push(ContainerSlotItem.empty()) }
+    } else if horse_columns(window_type).is_some() {
+        st.kind = CONTAINER_DYNAMIC
+        st.dynamic_wtype = window_type
+        st.dynamic_tex_path = ""
+        st.title = title.clone()
     } else if chest_rows(window_type) > 0u32 || window_type == WINDOW_TYPE_BEACON || window_type == WINDOW_TYPE_MERCHANT {
         st.kind = CONTAINER_DYNAMIC
         st.dynamic_wtype = window_type
@@ -516,6 +531,55 @@ pub fn ContainerScreenState.open_server_window(
             }
         }
     }
+}
+
+/// A mount's window has no menu type of its own: below -10, one for each number of chest columns.
+/// @derived net/minecraft/world/inventory/HorseInventoryMenu
+pub fn horse_window_type(columns: u32) -> i32 { -10 - columns.to_i32() }
+
+fn horse_columns(window_type: i32) -> Option<u32> {
+    if window_type > -10 { return .None }
+    .Some((-10 - window_type).to_u32())
+}
+
+/// The saddle, the body armour, the chest's three rows, then your own slots.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleHorseScreenOpen
+pub fn ContainerScreenState.open_horse_window(mut st: ContainerScreenState, window_id: u8, columns: u32, mob: i32, eid: i32, title: str) {
+    st.open_server_window(window_id, horse_window_type(0u32), title)
+    st.dynamic_wtype = horse_window_type(columns)
+    st.mount_type = mob
+    st.mount_eid = eid
+    st.mount_model = []
+    st.dynamic_panel_h = 166u32
+    let own = 2u64 + columns.to_u64() * 3u64
+    st.open_slots = Vec.filled<ContainerSlotItem>(own + 36u64, ContainerSlotItem.empty())
+    for i in 0u64..36u64 {
+        if 9u64 + i < st.player_slots.len() { st.open_slots[own + i] = st.player_slots[9u64 + i] }
+    }
+}
+
+/// The mount in its window, facing the mouse (in GUI pixels) as your own figure does in the inventory.
+/// @derived net/minecraft/client/gui/screens/inventory/InventoryScreen.renderEntityInInventoryFollowsMouse
+pub fn refresh_mount(mut st: ContainerScreenState, world: VoxelWorld, reg: BakedRegistry, mouse_x: i32, mouse_y: i32, gui_w: i32, gui_h: i32) {
+    if st.kind != CONTAINER_DYNAMIC || horse_columns(st.dynamic_wtype).is_none() { return }
+    let look_x = std.f32.atan((((gui_w - 176) / 2 + 52) - mouse_x).to_f32() / 40.0f32)
+    let look_y = std.f32.atan((((gui_h - 166) / 2 + 44) - mouse_y).to_f32() / 40.0f32)
+    let mount = match world.entities.lookup(st.mount_eid) {
+        .Some(seen) => seen,
+        .None => RemoteEntity { entity_id: st.mount_eid, entity_type: st.mount_type, x: 0.0, y: 0.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8 },
+    }
+    mount.x = 0.0
+    mount.y = 0.0
+    mount.z = 0.0
+    mount.walk_phase = 0.0f32
+    mount.yaw_deg = 180.0f32 + look_x * 20.0f32
+    mount.head_yaw_deg = 180.0f32 + look_x * 40.0f32
+    mount.pitch_deg = -look_y * 20.0f32
+    let model: Vec<Vertex> = []
+    let inds: Vec<u32> = []
+    let _ = emit_entity_body(mut model, mut inds, world, mount, reg, 0.0f32)
+    st.mount_model = model
+    st.mount_tilt = look_y * 20.0f32 * 0.0174532925f32
 }
 
 /// The rows of a generic chest window that has no kind of its own (9x1, 9x2, 9x4, 9x5); 0 for any other window.
@@ -939,7 +1003,13 @@ pub fn dynamic_container_slot_gui_pos(wtype: i32, panel_h: u32, slot_idx: u64) -
         WINDOW_TYPE_GENERIC_3X3 => 9u64,
         WINDOW_TYPE_CRAFTER_3X3 => 9u64,
         WINDOW_TYPE_SHULKER_BOX => 27u64,
-        _ => (rows * 9u32).to_u64(),
+        _ => if horse_columns(wtype) is .Some(columns) { 2u64 + columns.to_u64() * 3u64 } else { (rows * 9u32).to_u64() },
+    }
+    if slot_idx < n_top && horse_columns(wtype) is .Some(columns) {
+        if slot_idx < 2u64 { return .Some((8.0f32, 18.0f32 + slot_idx.to_f32() * 18.0f32)) }
+        let k = slot_idx - 2u64
+        let wide = columns.to_u64()
+        return .Some((80.0f32 + (k % wide).to_f32() * 18.0f32, 18.0f32 + (k / wide).to_f32() * 18.0f32))
     }
     if wtype == WINDOW_TYPE_BEACON || wtype == WINDOW_TYPE_MERCHANT {
         // `BeaconMenu` & `MerchantMenu`: the inventory's left edge and top, and the hotbar's top.
@@ -1672,6 +1742,28 @@ pub fn append_container_overlay_mesh(
         push_sprite_rect(mut verts, mut inds, sw, sh, panel_x, panel_y + top.to_f32() * gui_scale, panel_w, 96.0f32 * gui_scale, SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y + 126u32, SPRITE_GUI_CHEST_W, 96u32, 1.0f32)
         push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, loc_title.clone(), 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
         push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + (st.dynamic_panel_h.to_i32() - 94).to_f32() * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+    } else if st.kind == CONTAINER_DYNAMIC && horse_columns(st.dynamic_wtype).is_some() {
+        // `HorseInventoryScreen.renderBg`: what the mob can carry is drawn over the empty window.
+        let columns = horse_columns(st.dynamic_wtype).unwrap_or(0u32)
+        let llama = st.mount_type == ENTITY_TYPE_LLAMA || st.mount_type == ENTITY_TYPE_TRADER_LLAMA
+        let parts: [(bool, u32, f32, f32, u32); 4] = [
+            (true, ART_HORSE_WINDOW, 0.0f32, 0.0f32, 176u32),
+            (columns > 0u32, ART_HORSE_CHEST, 79.0f32, 17.0f32, columns * 18u32),
+            (!llama, ART_HORSE_SADDLE, 7.0f32, 17.0f32, 18u32),
+            (llama || st.mount_type == ENTITY_TYPE_HORSE, if llama { ART_LLAMA_ARMOR } else { ART_HORSE_ARMOR }, 7.0f32, 35.0f32, 18u32),
+        ]
+        for i in 0u64..4u64 {
+            let (shown, art, x, y, wide) = parts[i]
+            if !shown { continue }
+            let (_, u, v, _, high) = realms_art(art)
+            push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + x * gui_scale, panel_y + y * gui_scale, wide.to_f32() * gui_scale, high.to_f32() * gui_scale, u, v, wide, high, 1.0f32)
+        }
+        // Half the mob's height and a quarter block under it sit at the middle of the black box.
+        let tall = if st.mount_type == ENTITY_TYPE_CAMEL { 2.375f32 } else if llama { 1.87f32 } else if st.mount_type == ENTITY_TYPE_DONKEY { 1.5f32 } else { 1.6f32 }
+        push_gui_model(mut verts, mut inds, sw, sh, st.mount_model.view_of(), panel_x + 52.0f32 * gui_scale, panel_y + 44.0f32 * gui_scale, 17.0f32 * gui_scale, tall * 0.5f32 + 0.25f32, st.mount_tilt, true)
+        let said = if st.title.starts_with("entity.minecraft.") { ui_lang(reg, st.title) } else { loc_title.clone() }
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, said, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 72.0f32 * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
     } else if st.kind == CONTAINER_DYNAMIC {
         push_sprite_rect(
             mut verts, mut inds, sw, sh,
