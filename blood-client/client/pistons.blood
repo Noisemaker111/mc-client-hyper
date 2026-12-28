@@ -86,16 +86,7 @@ priv fn VoxelWorld.push_of(world: VoxelWorld, state: u16) -> u16 {
 priv fn VoxelWorld.is_pushable(world: VoxelWorld, state: u16, at: (i32, i32, i32), heading: u64, breaks: bool, way: u64) -> bool {
     let low = dim_min_section_y(world.dimension) * 16
     let high = low + (if world.dimension == DIM_OVERWORLD { 384 } else { 256 })
-    if at.1 < low || at.1 >= high { return false }
-    if is_air_state(state) { return true }
-    if (heading == 0u64 && at.1 == low) || (heading == 1u64 && at.1 == high - 1) { return false }
-    let facts = world.push_of(state)
-    if (facts & PUSH_NEVER) != 0u16 { return false }
-    let reaction = facts & 7u16
-    if reaction == PUSH_BLOCK { return false }
-    if reaction == PUSH_DESTROY { return breaks }
-    if reaction == PUSH_PUSH_ONLY { return heading == way }
-    (facts & PUSH_HOLDS) == 0u16
+    mc_rules.can_push(at.1, low, high - 1, is_air_state(state), world.push_of(state), heading, breaks, way)
 }
 
 /// What one push moves and what it breaks, nearest the piston first.
@@ -253,11 +244,39 @@ priv fn VoxelWorld.move_blocks(mut world: VoxelWorld, piston: (i32, i32, i32), w
     true
 }
 
+/// Read the neighbours where the block arrives, after the piston has moved.
+/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
+priv fn VoxelWorld.piston_neighbors(world: VoxelWorld, at: (i32, i32, i32)) -> [u16; 6] {
+    let around: [u16; 6] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    for side in 0u64..6u64 {
+        let pos = step_to(at, side, 1)
+        around[side] = world.get_block(pos.0, pos.1, pos.2)
+    }
+    around
+}
+
+/// A later member of the same stroke (including the head) can change the
+/// shape of a piece that was already put down. Notify its facing side.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateNeighbourShapes
+priv fn VoxelWorld.settle_piece(mut world: VoxelWorld, at: (i32, i32, i32), state: u16) {
+    let _ = world.set_block(at.0, at.1, at.2, state)
+    for dir in 0u64..6u64 {
+        let pos = step_to(at, dir, 1)
+        let old = world.get_block(pos.0, pos.1, pos.2)
+        if is_air_state(old) || is_moving_piston(old) { continue }
+        let next = mc_rules.connected_1211(old, world.piston_neighbors(pos), dir ^ 1u64)
+        if next != old { let _ = world.set_block(pos.0, pos.1, pos.2, next) }
+    }
+}
+
 /// Puts a moving block down where it is going, at once.
 /// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.finalTick
 priv fn VoxelWorld.end_move(mut world: VoxelWorld, at: (i32, i32, i32)) {
     let .Some(b) = world.moving_blocks.remove(pack_cell(at)) else { return }
-    if is_moving_piston(world.get_block(at.0, at.1, at.2)) { let _ = world.set_block(at.0, at.1, at.2, if b.source { STATE_AIR } else { b.state }) }
+    if is_moving_piston(world.get_block(at.0, at.1, at.2)) {
+        let state = if b.source { STATE_AIR } else { mc_rules.connected_1211(b.state, world.piston_neighbors(at)) }
+        world.settle_piece(at, state)
+    }
 }
 
 /// A piston at `at` fires: 0 pushes, 1 pulls back, 2 lets go of what it holds. Says whether there is a piston.
@@ -289,7 +308,10 @@ pub fn VoxelWorld.piston_fires(mut world: VoxelWorld, at: (i32, i32, i32), actio
             return true
         }
     }
-    let _ = world.set_block(front.0, front.1, front.2, STATE_AIR)
+    // Level.removeBlock restores the fluid in the cell, even on a failed pull.
+    let old = world.get_block(front.0, front.1, front.2)
+    let fluid = if old >= STATE_WATER && old < STATE_LAVA + 16u16 { old } else if holds_water(old) { STATE_WATER } else { STATE_AIR }
+    let _ = world.set_block(front.0, front.1, front.2, fluid)
     true
 }
 
@@ -307,7 +329,10 @@ pub fn VoxelWorld.tick_moving_blocks(mut world: VoxelWorld) {
             if b.waited >= 5u32 {
                 let (x, y, z) = mc_unpack_block_pos_1211(cells[i])
                 let _ = world.moving_blocks.remove(cells[i])
-                if is_moving_piston(world.get_block(x, y, z)) { let _ = world.set_block(x, y, z, b.state) }
+                if is_moving_piston(world.get_block(x, y, z)) {
+                    let state = mc_rules.arrival_1211(b.state, world.piston_neighbors((x, y, z)))
+                    world.settle_piece((x, y, z), state)
+                }
                 continue
             }
             b.waited += 1u32
