@@ -1331,6 +1331,15 @@ priv fn run_interactive_window_client(
                 if connected { connected = conn.send_sign_edit() }
                 paused = false
             }
+        } else if conn.container.is_open() && conn.container.recipes.typing {
+            // The book's search box takes the keys; Escape closes the screen as it does otherwise.
+            for i in 0u64..chat_bytes.len() {
+                if chat_bytes[i] != 27u8 { type_in_recipe_book(mut conn.container, chat_bytes[i]); continue }
+                let wid = conn.container.window_id
+                conn.container.close()
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) }
+                break
+            }
         } else if chat_bytes.len() > 0u64 {
             if chat_input.apply_bytes(chat_bytes.view_of()) is .Some(submitted_chat) && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_chat_or_command(submitted_chat)
@@ -1466,8 +1475,21 @@ priv fn run_interactive_window_client(
             conn.container.hovered_slot = hov
             let hov_erow = container_hit_test_enchant_row(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
             conn.container.hovered_enchant_row = hov_erow
+            let (book_w, book_h) = ((cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32())
+            let (at_x, at_y) = ((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32())
+            refresh_recipe_book(mut conn.container, conn.shelf, book_w, book_h, at_x, at_y)
+            let book_took = false
+            if st.lmb_clicked {
+                match click_recipe_book(mut conn.container, mut conn.shelf, at_x, at_y, book_w, book_h) {
+                    .Elsewhere => {}
+                    .Kept => { book_took = true }
+                    .Settings(book, open, filtering) => { book_took = true; if connected { connected = conn.send_recipe_book_settings(book, open, filtering) } }
+                    .Place(recipe) => { book_took = true; if connected { connected = conn.send_place_recipe(conn.container.window_id, recipe, st.down) } }
+                }
+            }
             let click_mode: i32 = if st.down { 1 } else { 0 } // Shift+click quick-move
-            if st.lmb_clicked && hov_erow >= 0 && connected && conn.phase == ClientPhase.Play {
+            if book_took {
+            } else if st.lmb_clicked && hov_erow >= 0 && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_container_button_click(conn.container.window_id, hov_erow.to_u8())
             } else if st.lmb_clicked && conn.container.title == "__lectern__" {
                 let widgets = lectern_widgets(conn.container, (cur_w / 2u32).to_i32(), assets.registry)
@@ -1483,6 +1505,7 @@ priv fn run_interactive_window_client(
                 predict_container_slot_click(mut conn.container, hov, 1u8, 0); connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, 0)
             }
         } else if !chat_input.open && !paused {
+            conn.container.recipes.typing = false; conn.container.recipes.button_focused = false
             cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32 })
 
             if conn.combat.riding_vehicle_eid > 0 && world.entities.lookup(conn.combat.riding_vehicle_eid) is .Some(veh) {
@@ -1691,7 +1714,7 @@ priv fn run_interactive_window_client(
             upload_gui_background(jar_bytes.view_of(), conn.container)
         }
         // A screen takes the cursor from the world, and a sign the keys as well.
-        let wanted: i32 = if conn.sign_edit.is_some() || draft.open { 2 } else if paused || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
+        let wanted: i32 = if conn.sign_edit.is_some() || draft.open || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
         if wanted != window_mode { window_mode = wanted; set_win32_mode(wanted) }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
         if paused {
