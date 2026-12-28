@@ -212,9 +212,8 @@ pub struct Ambience {
     pub biome: i32 = -1
     pub moodiness: f32 = 0.0f32
     pub was_under: bool = false
-    pub under_fade: i32 = 0
-    /// The water's own loop is running, fading in or out.
-    pub under_loop: bool = false
+    /// How far each of the water's loops has faded in. Going under again starts another beside any still leaving.
+    pub under: Vec<i32> = []
     pub in_column: bool = false
     pub ticked: bool = false
     pub dice: JavaRandom
@@ -241,17 +240,15 @@ priv fn in_head(name: str) -> SoundCue {
 priv fn Ambience.water(mut a: Ambience, m: AmbientMoment, mut cues: Vec<SoundCue>) {
     if m.under_water != a.was_under && !m.spectator {
         cues.push(SoundCue { name: if m.under_water { "ambient.underwater.enter" } else { "ambient.underwater.exit" }, source: SOUND_AMBIENT, x: m.x, y: m.y, z: m.z })
-        if m.under_water { a.under_loop = true }
+        if m.under_water { a.under.push(0) }
         a.was_under = m.under_water
     }
-    if a.under_loop {
-        if a.under_fade < 0 {
-            a.under_loop = false
-            a.under_fade = 0
-        } else {
-            a.under_fade = lesser(a.under_fade + (if m.under_water { 1 } else { -2 }), 40)
-        }
+    let kept: Vec<i32> = []
+    for i in 0u64..a.under.len() {
+        let fade = a.under[i]
+        if fade >= 0 { kept.push(lesser(fade + (if m.under_water { 1 } else { -2 }), 40)) }
     }
+    a.under = move kept
     if m.under_water {
         let roll = a.dice.next_f32()
         if roll < 0.0001f32 { cues.push(in_head("ambient.underwater.loop.additions.ultra_rare")) }
@@ -335,7 +332,9 @@ pub fn Ambience.heard(a: Ambience) -> Vec<(str, f32)> {
     for i in 0u64..a.loops.len() {
         if a.loops[i].fade >= 0 { out.push((a.loops[i].sound.clone(), std.f32.min(a.loops[i].fade.to_f32() / 40.0f32, 1.0f32))) }
     }
-    if a.under_loop && a.under_fade >= 0 { out.push(("ambient.underwater.loop", std.f32.max(0.0f32, std.f32.min(a.under_fade.to_f32() / 40.0f32, 1.0f32)))) }
+    for i in 0u64..a.under.len() {
+        if a.under[i] >= 0 { out.push(("ambient.underwater.loop", std.f32.min(a.under[i].to_f32() / 40.0f32, 1.0f32))) }
+    }
     out
 }
 

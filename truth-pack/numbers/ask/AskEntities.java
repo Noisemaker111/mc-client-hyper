@@ -72,6 +72,8 @@ final class Stage extends ClientLevel {
     /** What it stands on, when particles are asked about: fire smokes only over something. */
     static final BlockPos UNDER = AT.below();
     BlockState under = Blocks.AIR.defaultBlockState();
+    /** What stands around the block that is asked about, where that matters to it. */
+    Map<BlockPos, BlockState> around;
     net.minecraft.world.level.block.entity.BlockEntity held;
 
     /** What the ground is made of, when what falls on it is asked about, and everything that is then thrown up or heard. */
@@ -81,11 +83,11 @@ final class Stage extends ClientLevel {
     boolean real;
     List<Object[]> broken;
     @Override public void addDestroyBlockEffect(BlockPos p, BlockState s) { if (real) broken.add(new Object[] { p, s }); else super.addDestroyBlockEffect(p, s); }
-    @Override public BlockState getBlockState(BlockPos p) { return real ? super.getBlockState(p) : floor != null ? p.getY() < ground - 1 ? Blocks.STONE.defaultBlockState() : p.getY() < ground ? floor : everywhere : p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
+    @Override public BlockState getBlockState(BlockPos p) { return real ? super.getBlockState(p) : around != null ? around.getOrDefault(p, Blocks.AIR.defaultBlockState()) : floor != null ? p.getY() < ground - 1 ? Blocks.STONE.defaultBlockState() : p.getY() < ground ? floor : everywhere : p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
     @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { return real ? super.getBlockEntity(p) : p.equals(AT) ? held : null; }
     /** What fills all of it, when an eye is asked to look through something. */
     BlockState everywhere = Blocks.AIR.defaultBlockState();
-    @Override public FluidState getFluidState(BlockPos p) { return real ? super.getFluidState(p) : (particles || floor != null ? getBlockState(p) : everywhere).getFluidState(); }
+    @Override public FluidState getFluidState(BlockPos p) { return real ? super.getFluidState(p) : around != null ? getBlockState(p).getFluidState() : (particles || floor != null ? getBlockState(p) : everywhere).getFluidState(); }
     /** The first free height of every column, when rain is asked about; under it all is ground, over it open sky. */
     Integer ground;
     @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types t, int x, int z) { return ground == null ? super.getHeight(t, x, z) : floor == null || t.isOpaque().test(floor) ? ground : ground - 1; }
@@ -596,6 +598,45 @@ final class BlockEntities {
     static final List<Case> kept = new ArrayList<>();
     static final Map<String, Set<String>> dropped = new TreeMap<>();
 
+    /** Blocks put down around it, by how far from it they are. */
+    record Built(Map<BlockPos, BlockState> by) {}
+
+    /** A conduit in water, in frames of every size and make: whether it wakes, whether its eye opens, and how all of it turns. */
+    static void conduits() {
+        BlockState water = Blocks.WATER.defaultBlockState(), it = Blocks.CONDUIT.defaultBlockState().setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, true);
+        var pool = new HashMap<BlockPos, BlockState>();
+        for (var p : BlockPos.betweenClosed(-1, -1, -1, 1, 1, 1)) if (!p.equals(BlockPos.ZERO)) pool.put(p.immutable(), water);
+        var ring = new ArrayList<BlockPos>();
+        for (var p : BlockPos.betweenClosed(-2, -2, -2, 2, 2, 2)) {
+            int x = Math.abs(p.getX()), y = Math.abs(p.getY()), z = Math.abs(p.getZ());
+            if ((x == 2 || y == 2 || z == 2) && (x == 0 || y == 0 || z == 0)) ring.add(p.immutable());
+        }
+        Random r = new Random(23);
+        BlockState[] right = { Blocks.PRISMARINE.defaultBlockState(), Blocks.PRISMARINE_BRICKS.defaultBlockState(), Blocks.DARK_PRISMARINE.defaultBlockState(), Blocks.SEA_LANTERN.defaultBlockState() };
+        var seen = new HashSet<String>();
+        java.util.function.BiFunction<Integer, BlockState, Built> frame = (n, of) -> {
+            var all = new ArrayList<>(ring); Collections.shuffle(all, r);
+            var by = new HashMap<>(pool);
+            for (int i = 0; i < n; i++) by.put(all.get(i), of != null ? of : right[r.nextInt(4)]);
+            return new Built(by);
+        };
+        for (int n : new int[] { 1, 2, 5, 13, 30, 40, 65, 66, 100, 131, 132, 170, 198, 500 }) keep(it, "awake for " + n + " ticks", List.of(frame.apply(ring.size(), null), n), seen);
+        for (int n : new int[] { 0, 8, 15, 16, 17, 30, 41, 42 }) keep(it, "with " + n + " blocks of its frame", List.of(frame.apply(n, null), 9), new HashSet<>());
+        for (BlockState of : right) keep(it, "in a frame of " + BuiltInRegistries.BLOCK.getKey(of.getBlock()).getPath(), List.of(frame.apply(ring.size(), of), 9), new HashSet<>());
+        for (var of : List.of(Blocks.PRISMARINE_SLAB, Blocks.PRISMARINE_STAIRS, Blocks.PRISMARINE_WALL, Blocks.DARK_PRISMARINE_STAIRS, Blocks.STONE, Blocks.GLOWSTONE)) keep(it, "in a frame of " + BuiltInRegistries.BLOCK.getKey(of).getPath(), List.of(frame.apply(ring.size(), of.defaultBlockState()), 9), new HashSet<>());
+        // What may stand in its water.
+        for (BlockState in : new BlockState[] { Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.LAVA.defaultBlockState(), Blocks.KELP.defaultBlockState(), Blocks.SEAGRASS.defaultBlockState(), Blocks.BUBBLE_COLUMN.defaultBlockState(), Blocks.WATER.defaultBlockState().setValue(net.minecraft.world.level.block.LiquidBlock.LEVEL, 3), Blocks.OAK_STAIRS.defaultBlockState(), Blocks.OAK_STAIRS.defaultBlockState().setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, true), Blocks.ICE.defaultBlockState() })
+            for (BlockPos at : new BlockPos[] { new BlockPos(0, 1, 0), new BlockPos(-1, -1, 1) }) {
+                var by = new HashMap<>(frame.apply(ring.size(), null).by); by.put(at, in);
+                keep(it, "beside " + in.toString().replaceAll("Block\\{minecraft:|\\}", "") + " at " + at.toShortString(), List.of(new Built(by), 9), new HashSet<>());
+            }
+        // It looks around every fortieth tick only.
+        for (int n : new int[] { 29, 30, 31, 60 }) {
+            keep(it, "its frame built " + n + " ticks ago", List.of(new Built(pool), 10, frame.apply(ring.size(), null), n), new HashSet<>());
+            keep(it, "its water gone " + n + " ticks ago", List.of(frame.apply(ring.size(), null), 10, new Built(Map.of(new BlockPos(0, 1, 0), Blocks.AIR.defaultBlockState())), n), new HashSet<>());
+        }
+    }
+
     static byte[] encode(Packet<?> p) {
         ByteBuf b = Unpooled.buffer();
         AskEntities.codec.encode(b, (Packet<? super ClientGamePacketListener>) p);
@@ -608,8 +649,12 @@ final class BlockEntities {
         var be = ((net.minecraft.world.level.block.EntityBlock) state.getBlock()).newBlockEntity(Stage.AT, state);
         stage.held = be;
         be.setLevel(stage);
-        stage.getLevelData().setGameTime(0);
+        // Something built around it is looked at every fortieth tick, from the first on.
+        boolean built = steps.stream().anyMatch(s -> s instanceof Built);
+        stage.around = built ? new HashMap<>(Map.of(Stage.AT, state)) : null;
+        stage.getLevelData().setGameTime(built ? -1 : 0);
         for (Object s : steps) {
+            if (s instanceof Built b) { b.by.forEach((p, what) -> stage.around.put(Stage.AT.offset(p), what)); continue; }
             if (s instanceof byte[] raw) { ((Packet<ClientGamePacketListener>) codecPacket(raw)).handle(Stage.connection); continue; }
             net.minecraft.world.level.block.entity.BlockEntityTicker ticker = ((net.minecraft.world.level.block.EntityBlock) state.getBlock()).getTicker(stage, state, be.getType());
             for (int i = 0; i < (Integer) s; i++) { stage.getLevelData().setGameTime(stage.getGameTime() + 1); if (ticker != null) ticker.tick(stage, Stage.AT, state, be); }
@@ -617,7 +662,8 @@ final class BlockEntities {
         Drawing d = new Drawing();
         PoseStack pose = Steps.stack();
         pose.translate(-0.5f, 0, -0.5f);
-        renderer(be).render(be, 1f, pose, d, LevelRenderer.getLightColor(stage, Stage.AT), net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY);
+        renderer(be).render(be, built ? 0f : 1f, pose, d, LevelRenderer.getLightColor(stage, Stage.AT), net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY);
+        stage.around = null;
         return Steps.quads(d);
     }
     /** Water around a block is asked with the blocks. */
@@ -687,6 +733,7 @@ final class BlockEntities {
             for (int type = 0; type < 3; type++) for (int value = 0; value < 6; value++)
                 for (int n : new int[] { 4, 12 }) keep(plain, "block event " + type + " " + value, List.of(encode(new ClientboundBlockEventPacket(Stage.AT, block, type, value)), n), seen);
         }
+        conduits();
 
         var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
         var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
@@ -694,7 +741,10 @@ final class BlockEntities {
         q.writeInt(kept.size()); o.writeInt(kept.size());
         for (Case c : kept) {
             q.writeShort(net.minecraft.world.level.block.Block.getId(c.state)); q.writeShort(c.steps.size());
-            for (Object s : c.steps) if (s instanceof byte[] raw) { q.writeByte(0); q.writeInt(raw.length); q.write(raw); } else { q.writeByte(1); q.writeInt((Integer) s); }
+            for (Object s : c.steps)
+                if (s instanceof byte[] raw) { q.writeByte(0); q.writeInt(raw.length); q.write(raw); }
+                else if (s instanceof Built b) { q.writeByte(2); q.writeShort(b.by.size()); for (var e : new TreeMap<>(b.by).entrySet()) { q.writeByte(e.getKey().getX() + 2); q.writeByte(e.getKey().getY() + 2); q.writeByte(e.getKey().getZ() + 2); q.writeShort(net.minecraft.world.level.block.Block.getId(e.getValue())); } }
+                else { q.writeByte(1); q.writeInt((Integer) s); }
             var be = ((net.minecraft.world.level.block.EntityBlock) c.state.getBlock()).newBlockEntity(Stage.AT, c.state);
             String state = c.state.toString().replaceAll(".*\\}", "");
             o.writeUTF(BuiltInRegistries.BLOCK.getKey(c.state.getBlock()).getPath()); o.writeUTF(c.kind + (c.kind.equals("standing") ? " " + state : ""));
