@@ -223,6 +223,8 @@ pub struct VoxelWorld {
     /// The last block event at each position, keyed by the packed position, and the ticks it is timed in.
     pub block_events: Map<u64, BlockEventState>
     pub anim_ticks: f32 = 0.0f32
+    /// What the server says each block entity holds, by packed position.
+    pub block_entities: Map<u64, BlockEntityData>
     pub sections: Map<SectionKey, Chunk>
     pub column_ys: Map<ChunkColKey, Vec<i32>>
     pub loaded_chunks: Set<ChunkColKey>
@@ -305,6 +307,7 @@ pub struct VoxelWorld {
 pub fn VoxelWorld.new() -> VoxelWorld {
     VoxelWorld {
         block_events: Map.new(),
+        block_entities: Map.new(),
         colliders: Vec.new(),
         sections: Map.new(),
         column_ys: Map.new(),
@@ -383,6 +386,7 @@ pub fn VoxelWorld.block_motion(world: VoxelWorld, pos: u64) -> BlockMotion {
 pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.sections = Map.new()
     world.block_events = Map.new()
+    world.block_entities = Map.new()
     world.column_ys = Map.new()
     world.loaded_chunks = Set.new()
     world.dirty_chunks = Set.new()
@@ -502,6 +506,8 @@ pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk)
         let _ = world.light_dirty_chunks.insert(col)
     }
     mark_columns_around_dirty(mut world, cx, cz)
+    world.forget_block_entities(cx, cz)
+    for i in 0u64..dc.block_entities.len() { world.block_entities.insert(dc.block_entities[i].0, dc.block_entities[i].1.clone()) }
 
     world.total_chunks_applied += 1u64
     world.total_sections_decoded += dc.sections_decoded
@@ -1203,6 +1209,17 @@ priv fn get_or_alloc_gpu_slots(mut world: VoxelWorld, col: ChunkColKey) -> Optio
     .Some(slots)
 }
 
+/// Drops what the block entities of a column held.
+priv fn VoxelWorld.forget_block_entities(mut world: VoxelWorld, cx: i32, cz: i32) {
+    let gone: Vec<u64> = []
+    let held = world.block_entities.keys_view()
+    for i in 0u64..held.len() {
+        let (x, _y, z) = mc_unpack_block_pos_1211(held[i])
+        if floor_div_16(x) == cx && floor_div_16(z) == cz { gone.push(held[i]) }
+    }
+    for i in 0u64..gone.len() { let _ = world.block_entities.remove(gone[i]) }
+}
+
 /// Unloads a chunk column `(cx, cz)` on `S2C_FORGET_LEVEL_CHUNK (0x21)`, reclaiming its
 /// sections, bounds, and 3-pass GPU slots for reuse when walking across a live server.
 /// @derived net/minecraft/client/multiplayer/ClientChunkCache
@@ -1213,6 +1230,7 @@ pub fn VoxelWorld.unload_chunk(mut world: VoxelWorld, cx: i32, cz: i32) -> bool 
         for i in 0u64..ys.len() { let _ = world.sections.remove(SectionKey { cx, sy: ys[i], cz }) }
     }
     let _ = world.loaded_chunks.remove(col)
+    world.forget_block_entities(cx, cz)
     let _ = world.dirty_chunks.remove(col)
     let _ = world.light_dirty_chunks.remove(col)
     let _ = world.chunk_stats.remove(col)
@@ -1759,11 +1777,16 @@ pub struct EntityMeshes {
 /// entity is added here and nowhere else.
 /// @derived net/minecraft/client/renderer/LevelRenderer.renderLevel
 pub fn build_entity_meshes(world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> EntityMeshes {
-    let avatar_mesh = build_entities_mob_mesh(world, reg, anim_time_sec); append_nether_mobs_mesh(mut avatar_mesh, world); append_extra_mobs_mesh(mut avatar_mesh, world); append_more_mobs_mesh(mut avatar_mesh, world); append_paintings_mesh(mut avatar_mesh, world, reg); append_minecart_contents_mesh(mut avatar_mesh, world, reg); append_open_shulker_lids_mesh(mut avatar_mesh, world); append_block_entities_mesh(mut avatar_mesh, world, reg)
-    if world.dimension == DIM_NETHER { relight_quads_for_nether(mut avatar_mesh) }
+    let avatar_mesh = build_entities_mob_mesh(world, reg, anim_time_sec); append_nether_mobs_mesh(mut avatar_mesh, world); append_extra_mobs_mesh(mut avatar_mesh, world); append_more_mobs_mesh(mut avatar_mesh, world); append_paintings_mesh(mut avatar_mesh, world, reg); append_minecart_contents_mesh(mut avatar_mesh, world, reg); append_open_shulker_lids_mesh(mut avatar_mesh, world)
+    let block_layers = ChunkMesh.empty()
+    append_block_entities_mesh(mut avatar_mesh, mut block_layers, world, reg)
+    if world.dimension == DIM_NETHER { relight_quads_for_nether(mut avatar_mesh); relight_quads_for_nether(mut block_layers) }
     apply_entity_eye_light_and_equipment(mut avatar_mesh, world, reg)
     let beam_mesh = build_crystal_beams_mesh(world, anim_time_sec); append_entity_ground_shadows(mut beam_mesh, world, reg); append_slime_outer_layer_mesh(mut beam_mesh, world); append_breeze_mesh(mut avatar_mesh, mut beam_mesh, world, anim_time_sec); append_beacon_beams_mesh(mut avatar_mesh, mut beam_mesh, world); append_allay_mesh(mut beam_mesh, world, anim_time_sec); append_vex_mesh(mut beam_mesh, world, anim_time_sec); append_warden_glow_mesh(mut beam_mesh, world, anim_time_sec)
     append_text_displays(mut avatar_mesh, mut beam_mesh, world, reg)
+    append_mesh_into(mut beam_mesh.vertices, mut beam_mesh.indices, block_layers)
+    beam_mesh.raw_exposed_faces += block_layers.raw_exposed_faces
+    beam_mesh.greedy_quads += block_layers.greedy_quads
     EntityMeshes { solid: move avatar_mesh, see_through: move beam_mesh }
 }
 

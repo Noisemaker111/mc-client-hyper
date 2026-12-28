@@ -2012,3 +2012,38 @@ test "a Nether light update lands in the section its mask bit names" {
     assert above == 7u8
     assert below == 0u8
 }
+
+priv fn push_nbt_name(mut out: std.bytes.Bytes, kind: u8, name: str) {
+    out.push_byte(kind)
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+}
+
+test "a banner's patterns and a pot's sherds are read from block entity data, and go with their chunk" {
+    let world = VoxelWorld.new()
+    let at = mc_pack_block_pos_1211(3, 70, -2)
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(at)
+    mc_write_varint(mut raw, 19)
+    raw.push_byte(10u8)
+    push_nbt_name(mut raw, 9u8, "patterns")
+    raw.push_byte(10u8); raw.push_u32_be(1u32)
+    push_nbt_name(mut raw, 8u8, "color")
+    raw.push_u16_be(3u16); raw.push_str("red")
+    push_nbt_name(mut raw, 8u8, "pattern")
+    raw.push_u16_be(17u16); raw.push_str("minecraft:creeper")
+    raw.push_byte(0u8)
+    push_nbt_name(mut raw, 9u8, "sherds")
+    raw.push_byte(8u8); raw.push_u32_be(2u32)
+    raw.push_u16_be(15u16); raw.push_str("minecraft:brick")
+    raw.push_u16_be(29u16); raw.push_str("minecraft:prize_pottery_sherd")
+    raw.push_byte(0u8)
+    assert apply_block_entity_data_packet(raw.view_of(), mut world)
+    let .Some(told) = world.block_entities.lookup(at) else { assert false; return }
+    assert told.patterns.len() == 1u64 && told.patterns[0u64].1 == 14u8
+    assert BANNER_PATTERNS[told.patterns[0u64].0.to_u64()] == "creeper"
+    assert told.sherds[0u64] == -1 && POTTERY_SHERDS[told.sherds[1u64].to_u64()] == "prize"
+    let _ = world.loaded_chunks.insert(ChunkColKey { cx: 0, cz: -1 })
+    let _ = world.unload_chunk(0, -1)
+    assert world.block_entities.len() == 0u64
+}
