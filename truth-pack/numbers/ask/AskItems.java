@@ -131,7 +131,9 @@ final class AskItems {
         Vanilla.start();
         stage = Stage.start();
         var mc = Vanilla.minecraft;
-        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "localGameProfile", new com.mojang.authlib.GameProfile(AskEntities.WHO, "Steve"));
+        UUID who = new UUID(0, 0); // whoever vanilla gives Steve's skin
+        for (long i = 0; !net.minecraft.client.resources.DefaultPlayerSkin.get(who).texture().getPath().endsWith("wide/steve.png"); i++) who = new UUID(0, i);
+        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "localGameProfile", new com.mojang.authlib.GameProfile(who, "Steve"));
         me = new LocalPlayer(mc, stage, Stage.connection, new StatsCounter(), new ClientRecipeBook(), false, false);
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "player", me);
         me.setPos(Stage.X, Stage.Y, Stage.Z);

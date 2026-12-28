@@ -6,8 +6,9 @@ import type { Report } from "./report";
 const POSITION = 0.004, COLOUR = 6, LIGHT = 5; // blocks, 0..255, 0..240 (16 a level)
 const ACROSS = [0.08, 0.31, 0.69, 0.92]; // as answer.blood samples a quad
 const MIDDLE = [8.5, 65, 8.5]; // where the asked entity stands
+const PLAIN = /^(standing|in the main hand$)/; // how a thing is asked first: what is wrong here is wrong in every other case too
 const UNLIT = /^(eyes|energy_swirl|entity_translucent_emissive|beacon_beam|lightning|dragon_|end_portal|end_gateway)/;
-const SHADED = /^(entity_(?!alpha|shadow|glint)|item_entity|armor_cutout|breeze_wind)/; // the shaders that mix two lights by the normal
+export const SHADED = /^(entity_(?!alpha|shadow|glint)|item_entity|armor_cutout|breeze_wind)/; // the shaders that mix two lights by the normal
 const BLENDED = /translucent|breeze_wind|energy_swirl|eyes|beacon_beam|shadow|lightning/;
 
 interface Quad { pos: number[]; look: Float32Array /* 16 points of r g b a, before light */; sky: number; blk: number; seen: boolean; blended: boolean; from: string; texture: string; known: boolean; used?: boolean }
@@ -18,6 +19,9 @@ const levelOf = (v: number) => { const b = v / 255; return (240 * 4 * b) / (1 + 
 
 /** Block entities, whose quads may come from the client's section mesh as well as from its entity meshes. */
 export const compareBlockEntities = (said: Buffer, ours: Buffer, report: Report, jar: () => Jar) => compareDrawn(said, ours, report, jar, 5);
+
+/** The viewer's own hands: one mesh, where the eye is. */
+export const compareHands = (said: Buffer, ours: Buffer, report: Report, jar: () => Jar) => compareDrawn(said, ours, report, jar, 1);
 
 /** Skips one case's quads, so the names at the end can be read first. */
 function skip(r: Reader) { for (let n = r.i32(); n > 0; n--) { r.at += 9; const looks = r.u8(); r.at += looks * 8 + 40; } }
@@ -48,8 +52,8 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
     if (!atRest.has(thing)) atRest.set(thing, new Set());
     const known = atRest.get(thing)!;
     const wrong = (check: string, what: string, detail: string) => {
-      if (kind.startsWith("standing")) known.add(what);
-      report.wrong(`${name}/${check}`, kind.startsWith("standing") || known.has(what) ? what : `${kind}: ${what}`, thing, `${kind}: ${detail}`);
+      if (PLAIN.test(kind)) known.add(what);
+      report.wrong(`${name}/${check}`, PLAIN.test(kind) || known.has(what) ? what : `${kind}: ${what}`, thing, `${kind}: ${detail}`);
     };
     const visible = piled(theirs.filter((q) => q.seen)), drawn = piled(own.filter((q) => q.seen));
     if (visible.length > 0 && drawn.length === 0) {

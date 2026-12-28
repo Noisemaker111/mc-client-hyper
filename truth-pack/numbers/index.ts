@@ -12,14 +12,15 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { compareBlocks } from "./compare-blocks";
-import { compareBlockEntities, compareDrawn } from "./compare-drawn";
+import { compareBlockEntities, compareDrawn, compareHands } from "./compare-drawn";
 import { compareSky } from "./compare-sky";
+import { compareSlots } from "./compare-slots";
 import { Jar } from "./jar";
 import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky };
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots };
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))

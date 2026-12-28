@@ -316,6 +316,49 @@ priv fn answer_sky(mut q: Question, mut out: std.bytes.Bytes, packer: DynamicAtl
     }
 }
 
+/// The next item stack, as a server sends it.
+priv fn Question.stack(mut q: Question) -> ContainerSlotItem {
+    let len = q.short().to_u64()
+    q.at += len
+    let .Ok((item, _)) = try mc_read_wire_slot_1211(q.raw.slice(q.at - len, q.at), 0u64) else { return ContainerSlotItem.empty() }
+    item
+}
+
+/// Both hands for each pair of items, from where the asked viewer stood and looked.
+priv fn answer_hands(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let turn = 0.017453292f32
+    let cam = Camera.from_angles(math.Vec3.new(8.5f32, 65.0f32, 8.5f32), 20.0f32 * turn, 10.0f32 * turn, 1280u32, 720u32)
+    let cases = q.int()
+    for _ in 0..cases {
+        let main = q.stack()
+        let off = q.stack()
+        let using = q.byte()
+        let ticks = q.short()
+        let swing = f32.from_bits(q.int().to_u32())
+        let raised = f32.from_bits(q.int().to_u32())
+        let hand = HandMoment { main, off, using, use_ticks: ticks.to_f32(), main_raised: raised, off_raised: 1.0f32, swing, walk_bob_phase: 0.0f32, walk_bob_amp: 0.0f32, slim_arms: false }
+        write_drawn(mut out, build_hand_mesh(cam, hand, vanilla_light_to_u8(15.0f32), 0u8, reg), packer.pixels)
+    }
+}
+
+/// Each item in the middle of a slot on a canvas of 32 by 32 GUI pixels, with the atlas it is drawn from.
+priv fn answer_slots(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
+    out.push_bytes(packer.pixels.view_of())
+    let cases = q.int()
+    for _ in 0..cases {
+        let item = q.stack()
+        let verts: Vec<HudVertex> = Vec.new()
+        let inds: Vec<u32> = Vec.new()
+        push_slot_item_with_count(mut verts, mut inds, 32.0f32, 32.0f32, 1.0f32, 16.0f32, 16.0f32, item, reg)
+        out.push_u32_le(inds.len().to_u32())
+        for i in 0u64..inds.len() {
+            let v = verts[inds[i].to_u64()]
+            for x in [v.x, v.y, v.u, v.v, v.r, v.g, v.b, v.a] { out.push_u32_le(x.to_bits()) }
+        }
+    }
+}
+
 /// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
 pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
@@ -332,12 +375,15 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let out = std.bytes.Bytes.with_capacity(67_108_864u64)
     if args[2u64] == "sky" {
         answer_sky(mut q, mut out, packer)
+    } else if args[2u64] == "slots" {
+        answer_slots(mut q, mut out, reg, packer)
     } else {
         write_tiles(mut out, packer)
         write_models(mut out, reg)
     }
     if args[2u64] == "blocks" { answer_blocks(mut q, mut out, reg) }
     if args[2u64] == "entities" { answer_entities(mut q, mut out, reg, packer) }
+    if args[2u64] == "hands" { answer_hands(mut q, mut out, reg, packer) }
     if args[2u64] == "block-entities" { answer_block_entities(mut q, mut out, reg, packer) }
     try { std.sys.Fs.write(args[4u64], std.bytes.Bytes.into_vec(move out))? } catch { std.sys.IoError { .. } => return 6u8 }
     0u8
