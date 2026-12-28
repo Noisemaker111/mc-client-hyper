@@ -1,0 +1,57 @@
+/// Vanilla's four block-atlas mip levels. Each tile's chain lives in one 16x16 slot of its own, 224 tile rows below it:
+/// level 1 (8x8) at x 0, level 2 (4x4) at x 8, level 3 (2x2) at x 12, level 4 (1x1) at x 14.
+namespace voxel_client
+
+/// Added to a tile id to get the id of its mip slot (`224 * 64`); `shaders.blood` uses the same 224 rows.
+pub const MIP_SLOT_OFFSET: u32 = 14_336u32
+
+/// `MipmapGenerator.alphaBlend`: average in gamma 2.2; a see-through texture skips clear texels and cuts alpha under 96.
+/// @derived net/minecraft/client/renderer/texture/MipmapGenerator.alphaBlend & gammaBlend
+priv fn mip_channel(src: [u8], at: [u64; 4], ch: u64, see_through: bool) -> u8 {
+    let sum = 0.0f32
+    for i in 0u64..4u64 {
+        if see_through && src[at[i] + 3u64] == 0u8 { continue }
+        sum += std.f32.pow(src[at[i] + ch].to_f32() / 255.0f32, 2.2f32)
+    }
+    (std.f64.pow((sum / 4.0f32).to_f64(), 0.45454545454545453f64) * 255.0f64).to_u32().to_u8()
+}
+
+/// The 16x16 slot for one 16x16 RGBA tile. `unmipped` textures (vanilla's plain `cutout` cubes) get alpha 1 in level 1,
+/// which tells the shader to keep sampling level 0.
+/// @derived net/minecraft/client/renderer/texture/MipmapGenerator.generateMipLevels
+pub fn mip_slot(tile: [u8], unmipped: bool) -> Vec<u8> {
+    let slot: Vec<u8> = Vec.filled<u8>(1_024u64, 0u8)
+    if unmipped {
+        for y in 0u64..8u64 {
+            for x in 0u64..8u64 { slot[(y * 16u64 + x) * 4u64 + 3u64] = 1u8 }
+        }
+        return slot
+    }
+    let see_through = false
+    for i in 0u64..256u64 {
+        if tile[i * 4u64 + 3u64] == 0u8 { see_through = true }
+    }
+    let level: Vec<u8> = Vec.with_capacity(1_024u64)
+    for i in 0u64..1_024u64 { level.push(tile[i]) }
+    let size: u64 = 8u64
+    let origin_x: u64 = 0u64
+    while size > 0u64 {
+        let next: Vec<u8> = Vec.filled<u8>(size * size * 4u64, 0u8)
+        for y in 0u64..size {
+            for x in 0u64..size {
+                let a = (y * 2u64 * size * 2u64 + x * 2u64) * 4u64
+                let at: [u64; 4] = [a, a + 4u64, a + size * 8u64, a + size * 8u64 + 4u64]
+                for ch in 0u64..4u64 {
+                    let v = mip_channel(level.view_of(), at, ch, see_through)
+                    if see_through && ch == 3u64 && v < 96u8 { v = 0u8 }
+                    next[(y * size + x) * 4u64 + ch] = v
+                    slot[(y * 16u64 + origin_x + x) * 4u64 + ch] = v
+                }
+            }
+        }
+        level = move next
+        origin_x += size
+        size = size / 2u64
+    }
+    slot
+}

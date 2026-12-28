@@ -221,6 +221,8 @@ pub struct HudState {
     pub container: ContainerScreenState
     pub boss_bar: BossBarState = BossBarState.none()
     pub heart_style: u8 = 0u8
+    /// Hunger swaps the drumstick sprites.
+    pub hungry: bool = false
     pub absorption_hearts: i32 = 0
     pub cursor_x: f32 = -1.0f32
     pub cursor_y: f32 = -1.0f32
@@ -703,6 +705,22 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         }
     }
 
+    // The off-hand slot sits left of the hotbar while the off hand holds something.
+    // @derived net/minecraft/client/gui/Gui.renderItemHotbar
+    if state.container.has_server_inventory && state.container.player_slots.len() > 45u64 && !state.container.player_slots[45u64].is_empty() {
+        push_sprite_rect(
+            mut vertices, mut indices, sw, sh,
+            bar_x - 29.0f32 * gui_scale, sh - 23.0f32 * gui_scale,
+            SPRITE_HOTBAR_OFFHAND_W.to_f32() * gui_scale, SPRITE_HOTBAR_OFFHAND_H.to_f32() * gui_scale,
+            SPRITE_HOTBAR_OFFHAND_X, SPRITE_HOTBAR_OFFHAND_Y, SPRITE_HOTBAR_OFFHAND_W, SPRITE_HOTBAR_OFFHAND_H,
+            1.0f32,
+        )
+        push_slot_item_with_count(
+            mut vertices, mut indices, sw, sh, gui_scale,
+            bar_x - 18.0f32 * gui_scale, bar_y + 11.0f32 * gui_scale, state.container.player_slots[45u64], reg,
+        )
+    }
+
     // 4. Official Mojang `hotbar_selection.png` (24x23) framing the active hotbar slot.
     let sel = state.selected_slot % HOTBAR_SLOTS
     let sel_x = bar_x + (sel.to_f32() * 20.0f32 - 1.0f32) * gui_scale
@@ -818,6 +836,12 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
 
         // 5c. Official Mojang 10 hunger drumsticks (`food_empty.png`, `food_half.png`, `food_full.png`, right-aligned)
         let fd = if state.food < 0 { 0 } else if state.food > 20 { 20 } else { state.food }
+        // @derived net/minecraft/client/gui/Gui.renderFood
+        let (fbg_x, fbg_y, ffl_x, ffl_y, fhf_x, fhf_y) = if state.hungry {
+            (SPRITE_FOOD_HUNGER_BG_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_HUNGER_FULL_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_HUNGER_HALF_X, SPRITE_FOOD_HUNGER_Y)
+        } else {
+            (SPRITE_FOOD_BG_X, SPRITE_FOOD_BG_Y, SPRITE_FOOD_FULL_X, SPRITE_FOOD_FULL_Y, SPRITE_FOOD_HALF_X, SPRITE_FOOD_HALF_Y)
+        }
         for fi in 0i32..10i32 {
             let fx = bar_x + (182 - 9 - fi * 8).to_f32() * gui_scale
             push_sprite_rect(
@@ -825,7 +849,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 fx, status_y,
                 SPRITE_FOOD_W.to_f32() * gui_scale,
                 SPRITE_FOOD_H.to_f32() * gui_scale,
-                SPRITE_FOOD_BG_X, SPRITE_FOOD_BG_Y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                fbg_x, fbg_y, SPRITE_FOOD_W, SPRITE_FOOD_H,
                 1.0f32,
             )
             let full_th = (fi + 1) * 2
@@ -836,7 +860,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                     fx, status_y,
                     SPRITE_FOOD_W.to_f32() * gui_scale,
                     SPRITE_FOOD_H.to_f32() * gui_scale,
-                    SPRITE_FOOD_FULL_X, SPRITE_FOOD_FULL_Y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                    ffl_x, ffl_y, SPRITE_FOOD_W, SPRITE_FOOD_H,
                     1.0f32,
                 )
             } else if fd == half_th {
@@ -845,7 +869,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                     fx, status_y,
                     SPRITE_FOOD_W.to_f32() * gui_scale,
                     SPRITE_FOOD_H.to_f32() * gui_scale,
-                    SPRITE_FOOD_HALF_X, SPRITE_FOOD_HALF_Y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                    fhf_x, fhf_y, SPRITE_FOOD_W, SPRITE_FOOD_H,
                     1.0f32,
                 )
             }
@@ -853,6 +877,11 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
 
         // 5d. Official Mojang 10 armor icons (`armor_empty|half|full.png`, left-aligned 10px above hearts when `armor > 0`)
         let arm_row_y = sh - 49.0f32 * gui_scale
+        // Armor sits one row above the top heart row, which absorption pushes up.
+        // @derived net/minecraft/client/gui/Gui.renderPlayerHealth
+        let heart_rows = (20 + state.absorption_hearts + 19) / 20
+        let heart_row_h = if 12 - heart_rows > 3 { 12 - heart_rows } else { 3 }
+        let armor_y = sh - (49 + (heart_rows - 1) * heart_row_h).to_f32() * gui_scale
         if state.armor > 0 {
             let arm = if state.armor > 20 { 20 } else { state.armor }
             for ai in 0i32..10i32 {
@@ -868,7 +897,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 }
                 push_sprite_rect(
                     mut vertices, mut indices, sw, sh,
-                    ax, arm_row_y,
+                    ax, armor_y,
                     SPRITE_ARMOR_W.to_f32() * gui_scale,
                     SPRITE_ARMOR_H.to_f32() * gui_scale,
                     asx, asy, SPRITE_ARMOR_W, SPRITE_ARMOR_H,

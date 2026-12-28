@@ -1432,7 +1432,7 @@ priv fn emit_hand_item(
     let id = item.to_u32().to_u64().to_i32()
     let trident = id == ITEM_ID_TRIDENT
     let shield = id == ITEM_ID_SHIELD
-    let (tile, block) = vanilla_item_visual(id)
+    let (tile, block) = reg.item_visual(id)
     if !trident && !shield && tile == 0u32 && block == 0u16 { return 0u64 }
     let kind: u64 = if trident { HELD_TRIDENT }
         else if shield { HELD_SHIELD }
@@ -1523,8 +1523,9 @@ priv fn emit_dropped_item_entity(
     blk8: u8,
 ) -> u64 {
     // An item this client has no model for draws nothing rather than someone else's cube.
-    if ent.item_state == STATE_AIR { return 0u64 }
-    let flat = ent.item_state >= 30_000u16
+    let shown = reg.resolve_item_state(ent.item_state)
+    if shown == STATE_AIR { return 0u64 }
+    let flat = shown >= 30_000u16
     let scale: f32 = if flat { 0.5f32 } else { 0.25f32 }
     let lift: f32 = if flat { 2.0f32 } else { 3.0f32 }
     // `ItemEntity.bobOffs` is a client-side random phase; the entity id stands in for it.
@@ -1536,9 +1537,9 @@ priv fn emit_dropped_item_entity(
         .mul(Pose4.scaling(scale, scale, scale))
         .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
     if flat {
-        return emit_item_model_generator_mesh(pose, (ent.item_state - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
+        return emit_item_model_generator_mesh(pose, (shown - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
     }
-    append_posed_block_model(mut verts, mut inds, reg, ent.item_state, pose, sky8, blk8)
+    append_posed_block_model(mut verts, mut inds, reg, shown, pose, sky8, blk8)
 }
 
 // -----------------------------------------------------------------------------
@@ -2100,10 +2101,12 @@ priv fn append_display_entity(
     }
     if ent.entity_type != ENTITY_TYPE_ITEM_DISPLAY { return 0u64 }
     let pose = at.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    if ent.item_state >= 30_000u16 {
-        return emit_item_model_generator_mesh(pose, (ent.item_state - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
+    let shown = reg.resolve_item_state(ent.item_state)
+    if shown >= 30_000u16 {
+        return emit_item_model_generator_mesh(pose, (shown - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
     }
-    append_posed_block_model(mut verts, mut inds, reg, ent.item_state, pose, sky8, blk8)
+    if shown == STATE_AIR { return 0u64 }
+    append_posed_block_model(mut verts, mut inds, reg, shown, pose, sky8, blk8)
 }
 
 /// The block a chest, TNT, hopper, furnace, spawner or command-block cart carries, at three quarters size.

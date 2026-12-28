@@ -158,6 +158,8 @@ pub struct VoxelWorld {
     pub selection_active: bool
     pub crack_active: bool
     pub clouds_active: bool
+    /// The client's render distance in chunks; 0 draws every loaded column.
+    pub draw_radius_chunks: i32
     pub clouds_tris: u64
     pub total_chunks_applied: u64
     pub total_sections_decoded: u64
@@ -206,6 +208,7 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         selection_active: false,
         crack_active: false,
         clouds_active: false,
+        draw_radius_chunks: 0,
         clouds_tris: 0u64,
         total_chunks_applied: 0u64,
         total_sections_decoded: 0u64,
@@ -1253,8 +1256,18 @@ priv fn upsert_slot_bounds(mut world: VoxelWorld, b: ChunkSlotBounds) {
     world.slot_bounds.push(b)
 }
 
+priv fn column_in_render_distance(min_x: f32, min_z: f32, cam_x: f32, cam_z: f32, radius: i32) -> bool {
+    if radius <= 0 { return true }
+    let dx = floor_f32_to_i32(min_x / 16.0f32) - floor_f32_to_i32(cam_x / 16.0f32)
+    let dz = floor_f32_to_i32(min_z / 16.0f32) - floor_f32_to_i32(cam_z / 16.0f32)
+    dx >= -radius && dx <= radius && dz >= -radius && dz <= radius
+}
+
 /// Zero-allocation per-frame frustum culling over all 3 render passes (Opaque, Cutout, Translucent)
 /// with back-to-front translucent sorting relative to camera `(cam_x, cam_z)`.
+/// Columns beyond `draw_radius_chunks` of the camera's chunk are not drawn: the server sends a ring
+/// more than the client renders.
+/// @derived net/minecraft/client/renderer/ViewArea
 /// Writes little-endian `u32` GPU slot lists into the 3 pre-allocated `Bytes` buffers and returns
 /// `(visible_chunks, opaque_count, cutout_count, translucent_count)`.
 pub fn VoxelWorld.cull_visible_slots_3pass(
@@ -1283,6 +1296,7 @@ pub fn VoxelWorld.cull_visible_slots_3pass(
     for i in 0u64..n {
         let sb = world.slot_bounds[i]
         if !sb.has_opaque && !sb.has_cutout && !sb.has_translucent { continue }
+        if !column_in_render_distance(sb.min_x, sb.min_z, cam_x, cam_z, world.draw_radius_chunks) { continue }
         if frustum.intersects_aabb(sb.min_x, sb.min_y, sb.min_z, sb.max_x, sb.max_y, sb.max_z) {
             visible_chunks += 1u64
             if sb.has_opaque {
