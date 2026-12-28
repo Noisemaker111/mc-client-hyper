@@ -120,6 +120,7 @@ priv fn sync_crack_overlay(
 pub fn resolve_held_item_synced(
     selected_slot: u32,
     container: ContainerScreenState,
+    reg: BakedRegistry,
     _slot_tool_tiles: [u32],
 ) -> Option<HeldItemKind> {
     if !container.has_server_inventory {
@@ -129,7 +130,7 @@ pub fn resolve_held_item_synced(
     if slot_item.is_empty() {
         return .None
     }
-    let (item_tile, blk_state) = vanilla_item_visual(slot_item.item_id)
+    let (item_tile, blk_state) = reg.item_visual(slot_item.item_id)
     if item_tile > 0u32 {
         return .Some(HeldItemKind.Tool { tile_id: item_tile })
     }
@@ -750,7 +751,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
             if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
                 let held_it = conn.container.hotbar_item(selected_slot)
                 if !held_it.is_empty() {
-                    let (_tt, blk_st) = vanilla_item_visual(held_it.item_id)
+                    let (_tt, blk_st) = assets.registry.item_visual(held_it.item_id)
                     if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st) }
                 }
                 let _ = conn.send_place_block(phit.bx, phit.by, phit.bz, phit.face_id, phit.cursor_x, phit.cursor_y, phit.cursor_z)
@@ -969,14 +970,14 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
 
     // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
     let no_tool_tiles: [u32] = []
-    let held_item_opt = resolve_held_item_synced(selected_slot, live_container, no_tool_tiles)
+    let held_item_opt = resolve_held_item_synced(selected_slot, live_container, assets.registry, no_tool_tiles)
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
     // `ItemInHandRenderer.evaluateWhichHandsToRender` (bc 89..98) & `selectionUsingItemWhileHoldingBowLike`:
     // charged crossbow or drawing bow in main hand renders main hand only (hides offhand).
     let hide_offhand = held_item_id == 1_192 || is_drawing_bow
     let has_offhand_shield = !hide_offhand && live_container.player_slots.len() > 45u64 && live_container.player_slots[45u64].item_id == 1_162
     let offhand_item_id = if !hide_offhand && live_container.player_slots.len() > 45u64 && !live_container.player_slots[45u64].is_empty() { live_container.player_slots[45u64].item_id } else { 0 }
-    let (offhand_tool_tile, _off_blk) = if offhand_item_id > 0 && !has_offhand_shield { vanilla_item_visual(offhand_item_id) } else { (0u32, 0u16) }
+    let (offhand_tool_tile, _off_blk) = if offhand_item_id > 0 && !has_offhand_shield { assets.registry.item_visual(offhand_item_id) } else { (0u32, 0u16) }
     let has_mainhand_shield = live_container.hotbar_item(selected_slot).item_id == 1_162
     let player_is_slim = upload_player_skin_from_jar(assets_path.clone(), live_uuid_hi, live_uuid_lo)
     let vm_tris = if live_player_dead || is_scoping {
@@ -1560,7 +1561,7 @@ priv fn run_interactive_window_client(
                             mining.trigger_swing()
                             let held_it = conn.container.hotbar_item(selected_slot)
                             if !held_it.is_empty() {
-                                let (_tt, blk_st) = vanilla_item_visual(held_it.item_id)
+                                let (_tt, blk_st) = assets.registry.item_visual(held_it.item_id)
                                 if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st); blocks_placed += 1u64 }
                             }
                             if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
@@ -1597,7 +1598,7 @@ priv fn run_interactive_window_client(
         }
 
         let no_tool_tiles: [u32] = []
-        let held_item_opt = resolve_held_item_synced(selected_slot, conn.container, no_tool_tiles)
+        let held_item_opt = resolve_held_item_synced(selected_slot, conn.container, assets.registry, no_tool_tiles)
         let has_offhand_shield = conn.container.player_slots.len() > 45u64 && conn.container.player_slots[45u64].item_id == 1_162
         let has_mainhand_shield = conn.container.hotbar_item(selected_slot).item_id == 1_162
         let active_using_item = conn.self_using_item || local_using_item
