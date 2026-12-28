@@ -40,6 +40,8 @@ pub const OVERLAY_VIGNETTE_Y: u32 = 1_736u32
 pub const OVERLAY_EFFECT_BG_X: u32 = 768u32
 pub const OVERLAY_EFFECT_BG_Y: u32 = 1_392u32
 pub const OVERLAY_EFFECT_BG_SIZE: u32 = 24u32
+pub const OVERLAY_EFFECT_AMBIENT_X: u32 = 744u32
+pub const OVERLAY_EFFECT_AMBIENT_Y: u32 = 4_448u32
 pub const OVERLAY_RECIPE_BTN_X: u32 = 624u32
 pub const OVERLAY_RECIPE_BTN_Y: u32 = 2_048u32
 pub const OVERLAY_RECIPE_BTN_W: u32 = 20u32
@@ -148,6 +150,10 @@ pub fn blit_screen_overlay_textures(
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/book.png") is .Some(bkimg) {
         blit_sprite_exact(mut dst, OVERLAY_BOOK_X, OVERLAY_BOOK_Y, OVERLAY_BOOK_W, OVERLAY_BOOK_H, bkimg)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/effect_background_ambient.png") is .Some(aimg) {
+        blit_sprite_exact(mut dst, OVERLAY_EFFECT_AMBIENT_X, OVERLAY_EFFECT_AMBIENT_Y, OVERLAY_EFFECT_BG_SIZE, OVERLAY_EFFECT_BG_SIZE, aimg)
         loaded += 1u64
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/effect_background.png") is .Some(efimg) {
@@ -853,9 +859,16 @@ pub fn append_status_effect_icons(mut hud: HudMesh, st: HudState, mob_effects_ma
     for bit in 0u64..39u64 {
         if (mob_effects_mask & (1u64 << bit)) != 0u64 { order.push(bit) }
     }
+    // Ambient before others; then, unless both are long, the longer lasting; then the higher colour.
+    let lasting: [i32; 40] = st.effects.duration
     for oi in 0u64..order.len() {
         for oj in (oi + 1u64)..order.len() {
-            if eff_colors[order[oj]] > eff_colors[order[oi]] {
+            let (a, b) = (order[oj], order[oi])
+            let (am, bm) = ((st.effects.ambient >> a) & 1u64, (st.effects.ambient >> b) & 1u64)
+            let (ad, bd) = (lasting[a], lasting[b])
+            let both_long = (ad > 32_147 && bd > 32_147) || (am == 1u64 && bm == 1u64)
+            let ahead = if am != bm { am > bm } else if !both_long && ad != bd { bd != -1 && (ad == -1 || ad > bd) } else { eff_colors[a] > eff_colors[b] }
+            if ahead {
                 let tmp = order[oi]
                 order[oi] = order[oj]
                 order[oj] = tmp
@@ -873,12 +886,16 @@ pub fn append_status_effect_icons(mut hud: HudMesh, st: HudState, mob_effects_ma
         let nx1 = ((x0 + box_sz) / w) * 2.0f32 - 1.0f32
         let ny0 = 1.0f32 - (y0 / h) * 2.0f32
         let ny1 = 1.0f32 - ((y0 + box_sz) / h) * 2.0f32
+        let ambient = (st.effects.ambient >> bit) & 1u64 == 1u64
+        // The ambient background follows the plain one in the atlas.
+        let (bu0, bu1) = if ambient { (OVERLAY_EFFECT_AMBIENT_X.to_f32() / aw, (OVERLAY_EFFECT_AMBIENT_X + OVERLAY_EFFECT_BG_SIZE).to_f32() / aw) } else { (u0, u1) }
+        let (bv0, bv1) = if ambient { (OVERLAY_EFFECT_AMBIENT_Y.to_f32() / ah, (OVERLAY_EFFECT_AMBIENT_Y + OVERLAY_EFFECT_BG_SIZE).to_f32() / ah) } else { (v0, v1) }
         let b = hud.vertices.len().to_u32()
         let one = 1.0f32
-        hud.vertices.push(HudVertex { x: nx0, y: ny0, u: u0, v: v0, r: one, g: one, b: one, a: one })
-        hud.vertices.push(HudVertex { x: nx1, y: ny0, u: u1, v: v0, r: one, g: one, b: one, a: one })
-        hud.vertices.push(HudVertex { x: nx1, y: ny1, u: u1, v: v1, r: one, g: one, b: one, a: one })
-        hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx0, y: ny0, u: bu0, v: bv0, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx1, y: ny0, u: bu1, v: bv0, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx1, y: ny1, u: bu1, v: bv1, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx0, y: ny1, u: bu0, v: bv1, r: one, g: one, b: one, a: one })
         hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
         hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
         // Draw exact Vanilla 1.21.1 `Gui.renderEffects` 18x18 `mob_effect/<name>.png` icon at `(x0 + 3, y0 + 3)`.
@@ -896,10 +913,18 @@ pub fn append_status_effect_icons(mut hud: HudMesh, st: HudState, mob_effects_ma
         let iny0 = 1.0f32 - (iy0 / h) * 2.0f32
         let iny1 = 1.0f32 - ((iy0 + isz) / h) * 2.0f32
         let ib = hud.vertices.len().to_u32()
-        hud.vertices.push(HudVertex { x: inx0, y: iny0, u: iu0, v: iv0, r: one, g: one, b: one, a: one })
-        hud.vertices.push(HudVertex { x: inx1, y: iny0, u: iu1, v: iv0, r: one, g: one, b: one, a: one })
-        hud.vertices.push(HudVertex { x: inx1, y: iny1, u: iu1, v: iv1, r: one, g: one, b: one, a: one })
-        hud.vertices.push(HudVertex { x: inx0, y: iny1, u: iu0, v: iv1, r: one, g: one, b: one, a: one })
+        // In its last ten seconds an effect that is not ambient blinks, faster and fainter.
+        let left = lasting[bit]
+        let alpha: f32 = if ambient || left < 0 || left > 200 || left == 0 { 1.0f32 } else {
+            let tens = 10 - left / 20
+            let base = if left >= 50 { 0.5f32 } else { left.to_f32() / 100.0f32 }
+            let swing = if tens >= 10 { 0.25f32 } else if tens <= 0 { 0.0f32 } else { tens.to_f32() / 40.0f32 }
+            base + std.f32.cos(left.to_f32() * 3.1415927f32 / 5.0f32) * swing
+        }
+        hud.vertices.push(HudVertex { x: inx0, y: iny0, u: iu0, v: iv0, r: one, g: one, b: one, a: alpha })
+        hud.vertices.push(HudVertex { x: inx1, y: iny0, u: iu1, v: iv0, r: one, g: one, b: one, a: alpha })
+        hud.vertices.push(HudVertex { x: inx1, y: iny1, u: iu1, v: iv1, r: one, g: one, b: one, a: alpha })
+        hud.vertices.push(HudVertex { x: inx0, y: iny1, u: iu0, v: iv1, r: one, g: one, b: one, a: alpha })
         hud.indices.push(ib); hud.indices.push(ib + 1u32); hud.indices.push(ib + 2u32)
         hud.indices.push(ib); hud.indices.push(ib + 2u32); hud.indices.push(ib + 3u32)
     }
