@@ -25,7 +25,7 @@ export function compareUses(said: Buffer, answered: Buffer, report: Report) {
         const cause = a === undefined ? "the client changes a cell vanilla leaves" : b === undefined ? "a block is not changed" : "it lies another way";
         report.wrong(check, `${cause} (${method})`, thing, `${story}: at ${cell} true ${a === undefined ? "unchanged" : names.get(a)}; ours ${b === undefined ? "unchanged" : (names.get(b) ?? `state ${b}`)}`);
       } else if (slot !== undefined) {
-        report.wrong(check, `the inventory changes another way (${method})`, thing, `${story}: slot ${slot} true ${held.get(slot) ?? "unchanged"} (item x count); ours ${holds.get(slot) ?? "unchanged"}`);
+        report.wrong(check, slot === 255 ? `a use lasts another time (${method})` : `the inventory changes another way (${method})`, thing, `${story}: slot ${slot} true ${held.get(slot) ?? "unchanged"} (item x count); ours ${holds.get(slot) ?? "unchanged"}`);
       }
     }
   }

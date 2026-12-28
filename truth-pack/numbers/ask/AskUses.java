@@ -66,6 +66,8 @@ public class AskUses {
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameMode", mode);
         hands();
         breaks();
+        swings();
+        durations();
         for (Item item : BuiltInRegistries.ITEM) {
             if (!(item instanceof BlockItem b)) continue;
             looks = BuiltInRegistries.ITEM.getId(item);
@@ -295,11 +297,61 @@ public class AskUses {
         }
     }
 
+    /** A stone broken in creative with every item that has a say in whether it breaks. */
+    @SuppressWarnings("unchecked")
+    static void swings() throws Exception {
+        var profile = new com.mojang.authlib.GameProfile(new UUID(0, 0), "Steve");
+        var infos = (Map<UUID, net.minecraft.client.multiplayer.PlayerInfo>) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "playerInfoMap");
+        var info = new net.minecraft.client.multiplayer.PlayerInfo(profile, false);
+        Vanilla.set(info, net.minecraft.client.multiplayer.PlayerInfo.class, "gameMode", GameType.CREATIVE);
+        infos.put(me.getUUID(), info);
+        for (Item item : BuiltInRegistries.ITEM) {
+            if (!overrides(item, "canAttackBlock")) continue;
+            where = "swung in creative";
+            broken("item " + BuiltInRegistries.ITEM.getKey(item).getPath() + " canAttackBlock", new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, of(Blocks.STONE)), item);
+        }
+        infos.clear();
+        Vanilla.set(me, net.minecraft.client.player.AbstractClientPlayer.class, "playerInfo", null);
+    }
+
+    /** How long a use of each item with its own say lasts, as its plain stack tells it. */
+    static void durations() throws Exception {
+        for (Item item : BuiltInRegistries.ITEM) {
+            // A goat horn lasts as long as the instrument the server gives it, which a plain stack has none of.
+            if (!overrides(item, "getUseDuration") || item == Items.GOAT_HORN) continue;
+            var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
+            var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
+            ask.writeShort(BuiltInRegistries.ITEM.getId(item));
+            ask.writeByte(1); ask.writeByte(0); ask.writeByte(4);
+            cell(ask, BlockPos.ZERO);
+            ask.writeByte(1);
+            for (int i = 0; i < 5; i++) ask.writeInt(0);
+            ask.writeByte(0);
+            int ticks = new ItemStack(item).getUseDuration(me);
+            say.writeUTF("its use time");
+            say.writeUTF("how many ticks a use of " + BuiltInRegistries.ITEM.getKey(item).getPath() + " lasts");
+            say.writeByte(0);
+            // Told as a slot past the last: the ticks in its item and count.
+            say.writeByte(1); say.writeByte(255); say.writeShort(ticks >> 8); say.writeByte(ticks & 255);
+            clicks.add(new Object[] { new LinkedHashSet<>(List.of("item " + BuiltInRegistries.ITEM.getKey(item).getPath() + " getUseDuration")), q.toByteArray(), a.toByteArray() });
+        }
+    }
+
+    static boolean overrides(Item item, String method) {
+        for (Class<?> c = item.getClass(); c != Item.class; c = c.getSuperclass())
+            for (var m : c.getDeclaredMethods()) if (m.getName().equals(method)) return true;
+        return false;
+    }
+
     /** The block in the middle broken, as a finished dig leaves it on the client. */
-    static void broken(String thing, Scene scene) throws Exception {
+    static void broken(String thing, Scene scene) throws Exception { broken(thing, scene, Items.AIR); }
+
+    static void broken(String thing, Scene scene, Item with) throws Exception {
         int n = looks++;
         lay(scene);
         me.getInventory().clearContent();
+        me.getInventory().selected = 0;
+        me.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(with));
         me.setPos(MID.getX() + 0.5, MID.getY() + 20, MID.getZ() + 0.5);
         var before = look();
         stage.random.setSeed(0);
@@ -308,12 +360,12 @@ public class AskUses {
         for (var e : look().entrySet()) if (!e.getValue().equals(before.get(e.getKey()))) changed.add(e);
         var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
         var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
-        ask.writeShort(0);
-        ask.writeByte(0);
+        ask.writeShort(BuiltInRegistries.ITEM.getId(with));
+        ask.writeByte(with == Items.AIR ? 0 : 1);
         ask.writeByte(scene.stands.size());
         for (var e : scene.stands.entrySet()) { cell(ask, e.getKey()); ask.writeShort(Block.getId(e.getValue())); }
-        // Two: broken, where one is a click on a block and nought a use into the air.
-        ask.writeByte(2);
+        // Two: broken, three: broken in creative, where one is a click on a block and nought a use into the air.
+        ask.writeByte(with == Items.AIR ? 2 : 3);
         cell(ask, BlockPos.ZERO);
         ask.writeByte(1);
         for (int i = 0; i < 5; i++) ask.writeInt(0);

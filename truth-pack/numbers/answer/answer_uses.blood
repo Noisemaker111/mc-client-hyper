@@ -68,8 +68,12 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
         }
         let feet = math.Vec3 { x: 8.5f32, y: if clicks { 84.0f32 } else { 64.0f32 }, z: 8.5f32 }
         let before = cells_about(world)
-        if how == 2u8 { predict_break(mut world, 8 + x, 64 + y, 8 + z) }
-            else { let _ = conn.start_use(mut world, 0u32, UseAim { block, sneaking, yaw, pitch, feet }) }
+        // Two breaks the block, three breaks it in creative with what is held, four asks only how long a use lasts.
+        if how == 2u8 || how == 3u8 && may_break(item_name_of(conn.container.player_slots[36u64]), true) {
+            predict_break(mut world, 8 + x, 64 + y, 8 + z)
+        } else if how < 2u8 {
+            let _ = conn.start_use(mut world, 0u32, UseAim { block, sneaking, yaw, pitch, feet })
+        }
         conn.tx.clear()
 
         let after = cells_about(world)
@@ -89,6 +93,10 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
             let was: (i32, i32) = if i == 0u64 && item != 0 { (item, count) } else { (0, 0) }
             let holds: (i32, i32) = if now.is_empty() { (0, 0) } else { (now.item_id, now.count) }
             if holds != was { moved.push((i.to_u32().to_u8(), holds.0.to_u32(), holds.1.to_u32().to_u8())) }
+        }
+        if how == 4u8 {
+            let ticks = item_use_of(item_name_of(conn.container.player_slots[36u64])).1
+            moved.push((255u8, ticks >> 8u32, (ticks & 255u32).to_u8()))
         }
         out.push_byte(moved.len().to_u32().to_u8())
         for i in 0u64..moved.len() {

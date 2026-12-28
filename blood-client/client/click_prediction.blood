@@ -1,0 +1,441 @@
+/// What a use changes in the client's own world and inventory before the server says anything, apart from putting a
+/// block down (`place_prediction.blood`): what a block does when clicked, what an item does to the block it is used on,
+/// and what using it by itself spends or fills.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.useItemOn
+namespace voxel_client
+
+/// Every block that catches fire.
+/// @derived net/minecraft/world/level/block/FireBlock.bootStrap
+priv const BURNS: str = " oak_planks spruce_planks birch_planks jungle_planks acacia_planks cherry_planks dark_oak_planks mangrove_planks bamboo_planks bamboo_mosaic oak_slab spruce_slab birch_slab jungle_slab acacia_slab cherry_slab dark_oak_slab mangrove_slab bamboo_slab bamboo_mosaic_slab oak_fence_gate spruce_fence_gate birch_fence_gate jungle_fence_gate acacia_fence_gate cherry_fence_gate dark_oak_fence_gate mangrove_fence_gate bamboo_fence_gate oak_fence spruce_fence birch_fence jungle_fence acacia_fence cherry_fence dark_oak_fence mangrove_fence bamboo_fence oak_stairs birch_stairs spruce_stairs jungle_stairs acacia_stairs cherry_stairs dark_oak_stairs mangrove_stairs bamboo_stairs bamboo_mosaic_stairs oak_log spruce_log birch_log jungle_log acacia_log cherry_log dark_oak_log mangrove_log bamboo_block stripped_oak_log stripped_spruce_log stripped_birch_log stripped_jungle_log stripped_acacia_log stripped_cherry_log stripped_dark_oak_log stripped_mangrove_log stripped_bamboo_block stripped_oak_wood stripped_spruce_wood stripped_birch_wood stripped_jungle_wood stripped_acacia_wood stripped_cherry_wood stripped_dark_oak_wood stripped_mangrove_wood oak_wood spruce_wood birch_wood jungle_wood acacia_wood cherry_wood dark_oak_wood mangrove_wood mangrove_roots oak_leaves spruce_leaves birch_leaves jungle_leaves acacia_leaves cherry_leaves dark_oak_leaves mangrove_leaves bookshelf tnt short_grass fern dead_bush sunflower lilac rose_bush peony tall_grass large_fern dandelion poppy blue_orchid allium azure_bluet red_tulip orange_tulip white_tulip pink_tulip oxeye_daisy cornflower lily_of_the_valley torchflower pitcher_plant wither_rose pink_petals white_wool orange_wool magenta_wool light_blue_wool yellow_wool lime_wool pink_wool gray_wool light_gray_wool cyan_wool purple_wool blue_wool brown_wool green_wool red_wool black_wool vine coal_block hay_block target white_carpet orange_carpet magenta_carpet light_blue_carpet yellow_carpet lime_carpet pink_carpet gray_carpet light_gray_carpet cyan_carpet purple_carpet blue_carpet brown_carpet green_carpet red_carpet black_carpet dried_kelp_block bamboo scaffolding lectern composter sweet_berry_bush beehive bee_nest azalea_leaves flowering_azalea_leaves cave_vines cave_vines_plant spore_blossom azalea flowering_azalea big_dripleaf big_dripleaf_stem small_dripleaf hanging_roots glow_lichen "
+
+/// Every item a composter takes.
+/// @derived net/minecraft/world/level/block/ComposterBlock.bootStrap
+priv const COMPOSTS: str = " jungle_leaves oak_leaves spruce_leaves dark_oak_leaves acacia_leaves cherry_leaves birch_leaves azalea_leaves mangrove_leaves oak_sapling spruce_sapling birch_sapling jungle_sapling acacia_sapling cherry_sapling dark_oak_sapling mangrove_propagule beetroot_seeds dried_kelp short_grass kelp melon_seeds pumpkin_seeds seagrass sweet_berries glow_berries wheat_seeds moss_carpet pink_petals small_dripleaf hanging_roots mangrove_roots torchflower_seeds pitcher_pod dried_kelp_block tall_grass flowering_azalea_leaves cactus sugar_cane vine nether_sprouts weeping_vines twisting_vines melon_slice glow_lichen sea_pickle lily_pad pumpkin carved_pumpkin melon apple beetroot carrot cocoa_beans potato wheat brown_mushroom red_mushroom mushroom_stem crimson_fungus warped_fungus nether_wart crimson_roots warped_roots shroomlight dandelion poppy blue_orchid allium azure_bluet red_tulip orange_tulip white_tulip pink_tulip oxeye_daisy cornflower lily_of_the_valley wither_rose fern sunflower lilac rose_bush peony large_fern spore_blossom azalea moss_block big_dripleaf hay_block brown_mushroom_block red_mushroom_block nether_wart_block warped_wart_block flowering_azalea bread baked_potato cookie torchflower pitcher_plant cake pumpkin_pie "
+
+/// Blocks whose own screen or switch takes every click, whatever is held.
+priv const TAKES_ALL: str = " chest trapped_chest ender_chest barrel furnace blast_furnace smoker crafting_table enchanting_table anvil chipped_anvil damaged_anvil brewing_stand beacon hopper dispenser dropper cartography_table loom stonecutter grindstone smithing_table lectern daylight_detector decorated_pot dragon_egg lever "
+
+/// Blocks a plant can be potted as, `potted_` before their name.
+priv const POTTED: str = " torchflower oak_sapling spruce_sapling birch_sapling jungle_sapling acacia_sapling cherry_sapling dark_oak_sapling mangrove_propagule fern dandelion poppy blue_orchid allium azure_bluet red_tulip orange_tulip white_tulip pink_tulip oxeye_daisy cornflower lily_of_the_valley wither_rose red_mushroom brown_mushroom dead_bush cactus bamboo crimson_fungus warped_fungus crimson_roots warped_roots azalea_bush flowering_azalea_bush "
+
+/// The reach of a hand, and where its player's eyes are.
+priv const HAND_REACH: f32 = 4.5f32
+priv const STANDING_EYES: f32 = 1.62f32
+
+priv fn among(list: str, name: str) -> bool { !name.is_empty() && list.contains(" ${name} ") }
+
+priv fn short_of(state: u16) -> str {
+    let full = mc_rules.state_name(state.to_u32())
+    if full.starts_with("minecraft:") { full[10u64..full.len()].clone() } else { full }
+}
+
+priv fn has(state: u16, key: str, value: str) -> bool { mc_rules.state_prop(state.to_u32(), key) is .Some(v) && v == value }
+
+priv fn with(state: u16, key: str, value: str) -> u16 { mc_rules.state_with_prop(state.to_u32(), key, value).to_u16() }
+
+priv fn state_number(state: u16, key: str) -> i32 { number_of(mc_rules.state_prop(state.to_u32(), key) ?? "") }
+
+priv fn default_of(name: str) -> Option<u16> {
+    if mc_rules.block_default_state("minecraft:${name}") is .Some(s) { .Some(s.to_u16()) } else { .None }
+}
+
+/// `name`'s block standing as `state` did.
+/// @derived net/minecraft/world/level/block/Block.withPropertiesOf
+priv fn turned_into(state: u16, name: str) -> Option<u16> {
+    let next = default_of(name)?
+    for key in ["axis", "facing", "half", "hinge", "open", "powered", "waterlogged", "shape", "type", "lit"] {
+        if mc_rules.state_prop(state.to_u32(), key) is .Some(v) { next = with(next, key, v) }
+    }
+    .Some(next)
+}
+
+priv fn item_of(name: str) -> ContainerSlotItem {
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    let item = ContainerSlotItem.empty()
+    for i in 0u64..names.len() { if names[i] == name { item.item_id = i.to_i32(); item.count = 1 } }
+    item
+}
+
+/// Puts one `name` into the inventory where vanilla would: onto a stack of it, else into the first free slot.
+/// @derived net/minecraft/world/entity/player/Inventory.add
+priv fn ContainerScreenState.gain(mut st: ContainerScreenState, name: str) {
+    let item = item_of(name)
+    if item.is_empty() { return }
+    for i in 0u64..36u64 {
+        let at = if i < 9u64 { 36u64 + i } else { i }
+        if at >= st.player_slots.len() { continue }
+        let held = st.player_slots[at]
+        if !held.is_empty() && held.item_id == item.item_id && held.count < 64 && name != "water_bucket" && name != "lava_bucket" && name != "potion" {
+            held.count += 1
+            st.player_slots[at] = held
+            return
+        }
+    }
+    for i in 0u64..36u64 {
+        let at = if i < 9u64 { 36u64 + i } else { i }
+        if at < st.player_slots.len() && st.player_slots[at].is_empty() {
+            st.player_slots[at] = item
+            return
+        }
+    }
+}
+
+/// Takes `used` of the stack in `slot` away.
+priv fn ContainerScreenState.spend(mut st: ContainerScreenState, slot: u64, creative: bool) {
+    if creative || slot >= st.player_slots.len() { return }
+    let held = st.player_slots[slot]
+    held.count -= 1
+    st.player_slots[slot] = if held.count <= 0 { ContainerSlotItem.empty() } else { held }
+}
+
+/// The stack in `slot` gives one for a `filled`, which stays in the hand when it was the last.
+/// @derived net/minecraft/world/item/ItemUtils.createFilledResult
+priv fn ContainerScreenState.fill(mut st: ContainerScreenState, slot: u64, filled: str, creative: bool) {
+    if creative || slot >= st.player_slots.len() { return }
+    if st.player_slots[slot].count <= 1 {
+        st.player_slots[slot] = item_of(filled)
+        return
+    }
+    st.spend(slot, false)
+    st.gain(filled)
+}
+
+/// Sets a block and lets the six beside it take the shape their new neighbour gives them.
+/// @derived net/minecraft/world/level/Level.setBlock
+priv fn VoxelWorld.change(mut world: VoxelWorld, x: i32, y: i32, z: i32, state: u16) {
+    let _ = world.set_block(x, y, z, state)
+    let host = world.about(x, y, z, 2)
+    let at = mc_rules.BlockPos { x, y, z }
+    for side in 0u64..6u64 {
+        let beside = mc_rules.step(at, side)
+        let was = world.get_block(beside.x, beside.y, beside.z)
+        if was == STATE_AIR { continue }
+        let now = mc_rules.updated_shape(host, 0u8, beside, was.to_u32(), side ^ 1u64).to_u16()
+        // Only the server breaks what has lost its hold (`Block.updateOrDestroy`).
+        if now != was && now != STATE_AIR && short_of(now) != "water" { let _ = world.set_block(beside.x, beside.y, beside.z, now) }
+    }
+}
+
+/// The client's own blocks within `reach` of a place, as the placement rules ask for them.
+priv fn VoxelWorld.about(world: VoxelWorld, x: i32, y: i32, z: i32, reach: i32) -> mc_rules.WorldHost {
+    let host = mc_rules.WorldHost.new(0u8)
+    for dy in -reach..(reach + 1) {
+        for dz in -reach..(reach + 1) {
+            for dx in -reach..(reach + 1) {
+                let state = world.get_block(x + dx, y + dy, z + dz)
+                if state != STATE_AIR { let _ = host.cells.insert(mc_rules.BlockPos { x: x + dx, y: y + dy, z: z + dz }, state.to_u32()) }
+            }
+        }
+    }
+    host
+}
+
+/// Whether a swing with `name` in hand breaks blocks at all: not a sword and its like in creative.
+/// @derived net/minecraft/world/item/SwordItem.canAttackBlock & TridentItem, DebugStickItem, MaceItem
+pub fn may_break(name: str, creative: bool) -> bool {
+    !(creative && (name.ends_with("_sword") || name == "trident" || name == "debug_stick" || name == "mace"))
+}
+
+/// Takes a broken block out of the client's own world: what stood in water leaves the water, and the six beside it take
+/// the shape that leaves them.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.destroyBlock
+pub fn predict_break(mut world: VoxelWorld, x: i32, y: i32, z: i32) {
+    let state = world.get_block(x, y, z)
+    let wet = has(state, "waterlogged", "true") || among(" kelp kelp_plant seagrass tall_seagrass bubble_column ", short_of(state))
+    let left = if wet { default_of("water") ?? STATE_AIR } else { STATE_AIR }
+    world.change(x, y, z, left)
+}
+
+/// Whether the block itself takes a click with `name` in `slot`, doing on the client what vanilla's does there.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.useItemOn
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.useWithoutItem
+pub fn predict_block_click(mut world: VoxelWorld, mut st: ContainerScreenState, slot: u64, name: str, hit: RaycastHit, main_hand: bool, creative: bool) -> bool {
+    let (x, y, z) = (hit.bx, hit.by, hit.bz)
+    let state = world.get_block(x, y, z)
+    let block = short_of(state)
+    let lights = name == "flint_and_steel" || name == "fire_charge"
+    if among(TAKES_ALL, block) || block.ends_with("shulker_box") || block.ends_with("_bed") || block.ends_with("_sign") { return true }
+    // Redstone ore glows for anything, and only lets a block by to be put down.
+    if block.ends_with("redstone_ore") { return !mc_rules.places_block(item_of(name).item_id) }
+    // A shelf's front takes the hand, whether or not there is a book to move.
+    if block == "chiseled_bookshelf" {
+        let fronts = ["down", "up", "north", "south", "west", "east"]
+        return main_hand && has(state, "facing", fronts[hit.face_id.to_i64().to_u64()])
+    }
+    if block == "note_block" { return !(hit.face_id == 1 && (name.ends_with("_head") || name.ends_with("_skull"))) }
+    if block == "tnt" && lights {
+        world.change(x, y, z, STATE_AIR)
+        if name == "fire_charge" { st.spend(slot, creative) }
+        return true
+    }
+    if block == "flower_pot" || block.starts_with("potted_") {
+        let plant = if name == "azalea" { "azalea_bush" } else if name == "flowering_azalea" { "flowering_azalea_bush" } else { name }
+        if among(POTTED, plant) {
+            if block == "flower_pot" && default_of("potted_${plant}") is .Some(potted) {
+                world.change(x, y, z, potted)
+                st.spend(slot, creative)
+            }
+            return true
+        }
+        if !main_hand || block == "flower_pot" { return main_hand }
+        let grown = block[7u64..block.len()].clone()
+        st.gain(if grown == "azalea_bush" { "azalea" } else if grown == "flowering_azalea_bush" { "flowering_azalea" } else { grown })
+        if default_of("flower_pot") is .Some(empty) { world.change(x, y, z, empty) }
+        return true
+    }
+    if block.ends_with("cauldron") {
+        if name == "water_bucket" || name == "lava_bucket" || name == "powder_snow_bucket" { return true }
+        if name == "bucket" { return block == "lava_cauldron" || (block != "cauldron" && has(state, "level", "3")) }
+        return name == "glass_bottle" && block == "water_cauldron"
+    }
+    if block == "jukebox" { return has(state, "has_record", "true") || name.starts_with("music_disc_") }
+    if block == "pumpkin" { return name == "shears" }
+    if block == "composter" {
+        if has(state, "level", "8") {
+            if !main_hand { return false }
+            world.change(x, y, z, with(state, "level", "0"))
+            return true
+        }
+        return among(COMPOSTS, name)
+    }
+    if (block == "beehive" || block == "bee_nest") && has(state, "honey_level", "5") && (name == "shears" || name == "glass_bottle") {
+        world.change(x, y, z, with(state, "honey_level", "0"))
+        if name == "glass_bottle" { st.fill(slot, "honey_bottle", creative) }
+        return true
+    }
+    if block == "respawn_anchor" && name == "glowstone" && state_number(state, "charges") < 4 {
+        world.change(x, y, z, with(state, "charges", "${state_number(state, "charges") + 1}"))
+        st.spend(slot, creative)
+        return true
+    }
+    // Charged, it either sets the spawn point or blows up, and both are the server's.
+    if block == "respawn_anchor" && main_hand && state_number(state, "charges") > 0 { return true }
+    if block == "vault" && !name.is_empty() && has(state, "vault_state", "active") { return true }
+    if (block == "cake" && state_number(state, "bites") == 0) && (name == "candle" || name.ends_with("_candle")) {
+        if default_of("${name}_cake") is .Some(cake) { world.change(x, y, z, cake) }
+        st.spend(slot, creative)
+        return true
+    }
+    // A full player eats nothing, but a bare hand on a cake still counts.
+    if block == "cake" { return main_hand && name.is_empty() }
+    if block.ends_with("candle_cake") {
+        if lights { return false }
+        if name.is_empty() && hit.cursor_y > 0.5f32 && has(state, "lit", "true") { world.change(x, y, z, with(state, "lit", "false")); return true }
+        return false
+    }
+    if (block == "candle" || block.ends_with("_candle")) && name.is_empty() && has(state, "lit", "true") {
+        world.change(x, y, z, with(state, "lit", "false"))
+        return true
+    }
+    if block == "sweet_berry_bush" {
+        let age = state_number(state, "age")
+        if age < 3 && name == "bone_meal" { return false }
+        if !main_hand || age <= 1 { return false }
+        world.change(x, y, z, with(state, "age", "1"))
+        return true
+    }
+    if (block == "cave_vines" || block == "cave_vines_plant") && main_hand && has(state, "berries", "true") {
+        world.change(x, y, z, with(state, "berries", "false"))
+        return true
+    }
+    if block == "redstone_wire" && main_hand {
+        // A cross and a dot change into each other; a wire that runs somewhere stays as it is.
+        let sides = ["north", "east", "south", "west"]
+        let joined: i32 = 0
+        for side in sides { if !has(state, side, "none") { joined += 1 } }
+        if joined != 0 && joined != 4 { return false }
+        let next = state
+        for side in sides { next = with(next, side, if joined == 0 { "side" } else { "none" }) }
+        world.change(x, y, z, next)
+        return true
+    }
+    if block == "bell" && main_hand {
+        let facing = mc_rules.state_prop(state.to_u32(), "facing") ?? ""
+        let along_x = facing == "east" || facing == "west"
+        if hit.face_id < 2 || hit.cursor_y > 0.8124f32 { return false }
+        let hit_x = hit.face_id >= 4
+        let attachment = mc_rules.state_prop(state.to_u32(), "attachment") ?? ""
+        return if attachment == "floor" { along_x == hit_x } else if attachment == "ceiling" { true } else { along_x != hit_x }
+    }
+    false
+}
+
+/// Where a fire lit at `(x, y, z)` goes, if anywhere.
+/// @derived net/minecraft/world/level/block/BaseFireBlock.canBePlacedAt
+/// @derived net/minecraft/world/level/block/FireBlock.getStateForPlacement
+priv fn fire_at(world: VoxelWorld, x: i32, y: i32, z: i32) -> Option<u16> {
+    if world.get_block(x, y, z) != STATE_AIR { return .None }
+    let under = short_of(world.get_block(x, y - 1, z))
+    if under == "soul_sand" || under == "soul_soil" { return default_of("soul_fire") }
+    let fire = default_of("fire")?
+    let wire = default_of("redstone_wire")?
+    // A wire stands on what a fire does: a whole face up.
+    let floor = under != "hopper" && mc_rules.supported_at(world.about(x, y, z, 1), 0u8, mc_rules.BlockPos { x, y, z }, wire.to_u32())
+    if floor || among(BURNS, under) { return .Some(fire) }
+    let next = fire
+    let any = false
+    let around: [(str, i32, i32, i32); 5] = [("north", 0, 0, -1), ("south", 0, 0, 1), ("west", -1, 0, 0), ("east", 1, 0, 0), ("up", 0, 1, 0)]
+    for (side, dx, dy, dz) in around {
+        if among(BURNS, short_of(world.get_block(x + dx, y + dy, z + dz))) { next = with(next, side, "true"); any = true }
+    }
+    if any { .Some(next) } else { .None }
+}
+
+/// What an axe makes of a block: stripped, scraped a stage cleaner, or out of its wax.
+/// @derived net/minecraft/world/item/AxeItem.useOn
+priv fn axed(block: str) -> str {
+    if block.starts_with("waxed_") { return block[6u64..block.len()].clone() }
+    if block.starts_with("exposed_") {
+        let rest = block[8u64..block.len()].clone()
+        return if rest == "copper" { "copper_block" } else { rest }
+    }
+    if block.starts_with("weathered_") { return "exposed_${block[10u64..block.len()].clone()}" }
+    if block.starts_with("oxidized_") { return "weathered_${block[9u64..block.len()].clone()}" }
+    if !block.starts_with("stripped_") && (block.ends_with("_log") || block.ends_with("_wood") || block.ends_with("_stem") || block.ends_with("_hyphae") || block == "bamboo_block") {
+        return "stripped_${block}"
+    }
+    ""
+}
+
+/// What `name` in `slot` does to the block it is used on, when it does something there on the client: `true` when the
+/// use ends here.
+/// @derived net/minecraft/world/item/Item.useOn
+pub fn predict_item_on(mut world: VoxelWorld, mut st: ContainerScreenState, slot: u64, name: str, hit: RaycastHit, creative: bool) -> bool {
+    let (x, y, z) = (hit.bx, hit.by, hit.bz)
+    let state = world.get_block(x, y, z)
+    let block = short_of(state)
+    let (bx, by, bz) = (x + hit.nx, y + hit.ny, z + hit.nz)
+    if name == "flint_and_steel" || name == "fire_charge" {
+        let lights = (block.ends_with("campfire") || block == "candle" || block.ends_with("_candle") || block.ends_with("candle_cake")) && has(state, "lit", "false") && !has(state, "waterlogged", "true")
+        if lights {
+            world.change(x, y, z, with(state, "lit", "true"))
+        } else if fire_at(world, bx, by, bz) is .Some(fire) {
+            world.change(bx, by, bz, fire)
+        } else {
+            return true
+        }
+        if name == "fire_charge" { st.spend(slot, creative) }
+        return true
+    }
+    if name.ends_with("_axe") {
+        let next = axed(block)
+        if !next.is_empty() && turned_into(state, next) is .Some(to) { world.change(x, y, z, to); return true }
+        return false
+    }
+    if name == "honeycomb" {
+        let next = if block == "copper_block" { "waxed_copper_block" } else if block.contains("copper") && !block.starts_with("waxed_") && !block.ends_with("_ore") && block != "raw_copper_block" { "waxed_${block}" } else { "" }
+        if !next.is_empty() && turned_into(state, next) is .Some(to) {
+            world.change(x, y, z, to)
+            st.spend(slot, creative)
+            return true
+        }
+        return false
+    }
+    // Entities the server makes: the client only spends the item, where one could stand.
+    let in_front = world.get_block(bx, by, bz) == STATE_AIR && world.get_block(bx, by + 1, bz) == STATE_AIR
+    let stands = if name == "armor_stand" {
+        hit.face_id != 0 && in_front
+    } else if name == "end_crystal" {
+        (block == "obsidian" || block == "bedrock") && world.get_block(x, y + 1, z) == STATE_AIR
+    } else if name == "item_frame" || name == "glow_item_frame" {
+        // It hangs on a solid face.
+        !mc_rules.vanilla_passable(state.to_u32()) && !block.ends_with("candle") && block != "powder_snow"
+    } else if name.ends_with("minecart") {
+        block == "rail" || block.ends_with("_rail")
+    } else if name == "painting" {
+        hit.face_id >= 2 && world.get_block(bx, by, bz) == STATE_AIR
+    } else {
+        false
+    }
+    if stands { st.spend(slot, creative); return true }
+    false
+}
+
+/// The first cell along the look that stops it: a fluid's source when `fluids`, or any block with a face.
+/// @derived net/minecraft/world/item/Item.getPlayerPOVHitResult
+priv fn looked_at(world: VoxelWorld, feet: math.Vec3, yaw: f32, pitch: f32, fluids: bool) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    let turn = yaw * 0.017453292f32
+    let tip = pitch * 0.017453292f32
+    let dir = math.Vec3 { x: -turn.sin() * tip.cos(), y: -tip.sin(), z: turn.cos() * tip.cos() }
+    let eye = math.Vec3 { x: feet.x, y: feet.y + STANDING_EYES, z: feet.z }
+    let last = (floor_f32_to_i32(eye.x), floor_f32_to_i32(eye.y), floor_f32_to_i32(eye.z))
+    let along = 0.0f32
+    while along <= HAND_REACH {
+        let p = eye.add(dir.scale(along))
+        let cell = (floor_f32_to_i32(p.x), floor_f32_to_i32(p.y), floor_f32_to_i32(p.z))
+        let state = world.get_block(cell.0, cell.1, cell.2)
+        let block = short_of(state)
+        let fluid = block == "water" || block == "lava"
+        if state != STATE_AIR && (!fluid || (fluids && has(state, "level", "0"))) {
+            return .Some((cell.0, cell.1, cell.2, last.0 - cell.0, last.1 - cell.1, last.2 - cell.2))
+        }
+        last = cell
+        along += 0.01f32
+    }
+    .None
+}
+
+/// What using `slot`'s item by itself spends, fills, pours or wears.
+/// @derived net/minecraft/world/item/Item.use
+pub fn predict_use(mut world: VoxelWorld, mut st: ContainerScreenState, slot: u64, hotbar: u32, hand: u64, yaw: f32, pitch: f32, feet: math.Vec3, creative: bool) -> bool {
+    if slot >= st.player_slots.len() { return true }
+    let name = item_name_of(st.player_slots[slot])
+    if among(" snowball egg ender_pearl experience_bottle wind_charge splash_potion lingering_potion knowledge_book ", name) {
+        st.spend(slot, creative)
+        return true
+    }
+    if name == "bucket" || name == "glass_bottle" {
+        if looked_at(world, feet, yaw, pitch, true) is .Some((x, y, z, _, _, _)) {
+            let state = world.get_block(x, y, z)
+            let block = short_of(state)
+            if name == "glass_bottle" {
+                if block == "water" || has(state, "waterlogged", "true") { st.fill(slot, "potion", creative) }
+            } else if block == "water" || block == "lava" {
+                world.change(x, y, z, STATE_AIR)
+                st.fill(slot, "${block}_bucket", creative)
+            } else if block == "powder_snow" {
+                world.change(x, y, z, STATE_AIR)
+                st.fill(slot, "powder_snow_bucket", creative)
+            } else if has(state, "waterlogged", "true") {
+                world.change(x, y, z, with(state, "waterlogged", "false"))
+                st.fill(slot, "water_bucket", creative)
+            }
+            return true
+        }
+        return false
+    }
+    if name.ends_with("_bucket") && name != "milk_bucket" && name != "powder_snow_bucket" {
+        if looked_at(world, feet, yaw, pitch, false) is .Some((x, y, z, nx, ny, nz)) {
+            let state = world.get_block(x, y, z)
+            let water = name != "lava_bucket"
+            if water && has(state, "waterlogged", "false") {
+                world.change(x, y, z, with(state, "waterlogged", "true"))
+            } else if default_of(if water { "water" } else { "lava" }) is .Some(poured) {
+                if world.get_block(x + nx, y + ny, z + nz) != STATE_AIR { return true }
+                world.change(x + nx, y + ny, z + nz, poured)
+            }
+            if !creative { st.player_slots[slot] = item_of("bucket") }
+            return true
+        }
+        return false
+    }
+    st.wear_used(hotbar, hand)
+    true
+}
+
+test "a poppy goes into an empty pot and comes back out into the hand" {
+    provide { std.sys.Host } {
+        let world = VoxelWorld.new()
+        let st = McClientConn.offline()
+        while st.container.player_slots.len() < 46u64 { st.container.player_slots.push(ContainerSlotItem.empty()) }
+        let pot = default_of("flower_pot") ?? STATE_AIR
+        let _ = world.set_block(0, 63, 0, pot)
+        let hit = RaycastHit { bx: 0, by: 63, bz: 0, nx: 0, ny: 1, nz: 0, face_id: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, dist: 2.0f32, state_id: pot }
+        st.container.player_slots[36u64] = item_of("poppy")
+        assert predict_block_click(mut world, mut st.container, 36u64, "poppy", hit, true, false)
+        assert short_of(world.get_block(0, 63, 0)) == "potted_poppy" && st.container.player_slots[36u64].is_empty()
+        assert predict_block_click(mut world, mut st.container, 36u64, "", hit, true, false)
+        assert world.get_block(0, 63, 0) == pot && item_name_of(st.container.player_slots[36u64]) == "poppy"
+        st.close()
+    }
+}
