@@ -210,7 +210,7 @@ final class Drawing implements MultiBufferSource {
             if (texture.getClass().getSimpleName().equals("TextureStateShard")) b.texture = ((Optional<ResourceLocation>) Vanilla.get(texture, texture.getClass(), "texture")).map(ResourceLocation::getPath).orElse("");
         }
         b.source = WALK.walk(s -> s.filter(f -> f.getClassName().contains("renderer.entity.") || f.getClassName().contains("renderer.blockentity.") || f.getClassName().contains("BlockEntityWithoutLevel"))
-            .filter(f -> !f.getMethodName().contains("lambda")).findFirst().map(f -> f.getClassName().replaceAll(".*\\.", "") + "." + f.getMethodName()).orElse("?"));
+            .filter(f -> !f.getMethodName().contains("lambda") && !f.getClassName().endsWith(".RenderLayer") && !f.getClassName().endsWith(".ItemRenderer")).findFirst().map(f -> f.getClassName().replaceAll(".*\\.", "") + "." + f.getMethodName()).orElse("?"));
         buffers.add(b);
         return b;
     }
@@ -337,7 +337,7 @@ final class AskEntities {
         if (e == null) return null;
         e.setId(ID); e.setUUID(WHO);
         e.absMoveTo(Stage.X, Stage.Y, Stage.Z, 30f, 15f);
-        e.setYHeadRot(55f); e.setYBodyRot(30f);
+        e.setYHeadRot(30f); e.setYBodyRot(30f);
         if (e instanceof BlockAttachedEntity || e instanceof HangingEntity) {
             if (!(e instanceof LeashFenceKnotEntity)) Vanilla.call(HangingEntity.class, e, "setDirection", Direction.SOUTH);
         }
@@ -487,6 +487,8 @@ final class AskEntities {
                     for (int i = 0; i < n; i++) { c.send(new ClientboundMoveEntityPacket.PosRot(ID, (short) -400, (short) 0, (short) 690, (byte) 21, (byte) 10, true)); c.tick(1); }
                     keep(c, seen);
                 }
+                Case aside = told(type, "looking aside", e -> {}, List.of());
+                Entity turned = server(type); aside.send(new ClientboundRotateHeadPacket(turned, (byte) 40)); aside.tick(12); keep(aside, seen);
                 Case hurt = told(type, "hurt", e -> {}, List.of()); hurt.send(new ClientboundHurtAnimationPacket(ID, 0f)); hurt.tick(2); keep(hurt, seen);
                 Case swing = told(type, "swinging its arm", e -> {}, List.of()); swing.send(new ClientboundAnimatePacket(plain, 0)); swing.tick(3); keep(swing, seen);
                 // An event shows when the same ticks without it draw something else.
