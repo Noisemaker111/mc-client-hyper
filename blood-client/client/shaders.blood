@@ -662,59 +662,6 @@ struct WOut {
     s
 }
 
-/// GPU-instanced real Mojang particle sprites (`particle/flame.png`, `particle/generic_0..7.png`).
-/// @derived net/minecraft/client/particle/ParticleEngine.render & assets/minecraft/shaders/core/particle.fsh
-pub fn wgsl_particle_shader() -> str {
-    let s = wgsl_uniforms_header()
-    s.push("""
-struct PIn {
-  @location(0) corner: vec2<f32>,
-  @location(1) uv: vec2<f32>,
-  @location(2) pos_size: vec4<f32>,
-  @location(3) pmeta: vec4<f32>,
-};
-struct POut {
-  @builtin(position) clip: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) @interpolate(flat) pmeta: vec4<f32>,
-};
-@vertex fn vs_particle(v: PIn) -> POut {
-  var o: POut;
-  let sz = v.pos_size.w;
-  let wp = v.pos_size.xyz + u.cam_right.xyz * (v.corner.x * sz) + u.cam_up.xyz * (v.corner.y * sz);
-  o.clip = u.vp * vec4<f32>(wp, 1.0);
-  o.uv = v.uv;
-  o.pmeta = v.pmeta;
-  return o;
-}
-@fragment fn fs_particle(f: POut) -> @location(0) vec4<f32> {
-  let kind = f.pmeta.x;
-  // ParticleEngine.render: flame.png & generic_0..7.png 8-frame atlas strip
-  let frame = floor(clamp(f.pmeta.y, 0.0, 7.0));
-  let inst_alpha = f.pmeta.w;
-  let ah = max(u.atlas_info.y * 16.0, 1024.0);
-  let sx = select(select(8.0 + frame * 8.0, 0.0, kind < 0.5), 72.0, kind >= 2.5);
-  let au = (sx + clamp(f.uv.x, 0.02, 0.98) * 8.0) / 1024.0;
-  let av = (1096.0 + clamp(f.uv.y, 0.02, 0.98) * 8.0) / ah;
-  let tex = textureSample(atlas_tex, atlas_samp, vec2<f32>(au, av));
-  if (tex.a < 0.12) { discard; }
-  var col: vec3<f32>;
-  if (kind >= 2.5) {
-    col = tex.rgb;
-  } else if (kind < 0.5) {
-    col = min(tex.rgb * vec3<f32>(1.32, 1.04, 0.72), vec3<f32>(1.0, 1.0, 1.0));
-  } else if (kind < 1.5) {
-    let s_lit = mix(0.24, 0.48, u.sky_cycle.x);
-    col = tex.rgb * vec3<f32>(s_lit, s_lit, s_lit * 1.04);
-  } else {
-    col = tex.rgb * vec3<f32>(0.84, 0.34, 1.00);
-  }
-  return vec4<f32>(col, tex.a * inst_alpha);
-}
-""")
-    s
-}
-
 /// The particle engine's quads: each instance carries its own facing, size, sprite, colour and light.
 /// @derived assets/minecraft/shaders/core/particle.vsh & assets/minecraft/shaders/core/particle.fsh
 pub fn wgsl_engine_particle_shader() -> str {
