@@ -1,0 +1,179 @@
+/// How each item is drawn: the model its file names, and the ones it turns to while it is used, loaded, broken or dimmed.
+namespace voxel_client
+
+/// What an item model's `overrides` ask of the stack and of whoever uses it.
+/// @derived net/minecraft/client/renderer/item/ItemProperties
+priv const ASKS_PULL: u8 = 0u8
+priv const ASKS_PULLING: u8 = 1u8
+priv const ASKS_CHARGED: u8 = 2u8
+priv const ASKS_FIREWORK: u8 = 3u8
+priv const ASKS_BROKEN: u8 = 4u8
+priv const ASKS_IN_USE: u8 = 5u8
+priv const ASKS_BRUSHING: u8 = 6u8
+priv const ASKS_LEVEL: u8 = 7u8
+priv const ASKS_FILLED: u8 = 8u8
+
+/// The property a predicate names, or none for one this client keeps no answer to: `cast`, `time`, `angle` and `trim_type`.
+priv fn asked_property(name: str) -> Option<u8> {
+    match name {
+        "pull" => .Some(ASKS_PULL),
+        "pulling" => .Some(ASKS_PULLING),
+        "charged" => .Some(ASKS_CHARGED),
+        "firework" => .Some(ASKS_FIREWORK),
+        "broken" => .Some(ASKS_BROKEN),
+        "blocking" => .Some(ASKS_IN_USE),
+        "throwing" => .Some(ASKS_IN_USE),
+        "tooting" => .Some(ASKS_IN_USE),
+        "brushing" => .Some(ASKS_BRUSHING),
+        "level" => .Some(ASKS_LEVEL),
+        "filled" => .Some(ASKS_FILLED),
+        _ => .None,
+    }
+}
+
+/// One of a model's `overrides`: what must be at least what, and the model that then takes over.
+pub struct ModelOverride {
+    pub model: str
+    pub least: Vec<(u8, f32)>
+}
+
+/// @derived net/minecraft/client/renderer/block/model/ItemOverride$Deserializer
+pub fn parse_model_override(c: std.json.Cursor) -> Option<ModelOverride> {
+    let out = ModelOverride { model: "", least: [] }
+    let known = true
+    let cur = c
+    loop {
+        let .Ok(opt) = try cur.next_field() else { break }
+        let .Some(fld) = opt else { break }
+        if fld.key_eq("model") {
+            if (try fld.value.as_str()) is .Ok(m) { out.model = strip_mc_namespace(m) }
+        } else if fld.key_eq("predicate") {
+            let pcur = fld.value
+            loop {
+                let .Ok(popt) = try pcur.next_field() else { break }
+                let .Some(pf) = popt else { break }
+                let .Ok(key) = try pf.key_str() else { continue }
+                let .Ok(v) = try pf.value.as_f64() else { continue }
+                if asked_property(strip_mc_namespace(key)) is .Some(p) { out.least.push((p, v.to_f32())) } else { known = false }
+            }
+        }
+    }
+    if known && !out.model.is_empty() { .Some(out) } else { .None }
+}
+
+/// One baked item model.
+pub struct ItemLook {
+    /// A flat item's textures from the bottom up; none for a model with a shape.
+    pub layers: Vec<u32>
+    /// What stands for a model with a shape: a state past the blocks' own, or the same-named block's.
+    pub state: u16
+    /// Its right and left hand's first-person display transforms.
+    pub hands: [ItemDisplayTransform; 2]
+    pub gui: ItemDisplayTransform
+    /// Last wins: what must be at least what, and the look that then takes over.
+    pub overrides: Vec<(Vec<(u8, f32)>, u32)>
+}
+
+/// How an item is being used as it is drawn: not at all, or for so many ticks of so many.
+@derive(Copy)
+pub struct ItemUse {
+    pub using: bool
+    pub ticks: f32
+    pub duration: f32
+}
+
+pub fn ItemUse.none() -> ItemUse { ItemUse { using: false, ticks: 0.0f32, duration: 0.0f32 } }
+
+/// @derived net/minecraft/client/renderer/item/ItemProperties
+priv fn property_of(item: ContainerSlotItem, asked: u8, use_: ItemUse) -> f32 {
+    let ticks = std.f32.floor(use_.ticks)
+    let yes = if asked == ASKS_PULL {
+        if !use_.using || item.charged != 0u8 { return 0.0f32 }
+        return ticks / (if item.item_id == ITEM_ID_CROSSBOW { 25.0f32 } else { 20.0f32 })
+    } else if asked == ASKS_BRUSHING {
+        if !use_.using { return 0.0f32 }
+        return ((use_.duration - ticks).to_i32() % 10).to_f32() / 10.0f32
+    } else if asked == ASKS_LEVEL {
+        return if item.level < 0 { 1.0f32 } else { item.level.to_f32() / 16.0f32 }
+    } else if asked == ASKS_PULLING {
+        use_.using && item.charged == 0u8
+    } else if asked == ASKS_CHARGED {
+        item.charged != 0u8
+    } else if asked == ASKS_FIREWORK {
+        item.charged == 2u8
+    } else if asked == ASKS_BROKEN {
+        item.damage >= (if item.max_damage > 0 { item.max_damage } else { ELYTRA_DAMAGE }) - 1
+    } else if asked == ASKS_FILLED {
+        item.filled
+    } else {
+        use_.using
+    }
+    if yes { 1.0f32 } else { 0.0f32 }
+}
+
+/// @derived net/minecraft/world/item/Items
+priv const ELYTRA_DAMAGE: i32 = 432
+
+/// The look a stack has as it is used now: an index into `looks`.
+/// @derived net/minecraft/client/renderer/block/model/ItemOverrides.resolve
+pub fn BakedRegistry.look_of(reg: BakedRegistry, item: ContainerSlotItem, use_: ItemUse) -> u64 {
+    if item.item_id <= 0 || item.item_id.to_u64() >= reg.looks.len() { return 0u64 }
+    let base = item.item_id.to_u64()
+    let i = reg.looks[base].overrides.len()
+    while i > 0u64 {
+        i -= 1u64
+        let met = true
+        for p in 0u64..reg.looks[base].overrides[i].0.len() {
+            let (asked, least) = reg.looks[base].overrides[i].0[p]
+            if property_of(item, asked, use_) < least { met = false }
+        }
+        if met { return reg.looks[base].overrides[i].1.to_u64() }
+    }
+    base
+}
+
+/// Which layer of a flat item takes its colour from what is on the stack.
+@derive(Copy, Eq)
+priv enum StackColour {
+    No
+    Dye { layer: u64 }
+    Contents { layer: u64 }
+}
+
+/// @derived net/minecraft/client/color/item/ItemColors.createDefault
+priv fn stack_colour_of(name: str) -> StackColour {
+    if name.starts_with("leather_") && name != "leather" { return StackColour.Dye { layer: 0u64 } }
+    match name {
+        "wolf_armor" => StackColour.Dye { layer: 1u64 },
+        "potion" => StackColour.Contents { layer: 0u64 },
+        "splash_potion" => StackColour.Contents { layer: 0u64 },
+        "lingering_potion" => StackColour.Contents { layer: 0u64 },
+        "tipped_arrow" => StackColour.Contents { layer: 0u64 },
+        "firework_star" => StackColour.Contents { layer: 1u64 },
+        "filled_map" => StackColour.Contents { layer: 1u64 },
+        _ => StackColour.No,
+    }
+}
+
+/// The colours of an item's layers: two of its own as 0xRRGGBB, and where the stack's goes.
+pub struct ItemColours {
+    own: (u32, u32)
+    stack: StackColour
+}
+
+pub fn ItemColours.of(name: str) -> ItemColours {
+    let own = item_layer_tints(name)
+    let faces = item_tint_of(name)
+    if faces != 0u32 { own.0 = faces }
+    ItemColours { own, stack: stack_colour_of(name) }
+}
+
+/// What multiplies layer `layer` of a flat stack, as 0xRRGGBB, or `LAYER_HIDDEN`.
+/// @derived net/minecraft/client/color/item/ItemColors.getColor
+pub fn BakedRegistry.layer_colour(reg: BakedRegistry, item: ContainerSlotItem, layer: u64) -> u32 {
+    if item.item_id <= 0 || item.item_id.to_u64() >= reg.item_colours.len() { return 0xff_ffffu32 }
+    let c = reg.item_colours[item.item_id.to_u64()]
+    if c.stack is .Dye { layer: at } && at == layer && item.dye >= 0 { return item.dye.to_u32() }
+    if c.stack is .Contents { layer: at } && at == layer && item.tint >= 0 { return item.tint.to_u32() }
+    if layer == 0u64 { c.own.0 } else if layer == 1u64 { c.own.1 } else { 0xff_ffffu32 }
+}

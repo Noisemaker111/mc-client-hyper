@@ -27,7 +27,8 @@ pub fn item_layer_tints(name: str) -> (u32, u32) {
     if name == "wolf_armor" { return (white, LAYER_HIDDEN) }
     if name == "firework_star" { return (white, 0x8a8a8au32) }
     // A potion with no contents.
-    if name == "splash_potion" || name == "lingering_potion" || name == "tipped_arrow" { return (0x385dc6u32, white) }
+    if name == "filled_map" { return (white, 0x46402eu32) }
+    if name == "potion" || name == "splash_potion" || name == "lingering_potion" || name == "tipped_arrow" { return (0x385dc6u32, white) }
     match name {
         "armadillo_spawn_egg" => (0xad716du32, 0x824848u32),
         "allay_spawn_egg" => (0x00daffu32, 0x00adffu32),
@@ -176,8 +177,22 @@ priv fn lambert(n: math.Vec3, x: f32, y: f32, z: f32) -> f32 {
     if d > 0.0f32 { d } else { 0.0f32 }
 }
 
+/// Into how many strips each way a face is cut before the faces of an icon are sorted.
+priv const ICON_PARTS: u64 = 4u64
+
+/// The normal the quad at `b` is lit by: the side a block's face counts as, or how an entity's lies.
+priv fn icon_normal(model: Vec<Vertex>, b: u64, pose: Pose4) -> math.Vec3 {
+    let facing = model[b].packed_meta & 7u32
+    if (model[b].packed_meta & 96u32) != UV_MODE_RAW_ATLAS && facing != FACE_ONE_SIDED { return pose.face_normal(facing) }
+    let a = model[b]; let c1 = model[b + 1u64]; let c2 = model[b + 2u64]
+    let e1x = c1.x - a.x; let e1y = c1.y - a.y; let e1z = c1.z - a.z
+    let e2x = c2.x - a.x; let e2y = c2.y - a.y; let e2z = c2.z - a.z
+    math.Vec3.new(e1z * e2y - e1y * e2z, e1x * e2z - e1z * e2x, e1y * e2x - e1x * e2y).normalize_or_zero()
+}
+
 /// Flattens a model posed in GUI pixels (y down, z towards the eye) onto the slot, farthest face first.
-priv fn flatten(model: Vec<Vertex>, front_lit: bool) -> Vec<HudVertex> {
+/// `normals` says how each face is lit, which for a slanted one is not how it lies.
+priv fn flatten(model: Vec<Vertex>, normals: Vec<math.Vec3>, front_lit: bool) -> Vec<HudVertex> {
     let order: Vec<u64> = []
     let depth: Vec<f32> = []
     let shade: Vec<f32> = []
@@ -189,6 +204,7 @@ priv fn flatten(model: Vec<Vertex>, front_lit: bool) -> Vec<HudVertex> {
         // The flip of y turns the winding's normal inwards.
         let n = math.Vec3.new(e1z * e2y - e1y * e2z, e1x * e2z - e1z * e2x, e1y * e2x - e1x * e2y).normalize_or_zero()
         if n.z <= 0.0001f32 { continue }
+        n = normals[q]
         let sum = if front_lit {
             lambert(n, -0.22251899f32, -0.17149868f32, 0.95972568f32) + lambert(n, -0.21501213f32, -0.97182524f32, 0.096567802f32)
         } else {
@@ -240,7 +256,7 @@ priv fn between(q: [Vertex; 4], s: f32, t: f32) -> Vertex {
 /// A slot has no depth buffer, so faces are painted farthest first; cut small, two that cross or reach past each other
 /// sort part by part. Each piece samples its own share of the texture, so tile coordinates are made atlas ones first.
 priv fn cut_small(model: Vec<Vertex>) -> Vec<Vertex> {
-    let parts = 4u64
+    let parts = ICON_PARTS
     let step = 1.0f32 / parts.to_f32()
     let out: Vec<Vertex> = Vec.with_capacity(model.len() * parts * parts)
     for q in 0u64..(model.len() / 4u64) {
@@ -276,13 +292,43 @@ pub fn BakedRegistry.bake_item_icons(mut reg: BakedRegistry) {
     for id in 0u64..reg.item_tiles.len() {
         let icon: Vec<HudVertex> = Vec.new()
         let item = ContainerSlotItem { item_id: id.to_i32(), count: 1 }
-        if id > 0u64 && id < reg.item_gui.len() && (reg.item_tiles[id] == 0u32 || item.item_id == ITEM_ID_SHIELD) {
+        if id > 0u64 && id < reg.looks.len() && reg.looks[id].layers.len() == 0u64 {
             let verts: Vec<Vertex> = Vec.new()
             let inds: Vec<u32> = Vec.new()
-            let _ = emit_item_shape(mut verts, mut inds, item_icon_pose(reg.item_gui[id]), item, 0u32, 255u8, 0u8, reg)
-            icon = flatten(if verts.len() > 24u64 { cut_small(verts) } else { verts }, reg.item_front_lit[id])
+            let _ = emit_item_shape(mut verts, mut inds, item_icon_pose(reg.looks[id].gui), item, id, 255u8, 0u8, reg)
+            let pose = item_icon_pose(reg.looks[id].gui)
+            let cut = verts.len() > 24u64
+            let normals: Vec<math.Vec3> = Vec.new()
+            for q in 0u64..(verts.len() / 4u64) {
+                let n = icon_normal(verts, q * 4u64, pose)
+                for _ in 0u64..(if cut { ICON_PARTS * ICON_PARTS } else { 1u64 }) { normals.push(n) }
+            }
+            icon = flatten(if cut { cut_small(verts) } else { verts }, normals, reg.item_front_lit[id])
         }
         reg.item_icons.push(move icon)
+    }
+}
+
+/// Draws a flat item's layers, each in its colour, where its model's `gui` transform puts them.
+/// @derived net/minecraft/client/gui/GuiGraphics.renderItem
+pub fn push_flat_item(mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, cx: f32, cy: f32, gui_scale: f32, item: ContainerSlotItem, reg: BakedRegistry) {
+    let look = reg.look_of(item, ItemUse.none())
+    if look == 0u64 { return }
+    let pose = item_icon_pose(reg.looks[look].gui)
+    let at: [(f32, f32); 4] = [(0.0f32, 1.0f32), (0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32)]
+    for k in 0u64..4u64 {
+        let p = pose.transform_pt(at[k].0, at[k].1, 0.53125f32)
+        at[k] = (cx + p.0 * gui_scale, cy + p.1 * gui_scale)
+    }
+    for i in 0u64..reg.looks[look].layers.len() {
+        let tint = reg.layer_colour(item, i)
+        if tint == LAYER_HIDDEN { continue }
+        push_textured_tile_quad_px(
+            mut verts, mut inds, sw, sh,
+            at[0u64], at[1u64], at[2u64], at[3u64],
+            reg.looks[look].layers[i],
+            ((tint >> 16u32) & 255u32).to_f32() / 255.0f32, ((tint >> 8u32) & 255u32).to_f32() / 255.0f32, (tint & 255u32).to_f32() / 255.0f32,
+        )
     }
 }
 
