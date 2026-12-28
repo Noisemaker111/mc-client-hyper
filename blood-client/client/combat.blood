@@ -734,12 +734,16 @@ pub fn apply_light_update_packet(raw: [u8], mut world: VoxelWorld) -> u64 fails 
     let (blk_mask, m2) = read_bitset_u64(raw, m1)?
     let (empty_sky_mask, m3) = read_bitset_u64(raw, m2)?
     let (empty_blk_mask, m4) = read_bitset_u64(raw, m3)?
-    let total_bits: u64 = 26u64
+    // One bit per section of the dimension, plus one below it and one above: the Overworld's 24
+    // start at `y = -64`, the Nether's and the End's 16 at `y = 0`.
+    let min_sy = dim_min_section_y(world.dimension)
+    let secs: u64 = if world.dimension == DIM_OVERWORLD { 24u64 } else { 16u64 }
+    let total_bits: u64 = secs + 2u64
     let updated: u64 = 0u64
 
     // Clear empty sky/block light sections
-    for b in 1u64..=24u64 {
-        let sy = (b - 1u64).to_i32() - 4
+    for b in 1u64..=secs {
+        let sy = min_sy + (b - 1u64).to_i32()
         let sk = SectionKey { cx, sy, cz }
         if bitset_is_set(empty_sky_mask.view_of(), b) {
             if world.sections.remove(sk) is .Some(sec) { sec.fill_sky = 0u8; sec.sky_light = []; world.sections.insert(sk, move sec); updated += 1u64 }
@@ -761,8 +765,8 @@ pub fn apply_light_update_packet(raw: [u8], mut world: VoxelWorld) -> u64 fails 
         scur = aend
         while sbit < total_bits && !bitset_is_set(sky_mask.view_of(), sbit) { sbit += 1u64 }
         let mb = sbit; sbit += 1u64
-        if alen.to_u64() == LIGHT_ARRAY_BYTES && mb >= 1u64 && mb <= 24u64 {
-            let sk = SectionKey { cx, sy: (mb - 1u64).to_i32() - 4, cz }
+        if alen.to_u64() == LIGHT_ARRAY_BYTES && mb >= 1u64 && mb <= secs {
+            let sk = SectionKey { cx, sy: min_sy + (mb - 1u64).to_i32(), cz }
             if world.sections.remove(sk) is .Some(sec) {
                 sec.ensure_sky_dense()
                 let dst = sec.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
@@ -785,8 +789,8 @@ pub fn apply_light_update_packet(raw: [u8], mut world: VoxelWorld) -> u64 fails 
         bcur = aend
         while bbit < total_bits && !bitset_is_set(blk_mask.view_of(), bbit) { bbit += 1u64 }
         let mb = bbit; bbit += 1u64
-        if alen.to_u64() == LIGHT_ARRAY_BYTES && mb >= 1u64 && mb <= 24u64 {
-            let sk = SectionKey { cx, sy: (mb - 1u64).to_i32() - 4, cz }
+        if alen.to_u64() == LIGHT_ARRAY_BYTES && mb >= 1u64 && mb <= secs {
+            let sk = SectionKey { cx, sy: min_sy + (mb - 1u64).to_i32(), cz }
             if world.sections.remove(sk) is .Some(sec) {
                 sec.ensure_blk_dense()
                 let dst = sec.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
