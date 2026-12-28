@@ -224,6 +224,48 @@ priv fn flatten(model: Vec<Vertex>, front_lit: bool) -> Vec<HudVertex> {
     out
 }
 
+/// The share `s`, `t` of the way across a quad's corners, everything on it blended to match.
+priv fn between(q: [Vertex; 4], s: f32, t: f32) -> Vertex {
+    let (a, b, c, d) = (q[0u64], q[1u64], q[2u64], q[3u64])
+    let (wa, wb, wc, wd) = ((1.0f32 - s) * (1.0f32 - t), (1.0f32 - s) * t, s * t, s * (1.0f32 - t))
+    let v = a
+    v.x = a.x * wa + b.x * wb + c.x * wc + d.x * wd
+    v.y = a.y * wa + b.y * wb + c.y * wc + d.y * wd
+    v.z = a.z * wa + b.z * wb + c.z * wc + d.z * wd
+    v.u = a.u * wa + b.u * wb + c.u * wc + d.u * wd
+    v.v = a.v * wa + b.v * wb + c.v * wc + d.v * wd
+    v
+}
+
+/// A slot has no depth buffer, so faces are painted farthest first; cut small, two that cross or reach past each other
+/// sort part by part. Each piece samples its own share of the texture, so tile coordinates are made atlas ones first.
+priv fn cut_small(model: Vec<Vertex>) -> Vec<Vertex> {
+    let parts = 4u64
+    let step = 1.0f32 / parts.to_f32()
+    let out: Vec<Vertex> = Vec.with_capacity(model.len() * parts * parts)
+    for q in 0u64..(model.len() / 4u64) {
+        let b = q * 4u64
+        let corners: [Vertex; 4] = [model[b], model[b + 1u64], model[b + 2u64], model[b + 3u64]]
+        for k in 0u64..4u64 {
+            let (u, w) = atlas_uv(corners[k])
+            corners[k].u = u
+            corners[k].v = w
+            corners[k].packed_meta = (corners[k].packed_meta & 0xffff_ff9fu32) | UV_MODE_RAW_ATLAS
+        }
+        for i in 0u64..parts {
+            for j in 0u64..parts {
+                let s = i.to_f32() * step
+                let t = j.to_f32() * step
+                out.push(between(corners, s, t))
+                out.push(between(corners, s, t + step))
+                out.push(between(corners, s + step, t + step))
+                out.push(between(corners, s + step, t))
+            }
+        }
+    }
+    out
+}
+
 /// A model under a `gui` transform, about the middle of its slot.
 pub fn item_icon_pose(disp: ItemDisplayTransform) -> Pose4 {
     Pose4.scaling(16.0f32, -16.0f32, 16.0f32).apply_item_transform(disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
@@ -238,7 +280,7 @@ pub fn BakedRegistry.bake_item_icons(mut reg: BakedRegistry) {
             let verts: Vec<Vertex> = Vec.new()
             let inds: Vec<u32> = Vec.new()
             let _ = emit_item_shape(mut verts, mut inds, item_icon_pose(reg.item_gui[id]), item, 0u32, 255u8, 0u8, reg)
-            icon = flatten(verts, item.item_id == ITEM_ID_SHIELD)
+            icon = flatten(if verts.len() > 24u64 { cut_small(verts) } else { verts }, item.item_id == ITEM_ID_SHIELD)
         }
         reg.item_icons.push(move icon)
     }
