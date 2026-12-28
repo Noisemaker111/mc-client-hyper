@@ -108,6 +108,10 @@ pub struct NameplateTag {
 pub struct ChatInputState {
     pub open: bool
     pub text: str
+    /// The line as it was when completions were asked for, and which of them stands in it; -1 for none yet.
+    pub asked: str = ""
+    pub offered: i32 = -1
+    pub shown: str = ""
 }
 
 pub fn ChatInputState.new() -> ChatInputState {
@@ -151,6 +155,17 @@ pub fn ChatInputState.apply_bytes(mut chat: ChatInputState, bytes: [u8]) -> Opti
         }
     }
     submitted
+}
+
+/// Puts the next of `words` into the asked line, over its `over` bytes from `at`, going round.
+/// @derived net/minecraft/client/gui/components/CommandSuggestions$SuggestionsList.useSuggestion & .cycle
+pub fn ChatInputState.complete(mut chat: ChatInputState, words: [str], at: i32, over: i32) {
+    if words.len() == 0u64 || at < 0 || over < 0 || at.to_i64().to_u64() > chat.asked.len() { return }
+    let from = at.to_i64().to_u64()
+    let to = if from + over.to_i64().to_u64() > chat.asked.len() { chat.asked.len() } else { from + over.to_i64().to_u64() }
+    chat.offered = (chat.offered + 1) % words.len().to_u32().to_i32()
+    chat.text = "${chat.asked[0u64..from]}${words[chat.offered.to_i64().to_u64()]}${chat.asked[to..chat.asked.len()]}"
+    chat.shown = chat.text.clone()
 }
 
 /// Projects all visible remote multiplayer players (`ENTITY_TYPE_PLAYER` with a resolved name)
@@ -1282,4 +1297,13 @@ pub fn pack_hud_vertices_bytes(verts: [HudVertex]) -> Vec<u8> {
         b.push_u32_le(v.a.to_bits())
     }
     std.bytes.Bytes.into_vec(move b)
+}
+
+test "tab goes round the completions of the line that was asked about" {
+    let chat = ChatInputState { open: true, text: "/gamemode s", asked: "/gamemode s" }
+    let words: [str; 2] = ["spectator", "survival"]
+    chat.complete(words, 10, 1)
+    assert chat.text == "/gamemode spectator"
+    chat.complete(words, 10, 1)
+    assert chat.text == "/gamemode survival"
 }
