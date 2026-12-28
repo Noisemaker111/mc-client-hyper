@@ -1,0 +1,132 @@
+namespace voxel_client
+
+priv fn asked_bytes(mut q: Question) -> Vec<u8> {
+    let n = q.int().to_u32().to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(q.byte()) }
+    out
+}
+
+priv fn asked_cookies(mut q: Question) -> Cookies {
+    let cookies = Cookies {}
+    let n = q.byte().to_u64()
+    for _ in 0..n {
+        let name = q.text()
+        cookies.keep(name, asked_bytes(mut q))
+    }
+    cookies
+}
+
+priv fn write_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn write_login_step(mut out: std.bytes.Bytes, mut q: Question, lang: Map<str, str>) {
+    let id = q.byte().to_i32()
+    let raw = asked_bytes(mut q)
+    let random = asked_bytes(mut q)
+    let cookies = asked_cookies(mut q)
+    match login_step(id, raw.view_of(), random.view_of(), cookies) {
+        .Send { id: answer, body } => {
+            out.push_byte(0u8)
+            out.push_byte(answer.to_u32().to_u8())
+            write_bytes(mut out, body.view_of())
+        },
+        .Key { hash, body, secret, authenticate } => {
+            out.push_byte(1u8)
+            write_text(mut out, hash)
+            out.push_byte(if authenticate { 1u8 } else { 0u8 })
+            write_bytes(mut out, secret.view_of())
+            write_bytes(mut out, body.view_of())
+        },
+        .Compress { from } => {
+            out.push_byte(2u8)
+            out.push_u32_le(from.to_u32())
+        },
+        .Done { .. } => {
+            out.push_byte(3u8)
+            let said = login_joined(16u8)
+            out.push_byte(said.len().to_u8())
+            for i in 0u64..said.len() {
+                out.push_byte(said[i].id.to_u32().to_u8())
+                write_bytes(mut out, said[i].body.view_of())
+            }
+        },
+        .Refused { reason } => {
+            out.push_byte(4u8)
+            write_text(mut out, login_said(reason, lang))
+        },
+        .Broken => { out.push_byte(5u8) },
+    }
+}
+
+/// Signing in: the server hash, the cipher, each login and cookie packet's answer, what the session join sends and
+/// says, and the packets the client opens a connection with.
+priv fn answer_sign_in(mut q: Question, mut out: std.bytes.Bytes, lang: Map<str, str>) {
+    for _ in 0..q.int() {
+        let server = q.text()
+        let secret = asked_bytes(mut q)
+        let key = asked_bytes(mut q)
+        write_text(mut out, login_server_hash(server, secret.view_of(), key.view_of()))
+    }
+    for _ in 0..q.int() {
+        let key: Vec<u8> = []
+        for _ in 0..16 { key.push(q.byte()) }
+        let data = asked_bytes(mut q)
+        let seals = LoginCipher.new(key.view_of())
+        let sealed = std.bytes.Bytes.with_capacity(8_192u64)
+        seals.encrypt(data.view_of(), mut sealed)
+        write_bytes(mut out, sealed.view_of())
+        let opens = LoginCipher.new(key.view_of())
+        let opened = std.bytes.Bytes.with_capacity(8_192u64)
+        opens.decrypt(data.view_of(), mut opened)
+        write_bytes(mut out, opened.view_of())
+    }
+    for _ in 0..q.int() { write_login_step(mut out, mut q, lang) }
+    for _ in 0..q.int() {
+        let status = q.short().to_u16()
+        let answered = q.text()
+        let token = q.text()
+        let profile = q.text()
+        let hash = q.text()
+        let refusal = join_refusal(status, answered)
+        write_text(mut out, if refusal.is_empty() { "" } else { login_said(refusal, lang) })
+        write_text(mut out, join_request(Account { token, profile }, hash))
+    }
+    for _ in 0..q.int() {
+        let name = q.text()
+        let profile = q.text()
+        write_bytes(mut out, login_hello(name, Account { token: "made-up", profile }).view_of())
+    }
+    for _ in 0..q.int() {
+        let host = q.text()
+        let port = q.short().to_u16()
+        let intent = q.byte().to_i32()
+        write_bytes(mut out, login_intention(host, port, intent).view_of())
+    }
+    for _ in 0..q.int() {
+        let play = q.byte() != 0u8
+        let store_id = q.byte().to_i32()
+        let store = asked_bytes(mut q)
+        let ask_id = q.byte().to_i32()
+        let ask = asked_bytes(mut q)
+        let cookies = Cookies {}
+        let _stored = common_step(play, store_id, store.view_of(), mut cookies)
+        match common_step(play, ask_id, ask.view_of(), mut cookies) {
+            .Send { id, body } => {
+                out.push_byte(id.to_u32().to_u8())
+                write_bytes(mut out, body.view_of())
+            },
+            _ => {
+                out.push_byte(255u8)
+                out.push_u32_le(0u32)
+            },
+        }
+    }
+}
+
+fn route_sign_in(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_sign_in(mut q, mut out, reg.lang_en_us)
+    0u8
+}

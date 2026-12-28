@@ -21,7 +21,7 @@ const COMPARE: Record<string, Compare> = Object.create(null);
 for (const file of fs.readdirSync(import.meta.dir).filter((f) => /^compare-.*\.ts$/.test(f)).sort()) {
   const { families } = require(path.join(import.meta.dir, file)) as { families: Record<string, Compare> };
   for (const [name, compare] of Object.entries(families)) {
-    if (!/^[a-z][a-z0-9-]*$/.test(name) || COMPARE[name] || typeof compare !== "function") throw new Error(`Bad or duplicate family ${name} in ${file}`);
+    if (!/^[a-z][a-z0-9_-]*$/.test(name) || COMPARE[name] || typeof compare !== "function") throw new Error(`Bad or duplicate family ${name} in ${file}`);
     COMPARE[name] = compare;
   }
 }
