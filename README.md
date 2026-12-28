@@ -1,6 +1,6 @@
-# Hyper MC client: 97066 of 97471 recorded features match
+# Hyper MC client: 107659 of 108206 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`f4dadf285`](https://github.com/Noisemaker111/mc-client-hyper/commit/f4dadf285df6a4ae2a11e8930c28f44dc073f423), 2026-12-28 15:21 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`5b52bacfd`](https://github.com/Noisemaker111/mc-client-hyper/commit/5b52bacfdb1bf1c9624b675ad3b909b74e42b281), 2026-12-28 15:30 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -25,5 +25,10 @@ Written by the merge queue from the locked scorer's own output at [`f4dadf285`](
 | block-sounds | 17161 of 17161 |
 | pistons | 8377 of 8406 |
 | textures | 1950 of 1950 |
-| ui | 6499 of 6871 |
+| ui | 6504 of 6871 |
 | options | 8260 of 8260 |
+| uses | 10588 of 10735 |
+
+Trunk is missing, and still expected to have:
+
+- ui.MerchantScreen: merchant at level 1/container/villager/trade_arrow_out_of_stock 1, since a merge that is being looked for
