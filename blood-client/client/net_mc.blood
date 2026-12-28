@@ -2854,14 +2854,22 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 villager_prof: VILLAGER_PROF_NONE,
             })
             // `ClientboundAddEntityPacket`: data varint, then velocity in 1/8000 block per tick.
-            // `AbstractArrow` falls by 0.05 a tick, `ThrowableProjectile` by 0.03.
-            let gravity: f64 = if etype == ENTITY_TYPE_ARROW || etype == ENTITY_TYPE_SPECTRAL_ARROW || etype == ENTITY_TYPE_TRIDENT {
+            // What a tick takes off its climb: `getDefaultGravity` of each, and its drag.
+            let gravity: f64 = if etype == ENTITY_TYPE_ARROW || etype == ENTITY_TYPE_SPECTRAL_ARROW || etype == ENTITY_TYPE_TRIDENT || etype == ENTITY_TYPE_POTION {
                 0.05
             } else if etype == ENTITY_TYPE_SNOWBALL || etype == ENTITY_TYPE_EGG || etype == ENTITY_TYPE_ENDER_PEARL {
                 0.03
+            } else if etype == ENTITY_TYPE_EXPERIENCE_BOTTLE {
+                0.07
+            } else if etype == ENTITY_TYPE_LLAMA_SPIT {
+                0.06
+            } else if etype == ENTITY_TYPE_FALLING_BLOCK {
+                0.04
             } else {
                 0.0
             }
+            // These fall from rest; an arrow at rest may be stuck, which `step_projectiles` looks for.
+            let falls = gravity > 0.0f64 && etype != ENTITY_TYPE_TRIDENT
             // `FallingBlockEntity.recreateFromPacket`: the data is the block state.
             if etype == ENTITY_TYPE_FALLING_BLOCK {
                 let (data, _) = mc_read_varint(payload, _p9)?
@@ -2874,8 +2882,11 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 let (vz, _v3) = mc_read_i16_be(payload, v2)?
                 if etype == ENTITY_TYPE_ITEM {
                     world.item_motion.insert(eid, ItemMotion.thrown(vx.to_f64() / 8000.0, vy.to_f64() / 8000.0, vz.to_f64() / 8000.0, if world.items_bob_apart { item_bob_start(eid) } else { 0.0f32 }))
-                } else if vx != 0i16 || vy != 0i16 || vz != 0i16 {
-                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: vy.to_f64() / 8000.0, vz: vz.to_f64() / 8000.0, gravity, drag: 0.99 })
+                } else if falls || vx != 0i16 || vy != 0i16 || vz != 0i16 {
+                    // `FallingBlockEntity.tick` takes gravity before it moves, the others after.
+                    let block = etype == ENTITY_TYPE_FALLING_BLOCK
+                    let first = if block { vy.to_f64() / 8000.0 - gravity } else { vy.to_f64() / 8000.0 }
+                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: first, vz: vz.to_f64() / 8000.0, gravity, drag: if block { 0.98 } else { 0.99 } })
                 }
             }
         }
