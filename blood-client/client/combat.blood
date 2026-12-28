@@ -143,6 +143,9 @@ pub struct CombatSyncState {
     pub has_night_vision: bool
     pub player_dead: bool
     pub equipment_updates: u64
+    /// `StatsCounter`: each `type id` the server has given a figure for.
+    pub stats: Map<str, i32>
+    pub stats_arrived: bool
 }
 
 /// `Gui.setOverlayMessage`: the line over the hotbar stays 60 ticks.
@@ -259,6 +262,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         has_night_vision: false,
         player_dead: false,
         equipment_updates: 0u64,
+        stats: Map.new(), stats_arrived: false,
     }
 }
 
@@ -856,6 +860,16 @@ pub fn McClientConn.send_interact_entity(mut conn: McClientConn, entity_id: i32,
 pub fn McClientConn.send_respawn_request(mut conn: McClientConn) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
     let p = build_client_command_respawn_payload()
+    queue_packet(mut conn.tx, C2S_CLIENT_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Asks for the statistics (`ClientCommand` `REQUEST_STATS`); they come back in `award_stats`.
+/// @derived net/minecraft/client/gui/screens/achievement/StatsScreen.init
+pub fn McClientConn.send_stats_request(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    conn.combat.stats_arrived = false
+    let p: Vec<u8> = [1u8]
     queue_packet(mut conn.tx, C2S_CLIENT_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
