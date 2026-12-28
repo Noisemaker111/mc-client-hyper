@@ -1,0 +1,52 @@
+namespace voxel_client
+
+/// What the client is heard to do itself, each case so many times over: a level event (`level_event_cues` and `ParticleEngine.level_event`), a block
+/// standing there (`animate_block` and `tick_block_entity`), placed, dug, walked on or through and fallen on. Every sound is told as it was made.
+priv fn answer_block_sounds(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let songs: Vec<str> = []
+    let known = q.short()
+    for _ in 0u32..known { songs.push(q.text()) }
+    let cases = q.int()
+    for n in 0..cases {
+        let kind = q.byte(); let number = q.int(); let data = q.int(); let state = q.short().to_u16(); let under = q.short().to_u16(); let tries = q.int()
+        let world = VoxelWorld.new()
+        world.jukebox_songs = songs.clone()
+        let _ = world.set_block(8, 65, 8, state)
+        let _ = world.set_block(8, 64, 8, under)
+        let dice = JavaRandom.seeded(n.to_u64() + 1u64)
+        let engine = ParticleEngine.new(n.to_u64() + 1u64)
+        engine.set_eye(8.5, 66.5, 12.5)
+        let cues: Vec<SoundCue> = []
+        for i in 0..tries {
+            if kind == 0u8 {
+                let ev = LevelEvent { kind: number, x: 8, y: 65, z: 8, data }
+                level_event_cues(ev, world, reg.particle_art.facts, (3.5, 70.62, 20.25), mut dice, mut cues)
+                engine.level_event(world, reg, ev)
+            } else if kind == 1u8 {
+                engine.animate_block(world, reg, 8, 65, 8)
+                engine.tick_block_entity(world, reg, 8, 65, 8)
+            } else if kind == 2u8 { block_step_cues(world, 8, 65, 8, (8.5, 66.0, 8.5), mut cues) }
+            else if kind == 3u8 { block_fall_cues(world, (8.5, 66.0, 8.5), mut cues) }
+            else if kind == 4u8 { cues.push(block_place_cue(state, 8, 65, 8)) }
+            else if kind == 5u8 { cues.push(block_dig_cue(state, 8, 65, 8)) }
+            else { block_step_cues(world, 8, 64, 8, (8.5, 65.0, 8.5), mut cues) }
+            if i % 16 == 15 { engine.clear() }
+        }
+        while (try engine.sounds.pop()) is .Ok(cue) { cues.push(move cue) }
+        let heard: u32 = 0u32
+        for c in cues { if !c.stop { heard += 1u32 } }
+        out.push_u32_le(heard)
+        for c in cues {
+            if c.stop { continue } // the end of a sound is not one
+            write_text(mut out, c.name)
+            out.push_byte(c.source); out.push_byte(if c.relative { 1u8 } else { 0u8 })
+            for v in [c.volume, c.pitch, c.wobble] { out.push_u32_le(v.to_bits()) }
+            for v in [c.x, c.y, c.z] { let b = v.to_bits(); out.push_u32_le((b & 4_294_967_295u64).to_u32()); out.push_u32_le((b >> 32u32).to_u32()) }
+        }
+    }
+}
+
+fn route_block_sounds(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_block_sounds(mut q, mut out, reg)
+    0u8
+}

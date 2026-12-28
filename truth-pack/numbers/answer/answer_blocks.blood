@@ -1,0 +1,71 @@
+namespace voxel_client
+
+/// Every quad of every section of every asked world, from `build_section_mesh_job` and `mesh_section_job`.
+priv fn answer_blocks(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let worlds = q.int()
+    for _ in 0..worlds {
+        let name_len = q.byte().to_u64()
+        q.at += name_len
+        let cx = q.int(); let sy = q.int(); let cz = q.int()
+        let nx = q.byte().to_u64(); let ny = q.byte().to_u64(); let nz = q.byte().to_u64()
+        let biome_zoom_seed = (q.int().to_i64() << 32i64) | q.int().to_u32().to_i64()
+        let how = q.byte(); let blend = q.byte().to_i64()
+        let cells = nx * ny * nz * 4_096u64
+        let states = q.at
+        let light = states + cells * 2u64
+        let biome = light + cells
+        q.at = biome + nx * ny * nz * 64u64
+
+        let sections: Map<SectionKey, Chunk> = Map.new()
+        for iy in 0u64..ny {
+            for iz in 0u64..nz {
+                for ix in 0u64..nx {
+                    let c = Chunk.new_empty()
+                    for y in 0u64..16u64 {
+                        for z in 0u64..16u64 {
+                            for x in 0u64..16u64 {
+                                let i = ((iy * 16u64 + y) * nz * 16u64 + iz * 16u64 + z) * nx * 16u64 + ix * 16u64 + x
+                                let st = (q.raw[states + i * 2u64].to_u32() << 8u32) | q.raw[states + i * 2u64 + 1u64].to_u32()
+                                if st != 0u32 { c.set(x.to_i64(), y.to_i64(), z.to_i64(), st.to_u16()) }
+                                let l = q.raw[light + i]
+                                if l != 0xf0u8 {
+                                    c.set_sky_light(x.to_i64(), y.to_i64(), z.to_i64(), l >> 4u8)
+                                    c.set_block_light(x.to_i64(), y.to_i64(), z.to_i64(), l & 15u8)
+                                }
+                            }
+                        }
+                    }
+                    for y in 0u64..4u64 {
+                        for z in 0u64..4u64 {
+                            for x in 0u64..4u64 {
+                                let i = ((iy * 4u64 + y) * nz * 4u64 + iz * 4u64 + z) * nx * 4u64 + ix * 4u64 + x
+                                c.set_biome_quart(x, y, z, vanilla_biome_kind_for_wire_id(q.raw[biome + i].to_i32()))
+                            }
+                        }
+                    }
+                    sections.insert(SectionKey { cx: cx + ix.to_i32(), sy: sy + iy.to_i32(), cz: cz + iz.to_i32() }, c)
+                }
+            }
+        }
+        out.push_u32_le((nx * ny * nz).to_u32())
+        for iy in 0u64..ny {
+            for iz in 0u64..nz {
+                for ix in 0u64..nx {
+                    let key = SectionKey { cx: cx + ix.to_i32(), sy: sy + iy.to_i32(), cz: cz + iz.to_i32() }
+                    let .Some(job) = build_section_mesh_job(sections, key, false, biome_zoom_seed, (how & 2u8) != 0u8, (how & 1u8) != 0u8, blend) else { continue }
+                    let m = mesh_section_job(job, reg)
+                    write_quads(mut out, m.opaque)
+                    write_quads(mut out, m.cutout)
+                    write_quads(mut out, m.translucent)
+                }
+            }
+        }
+    }
+}
+
+fn route_blocks(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    write_tiles(mut out, packer)
+    write_models(mut out, reg)
+    answer_blocks(mut q, mut out, reg)
+    0u8
+}

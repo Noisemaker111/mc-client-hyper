@@ -40,3 +40,5 @@ export function compareTextures(said: Buffer, answered: Buffer, report: Report) 
   }
   if (o !== answered.length) throw new Error(`the client answered ${answered.length - o} bytes more than was asked`);
 }
+
+export const families = { "textures": compareTextures };
