@@ -50,7 +50,8 @@ pub const BIOME_STONY_SHORE: u8 = 44u8
 pub const BIOME_COUNT: u64 = 45u64
 
 pub const SECTION_BIOME_CELLS: u64 = 64u64
-priv const SECTION_TINT_CELLS: u64 = 6_400u64
+/// `Options.biomeBlendRadius` as a new player has it.
+pub const DEFAULT_BIOME_BLEND: i64 = 2i64
 
 @derive(Copy, Eq)
 pub struct BiomeColors {
@@ -362,35 +363,41 @@ priv fn zoom_fiddle(l: i64) -> f64 {
     (((l >> 24i64) & 1023i64).to_f64() / 1024.0f64 - 0.5f64) * 0.9f64
 }
 
-/// The biome of each block a section's tints may ask for: columns `-2..=17`, heights `0..=15`, x fastest,
-/// then z, then y. `quarts` are the 6x6x6 quarts from one before the section to one after it and `(qx, qy, qz)`
-/// the section's first. Each block takes the nearest of the eight quarts around it, their middles pushed
+/// The first quart along a side of a section that a tint mixed from `blend` columns each way may ask for, and the one
+/// past the last: a block takes one of the two quarts around it, their middles two blocks in.
+pub fn tint_quarts(blend: i64) -> (i64, i64) { ((-blend - 2i64) >> 2i64, ((13i64 + blend) >> 2i64) + 2i64) }
+
+/// The biome of each block a section's tints may ask for: columns `-blend..16 + blend`, heights `0..=15`, x fastest,
+/// then z, then y. `quarts` are the quarts `tint_quarts` names each way across, by six from one below the section to one
+/// above it, and `(qx, qy, qz)` the section's first. Each block takes the nearest of the eight quarts around it, their middles pushed
 /// about by the seed.
 /// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
-pub fn zoom_section_biomes(quarts: [u8], qx: i64, qy: i64, qz: i64, zoom_seed: i64) -> Vec<u8> {
-    let push: Vec<(f64, f64, f64)> = Vec.with_capacity(216u64)
+pub fn zoom_section_biomes(quarts: [u8], qx: i64, qy: i64, qz: i64, zoom_seed: i64, blend: i64 = DEFAULT_BIOME_BLEND) -> Vec<u8> {
+    let (first, last) = tint_quarts(blend)
+    let wide = (last - first).to_u64()
+    let push: Vec<(f64, f64, f64)> = Vec.with_capacity(6u64 * wide * wide)
     for y in qy - 1i64..qy + 5i64 {
-        for z in qz - 1i64..qz + 5i64 {
-            for x in qx - 1i64..qx + 5i64 {
+        for z in qz + first..qz + last {
+            for x in qx + first..qx + last {
                 let l = zoom_next(zoom_next(zoom_next(zoom_next(zoom_next(zoom_next(zoom_seed, x), y), z), x), y), z)
                 let l2 = zoom_next(l, zoom_seed)
                 push.push((zoom_fiddle(l), zoom_fiddle(l2), zoom_fiddle(zoom_next(l2, zoom_seed))))
             }
         }
     }
-    let out: Vec<u8> = Vec.with_capacity(SECTION_TINT_CELLS)
+    let out: Vec<u8> = Vec.with_capacity((16i64 * (16i64 + 2i64 * blend) * (16i64 + 2i64 * blend)).to_u64())
     for by in 0i64..16i64 {
-        for bz in -2i64..18i64 {
-            for bx in -2i64..18i64 {
-                let (sx, sy, sz) = (bx + 2i64, by + 2i64, bz + 2i64)
-                let base = (((sy >> 2i64) * 6i64 + (sz >> 2i64)) * 6i64 + (sx >> 2i64)).to_u64()
+        for bz in -blend..16i64 + blend {
+            for bx in -blend..16i64 + blend {
+                let (sx, sy, sz) = (bx - 2i64 - first * 4i64, by + 2i64, bz - 2i64 - first * 4i64)
+                let base = (sy >> 2i64).to_u64() * wide * wide + (sz >> 2i64).to_u64() * wide + (sx >> 2i64).to_u64()
                 let fx = (sx & 3i64).to_f64() / 4.0f64
                 let fy = (sy & 3i64).to_f64() / 4.0f64
                 let fz = (sz & 3i64).to_f64() / 4.0f64
                 let best = base
                 let least: f64 = 1.0e30f64
                 for k in 0u64..8u64 {
-                    let i = base + (k >> 2u64) + ((k >> 1u64) & 1u64) * 36u64 + (k & 1u64) * 6u64
+                    let i = base + (k >> 2u64) + ((k >> 1u64) & 1u64) * wide * wide + (k & 1u64) * wide
                     let dx = fx - (k >> 2u64).to_f64() + push[i].0
                     let dy = fy - ((k >> 1u64) & 1u64).to_f64() + push[i].1
                     let dz = fz - (k & 1u64).to_f64() + push[i].2
@@ -493,8 +500,7 @@ priv fn BiomeColorTable.tint_at(table: BiomeColorTable, kind: u8, tint_mode: u8,
     table.tint_for_mode(kind, tint_mode)
 }
 
-/// A block's grass, leaf or water colour: the mean of the 5x5 columns around it, as the default biome
-/// blend makes it. `(ox, oz)` is the section's corner in the world, and `biomes` one biome for all of them, or what `zoom_section_biomes` gives.
+/// A block's grass, leaf or water colour: the mean of the columns up to `blend` away each way, 5x5 as a new player has it. `(ox, oz)` is the section's corner in the world, and `biomes` one biome for all of them, or what `zoom_section_biomes` gives.
 /// @derived net/minecraft/client/multiplayer/ClientLevel.calculateBlockTint
 pub fn blend_biome_tint(
     biomes: [u8],
@@ -505,6 +511,7 @@ pub fn blend_biome_tint(
     by: i64,
     bz: i64,
     tint_mode: u8,
+    blend: i64 = DEFAULT_BIOME_BLEND,
 ) -> (u8, u8, u8) {
     let one = biomes.len() == 1u64
     let mottled = tint_mode == TINT_GRASS && (biomes[0u64] == BIOME_SWAMP || biomes[0u64] == BIOME_MANGROVE_SWAMP)
@@ -515,14 +522,16 @@ pub fn blend_biome_tint(
     let r: u32 = 0u32
     let g: u32 = 0u32
     let b: u32 = 0u32
-    for z in bz..bz + 5i64 {
-        for x in bx..bx + 5i64 {
-            let kind = biomes[if one { 0u64 } else { ((by * 20i64 + z) * 20i64 + x).to_u64() }]
-            let c = table.tint_at(kind, tint_mode, ox + x - 2i64, oz + z - 2i64)
+    let across = 16i64 + 2i64 * blend
+    for z in bz..=bz + 2i64 * blend {
+        for x in bx..=bx + 2i64 * blend {
+            let kind = biomes[if one { 0u64 } else { ((by * across + z) * across + x).to_u64() }]
+            let c = table.tint_at(kind, tint_mode, ox + x - blend, oz + z - blend)
             r += c.0.to_u32()
             g += c.1.to_u32()
             b += c.2.to_u32()
         }
     }
-    ((r / 25u32).to_u8(), (g / 25u32).to_u8(), (b / 25u32).to_u8())
+    let columns = ((2i64 * blend + 1i64) * (2i64 * blend + 1i64)).to_u32()
+    ((r / columns).to_u8(), (g / columns).to_u8(), (b / columns).to_u8())
 }
