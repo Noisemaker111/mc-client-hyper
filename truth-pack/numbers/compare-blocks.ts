@@ -12,7 +12,7 @@ interface Quad { sprite: string; holes: boolean; layer: number; fluid: boolean; 
 function names(said: Buffer) {
   const r = new Reader(said);
   for (let w = r.i32(); w > 0; w--) {
-    r.utf(); r.at += 15;
+    r.utf(); r.utf(); r.at += 15;
     for (let n = r.i32(); n > 0; n--) { r.at += 9; const quads = r.u16(); r.at += quads * 59; }
   }
   const blockOf: number[] = [];
@@ -36,7 +36,7 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
 
   const s = new Reader(said);
   for (let w = s.i32(); w > 0; w--) {
-    const world = s.utf();
+    const world = s.utf(), settings = s.utf();
     const cx = s.i32() * 16, sy = s.i32() * 16, cz = s.i32() * 16;
     s.at += 3;
     // The client's quads by the block they belong to: greedy runs cut back into single faces.
@@ -126,7 +126,7 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
         for (let k = 0; k < 4; k++) { quad.sky.push(s.u8()); quad.blk.push(s.u8()); }
         if (!flat(quad.pos)) theirs.push(quad);
       }
-      const block = blocks[blockOf[state]!]!;
+      const block = blocks[blockOf[state]!]! + settings;
       const m = models[state]!;
       const own = mine.get(cell(x, y, z)) ?? [];
       // The water in a cauldron is its model's, with a fluid's sprite.
@@ -161,7 +161,7 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
           break;
         }
         const clear = t.layer > 2;
-        if (clear !== (q.layer === 3) || (t.holes && !clear && t.layer > 0 && q.layer === 1)) wrong("layer", "drawn in the wrong pass", `${LAYERS[t.layer]}, ours pass ${q.layer}`);
+        if (clear !== (q.layer === 3) || (t.holes && !clear && (t.layer > 0) !== (q.layer === 2))) wrong("layer", "drawn in the wrong pass", `${LAYERS[t.layer]}, ours pass ${q.layer}`);
         if (t.fluid) {
           // Vanilla multiplies a fluid's shade into its colour, so the product is what can be compared.
           for (let i = 0; i < 4; i++) if (t.tint.some((c, j) => !near(c, (q.tint[j]! * q.shade[map[i]!]!) / 255, SHADE))) { wrong("tint", "fluid colour differs", `${t.tint}, ours ${q.tint.map((c) => Math.round((c * q.shade[map[i]!]!) / 255))}`, true); break; }

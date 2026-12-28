@@ -30,6 +30,11 @@ final class World implements BlockAndTintGetter {
     final byte[] light; // sky << 4 | block
     final byte[] biome; // one per quart cell
     final List<BlockPos> asked = new ArrayList<>();
+    boolean flat, fast; // smooth lighting off, leaves without holes
+    int blend = 2; // how far biome colours run into each other
+    World set(boolean flat, boolean fast, int blend) { this.flat = flat; this.fast = fast; this.blend = blend; return this; }
+    /** Its video settings where they are not the usual ones. */
+    String settings() { return (flat ? ", smooth lighting off" : "") + (fast ? ", fast leaves" : "") + (blend != 2 ? ", biome blend " + blend : ""); }
     final ClientLevel level = Vanilla.blank(ClientLevel.class);
 
     World(String name, int cx, int sy, int cz, int nx, int ny, int nz) {
@@ -100,6 +105,7 @@ final class World implements BlockAndTintGetter {
         out.writeInt(cx); out.writeInt(sy); out.writeInt(cz);
         out.writeByte(nx); out.writeByte(ny); out.writeByte(nz);
         out.writeLong(BIOME_SEED);
+        out.writeByte((flat ? 1 : 0) | (fast ? 2 : 0)); out.writeByte(blend);
         for (char s : states) out.writeShort(s);
         out.write(light); out.write(biome);
     }
