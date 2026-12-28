@@ -258,7 +258,7 @@ priv struct HeadlessConfig {
 /// propagates/applies real SkyLight+BlockLight, renders a 1080p proof PNG with 3-pass WebGPU rendering,
 /// and reports honest geometry, texture, and frame-time measurements.
 priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost }
+    needs { std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost }
 {
     let host = cfg.host
     let port = cfg.port
@@ -347,13 +347,18 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
 
     // 3. Connect live over MC 1.21.1 (protocol 767) and stream real Vanilla `.mca` chunks.
     let t_join0 = std.sys.Clock.now()
-    let conn_res = try McClientConn.connect(host, port, username)
+    let conn_res = try McClientConn.join(host, port, username, Account.from_outside())
     let conn = match conn_res {
         .Ok(c) => c,
         .Err(e) => {
             write_line("error: live MC 1.21.1 connect to $host:$port failed ($e)")
             return 11u8
         },
+    }
+    if conn.phase == ClientPhase.Disconnected {
+        write_line("error: $host:$port turned the client away: ${login_said(conn.disconnect_reason, assets.registry.lang_en_us)}")
+        conn.close()
+        return 11u8
     }
 
     let world = VoxelWorld.new()
@@ -1178,7 +1183,7 @@ priv fn run_interactive_window_client(
     show_f3_initial: bool,
     width: u32,
     height: u32,
-) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host } {
+) -> u8 needs { std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host } {
     if host.is_empty() {
         write_line("error: --connect <host:port> is required (no synthetic toy worlds)")
         return 14u8
@@ -1228,7 +1233,7 @@ priv fn run_interactive_window_client(
         return 21u8
     }
 
-    let (th, tp) = if host == "__picker__" { match run_multiplayer_picker_screen(assets, width, height) { .Some(hp) => hp, .None => return 0u8 } } else { (host.clone(), port) }; let conn_res = try McClientConn.connect(th, tp, username)
+    let (th, tp) = if host == "__picker__" { match run_multiplayer_picker_screen(assets, width, height) { .Some(hp) => hp, .None => return 0u8 } } else { (host.clone(), port) }; let conn_res = try McClientConn.join(th, tp, username, Account.from_outside())
     let conn = match conn_res {
         .Ok(c) => c,
         .Err(e) => {
@@ -1285,7 +1290,7 @@ priv fn run_interactive_window_client(
 
     loop {
         let st = poll_win32_window()
-        if !st.open { break }; if leave || (!connected && placed_from_server) { conn.close(); leave = false; paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.connect(nh, np, username)) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry) } else { return 0u8 } }
+        if !st.open { break }; if leave || (!connected && placed_from_server) { conn.close(); leave = false; paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.join(nh, np, username, Account.from_outside())) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry) } else { return 0u8 } }
         if st.resized && st.width > 0u32 && st.height > 0u32 {
             let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
         }
@@ -1434,6 +1439,10 @@ priv fn run_interactive_window_client(
         if connected {
             let wait_ns: u64 = if world.loaded_chunks.len() == 0u64 { 5_000_000u64 } else { 0u64 }
             connected = conn.poll_step(mut world, wait_ns)
+            if !connected && conn.transfer.take() is .Some((next, next_port)) {
+                // Sent on to another server, with the cookies this one gave.
+                if (try McClientConn.follow(next, next_port, username, Account.from_outside(), move conn.cookies.clone())) is .Ok(nc) { conn.close(); conn = nc; connected = conn.phase != ClientPhase.Disconnected; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry) }
+            }
             if !conn.sign_screen().is_empty() && !(paused && is_sign_screen(menu_name)) {
                 paused = true; menu_name = conn.sign_screen(); menu_turned.clear(); menu_scroll = 0
             }
@@ -1811,7 +1820,7 @@ priv fn shown_turned(name: str, turned: [str], settings: [str], difficulty: u8) 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost, Win32Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), WgpuHost, Win32Host } {
         let args = std.os.args()
         if maybe_run_headless_screen(args.view_of()) is .Some(scr_rc) { return scr_rc }
         let out_path: str = "vanilla-121-phase9-1080p.png"

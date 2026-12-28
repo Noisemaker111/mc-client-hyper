@@ -148,6 +148,17 @@ pub linear struct McClientConn {
     pub want_write: bool
     pub rx: std.bytes.Bytes
     pub tx: std.bytes.Bytes
+    /// What waits to be sent, as it goes on the wire: `tx`, enciphered once the server has asked for that.
+    pub wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The server has closed its end.
+    pub closed: bool = false
+    pub seals: Option<LoginCipher> = .None
+    pub opens: Option<LoginCipher> = .None
+    /// Why the server turned the client away: a translation key or the server's own text component.
+    pub disconnect_reason: str = ""
+    pub cookies: Cookies = Cookies {}
+    /// Where the server has sent the client on to.
+    pub transfer: Option<(str, u16)> = .None
     pub events: Vec<std.sys.PollEvent>
     pub entity_id: i32
     pub player_uuid_hi: u64
@@ -3287,6 +3298,20 @@ pub fn queue_packet(mut tx: std.bytes.Bytes, packet_id: i32, payload: [u8], thre
     packets_out += 1u64
 }
 
+/// The sixteen bytes of a profile id written as hex digits, with or without its dashes.
+priv fn profile_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half = 0u8
+    let held = false
+    for i in 0u64..hex.len() {
+        let c = hex.byte(i)
+        let v = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { continue }
+        if held { out.push(half * 16u8 + v); held = false } else { half = v; held = true }
+    }
+    while out.len() < 16u64 { out.push(0u8) }
+    out
+}
+
 priv fn make_offline_uuid(username: str) -> Vec<u8> {
     let raw: [u8] = username
     let out: Vec<u8> = Vec.with_capacity(16u64)
@@ -3323,6 +3348,127 @@ pub fn flush_tx_nonblocking(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool need
         tx.consume(n)
     }
     true
+}
+
+/// Sends what waits, as far as the socket takes it now.
+pub fn McClientConn.flush(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    if conn.tx.len() > 0u64 {
+        if conn.seals.take() is .Some(cipher) {
+            let c = cipher
+            c.encrypt(conn.tx.view_of(), mut conn.wire)
+            conn.seals = .Some(c)
+        } else {
+            conn.wire.push_bytes(conn.tx.view_of())
+        }
+        conn.tx.clear()
+    }
+    flush_tx_nonblocking(conn.fd, mut conn.wire)
+}
+
+/// Enciphers everything after what is already queued, both ways, with `secret`.
+/// @derived net/minecraft/network/Connection.setEncryptionKey
+pub fn McClientConn.start_cipher(mut conn: McClientConn, secret: [u8]) {
+    conn.wire.push_bytes(conn.tx.view_of())
+    conn.tx.clear()
+    conn.seals = .Some(LoginCipher.new(secret))
+    conn.opens = .Some(LoginCipher.new(secret))
+}
+
+/// Signs in as far as the success packet: acknowledges it and says how the client is set.
+/// @derived net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl.handleGameProfile
+pub fn McClientConn.enter_configuration(mut conn: McClientConn, uuid_hi: u64, uuid_lo: u64) {
+    conn.player_uuid_hi = uuid_hi
+    conn.player_uuid_lo = uuid_lo
+    conn.phase = ClientPhase.Config
+    let said = login_joined(conn.view_distance)
+    for i in 0u64..said.len() { queue_packet(mut conn.tx, said[i].id, said[i].body.view_of(), conn.threshold, mut conn.packets_out) }
+}
+
+/// Waits up to `wait_ns` for the socket, sending what waits and taking in what came, deciphered. False when the
+/// connection closed or errored.
+pub fn McClientConn.pump(mut conn: McClientConn, wait_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if conn.tx.len() > 0u64 || conn.wire.len() > 0u64 {
+        if !conn.flush() {
+            conn.last_error = .Some(.IoFailed)
+            conn.phase = ClientPhase.Disconnected
+            return false
+        }
+    }
+
+    let tok = std.sys.Token { raw: 1u64 }
+    let need_write = conn.wire.len() > 0u64
+    if need_write != conn.want_write {
+        let next_i = if need_write {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+        } else {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable)
+        }
+        let _mod_ok = try {
+            if conn.poller.take() is .Some(v) {
+                let p = v
+                std.sys.Poll.modify_fd(mut p, std.os.Fd.borrow(conn.fd), tok, next_i)?
+                conn.poller = .Some(p)
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        conn.want_write = need_write
+    }
+
+    let n_ev = try {
+        if conn.poller.take() is .Some(v) {
+            let p = v
+            let n = std.sys.Poll.wait(mut p, mut conn.events, .Some(wait_ns))?
+            conn.poller = .Some(p)
+            n
+        } else { 0u64 }
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if n_ev == 0u64 {
+        return !conn.closed
+    }
+
+    let ev = conn.events[0u64]
+    if ev.error {
+        conn.last_error = .Some(.IoFailed)
+        conn.phase = ClientPhase.Disconnected
+        return false
+    }
+    if ev.writable && conn.wire.len() > 0u64 {
+        if !conn.flush() {
+            conn.last_error = .Some(.IoFailed)
+            conn.phase = ClientPhase.Disconnected
+            return false
+        }
+    }
+    if ev.readable || ev.hangup {
+        let came = std.bytes.Bytes.with_capacity(65_536u64)
+        loop {
+            let r: i32 = try {
+                let n = std.sys.Net.recv_upto(conn.fd, mut came, 65_536u64)?
+                if n == 0u64 { 2 } else { 1 }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
+                },
+            }
+            if r == 0 { break }
+            if r == 2 {
+                conn.closed = true
+                break
+            }
+        }
+        if conn.opens.take() is .Some(cipher) {
+            let c = cipher
+            c.decrypt(came.view_of(), mut conn.rx)
+            conn.opens = .Some(c)
+        } else {
+            conn.rx.push_bytes(came.view_of())
+        }
+    }
+    !conn.closed
 }
 
 /// Opens a persistent non-blocking MC 1.21.1 TCP connection and queues Handshake + LoginStart.
@@ -3411,9 +3557,71 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
+    McClientConn.open(host, host, port, username, Account.offline(), 2)?
+}
+
+/// Connects and signs in as `account`, as vanilla does before anything of the world arrives. A connection the server
+/// turned away comes back closed, with `disconnect_reason` saying why.
+pub fn McClientConn.join(host: str, port: u16, username: str, account: Account) -> McClientConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl }
+    fails { NetError }
+{
+    let conn = McClientConn.open(host, dial_address(host), port, username, account, 2)?
+    let _ = conn.sign_in(account)
+    conn
+}
+
+/// Follows a server's transfer to where it sends the client, keeping the cookies it was given.
+/// @derived net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl.handleTransfer
+pub fn McClientConn.follow(host: str, port: u16, username: str, account: Account, move cookies: Cookies) -> McClientConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl }
+    fails { NetError }
+{
+    let conn = McClientConn.open(host, dial_address(host), port, username, account, 3)?
+    conn.cookies = cookies
+    let _ = conn.sign_in(account)
+    conn
+}
+
+/// The cookie and transfer packets, which configuration and play number differently.
+/// @derived net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl.handleRequestCookie & .handleStoreCookie & .handleTransfer
+priv fn McClientConn.cookie_packet(mut conn: McClientConn, play: bool, id: i32, raw: [u8]) {
+    match common_step(play, id, raw, mut conn.cookies) {
+        .Nothing => {},
+        .Send { id: answer, body } => { queue_packet(mut conn.tx, answer, body.view_of(), conn.threshold, mut conn.packets_out) },
+        .Move { host, port } => {
+            conn.transfer = .Some((host.clone(), port))
+            conn.phase = ClientPhase.Disconnected
+        },
+    }
+}
+
+/// A text component sent as network NBT: a bare string tag as it is, anything else as the chat reader renders it.
+priv fn component_said(raw: [u8]) -> str {
+    if raw.is_empty() { return "" }
+    let said = try extract_nbt_component_payload(raw, 1u64, raw[0u64], 0u32)
+    match said { .Ok((text, _)) => text.clone(), .Err(_) => "" }
+}
+
+/// The address to dial for a server's name: itself when it is one already, else the first the system resolves it to.
+/// @derived net/minecraft/client/multiplayer/resolver/ServerNameResolver.resolveAddress
+priv fn dial_address(host: str) -> str needs { std.sys.Dns } {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(_) { return host.clone() }
+    let found = try std.sys.Dns.resolve(host)
+    if found is .Ok(all) {
+        for i in 0u64..all.len() { if (try std.sys.Ipv4Addr.parse(all[i])) is .Ok(_) { return all[i].clone() } }
+    }
+    host.clone()
+}
+
+/// Opens the socket and queues the handshake and hello; `intent` is 2 to log in and 3 when transferred.
+priv fn McClientConn.open(host: str, dial: str, port: u16, username: str, account: Account, intent: i32) -> McClientConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
     let t0 = std.sys.Clock.now()
     let ip = try {
-        std.sys.Ipv4Addr.parse(host)?
+        std.sys.Ipv4Addr.parse(dial)?
     } catch {
         std.Malformed { .. } => fail .ConnectFailed,
     }
@@ -3464,19 +3672,10 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
     let tx = std.bytes.Bytes.with_capacity(4_096u64)
     let packets_out: u64 = 0u64
 
-    // 1. Handshake (0x00, protocol 767, next_state = 2 Login)
-    let hs = std.bytes.Bytes.with_capacity(64u64)
-    mc_write_varint(mut hs, MC_PROTOCOL_1_21_1)
-    mc_write_string(mut hs, host)
-    hs.push_u16_be(port)
-    mc_write_varint(mut hs, 2)
+    // 1. Handshake, then 2. the hello.
+    let hs = login_intention(host, port, intent)
     queue_packet(mut tx, 0x00, hs.view_of(), -1, mut packets_out)
-
-    // 2. LoginStart (0x00, username + 16-byte offline UUID)
-    let ls = std.bytes.Bytes.with_capacity(64u64)
-    mc_write_string(mut ls, username)
-    let uuid = make_offline_uuid(username)
-    ls.push_bytes(uuid.view_of())
+    let ls = login_hello(username, account)
     queue_packet(mut tx, 0x00, ls.view_of(), -1, mut packets_out)
 
     McClientConn {
@@ -3643,7 +3842,7 @@ pub fn McClientConn.send_chat_message(mut conn: McClientConn, msg: str) -> bool 
     if trimmed.is_empty() { return true }
     let p = build_chat_message_payload(trimmed, 0i64)
     queue_packet(mut conn.tx, C2S_CHAT_MESSAGE, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Queues and flushes Play C2S `ChatCommand` (`0x04`, protocol 767 unsigned command without leading `/`).
@@ -3653,7 +3852,7 @@ pub fn McClientConn.send_chat_command(mut conn: McClientConn, cmd: str) -> bool 
     let p = std.bytes.Bytes.with_capacity(clean.len() + 8u64)
     mc_write_string(mut p, clean)
     queue_packet(mut conn.tx, C2S_CHAT_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Routes a player chat bar submission: leading `/` sends `ChatCommand (0x04)`, otherwise `ChatMessage (0x06)`.
@@ -3672,7 +3871,7 @@ pub fn McClientConn.send_container_close(mut conn: McClientConn, window_id: u8) 
     let p = std.bytes.Bytes.with_capacity(1u64)
     p.push_byte(window_id)
     queue_packet(mut conn.tx, C2S_CONTAINER_CLOSE, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Builds a Play C2S `ContainerButtonClick` (`0x0D`, protocol 767) payload for Enchanting Table rows (`0..=2`).
@@ -3689,7 +3888,7 @@ pub fn McClientConn.send_edit_book(mut conn: McClientConn, draft: BookDraft) -> 
     if conn.phase != ClientPhase.Play { return false }
     let p = draft.payload()
     queue_packet(mut conn.tx, C2S_EDIT_BOOK, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Sends what has been written on the sign being edited, and stops editing it.
@@ -3701,7 +3900,7 @@ pub fn McClientConn.send_sign_edit(mut conn: McClientConn) -> bool needs { std.s
     conn.sign_edit = .None
     if conn.phase != ClientPhase.Play { return false }
     queue_packet(mut conn.tx, C2S_SIGN_UPDATE, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 pub fn McClientConn.send_container_button_click(
@@ -3712,7 +3911,7 @@ pub fn McClientConn.send_container_button_click(
     if conn.phase != ClientPhase.Play { return false }
     let p = build_container_button_click_payload(window_id, button_id)
     queue_packet(mut conn.tx, C2S_CONTAINER_BUTTON_CLICK, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Queues and flushes Play C2S `ContainerClick` (`0x0E`) on `slot_idx` with current `conn.container.carried`.
@@ -3727,7 +3926,7 @@ pub fn McClientConn.send_container_click(
     if conn.phase != ClientPhase.Play { return false }
     let p = build_container_click_payload(window_id, state_id, slot_idx, button, mode, conn.container.carried)
     queue_packet(mut conn.tx, C2S_CONTAINER_CLICK, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Queues and flushes `SetHeldItem` (`0x2F`) for hotbar slot `0..=8`.
@@ -3738,7 +3937,7 @@ pub fn McClientConn.send_set_held_item(mut conn: McClientConn, slot: u32) -> boo
     let clamped: i16 = (slot % HOTBAR_SLOTS).to_i16()
     let p = build_set_held_item_payload(clamped)
     queue_packet(mut conn.tx, C2S_SET_HELD_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Queues and flushes `PlayerAction` (`0x24`, `START_DESTROY_BLOCK` status `0`) + `SwingArm` (`0x36`).
@@ -3759,7 +3958,7 @@ pub fn McClientConn.send_start_dig(
     let sw = std.bytes.Bytes.with_capacity(1u64)
     mc_write_varint(mut sw, 0)
     queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Queues and flushes `PlayerAction` (`0x24`, `ABORT_DESTROY_BLOCK` status `1`).
@@ -3777,7 +3976,7 @@ pub fn McClientConn.send_abort_dig(
     conn.action_sequence += 1
     let p = build_player_action_payload(1, bx, by, bz, face.to_u8(), seq)
     queue_packet(mut conn.tx, C2S_PLAYER_ACTION, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Queues and flushes `PlayerAction` (`0x24`, `STOP_DESTROY_BLOCK` status `2`) + `SwingArm` (`0x36`).
@@ -3798,7 +3997,7 @@ pub fn McClientConn.send_finish_dig(
     let sw = std.bytes.Bytes.with_capacity(1u64)
     mc_write_varint(mut sw, 0)
     queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Queues and flushes `PlayerAction` (`0x24`, `START_DESTROY_BLOCK` instant creative break) + `SwingArm` (`0x36`).
@@ -3823,7 +4022,7 @@ pub fn McClientConn.send_use_on(mut conn: McClientConn, hand: u8, hit: RaycastHi
     let sw = std.bytes.Bytes.with_capacity(1u64)
     mc_write_varint(mut sw, hand.to_i32())
     queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Queues and flushes `UseItemOn` (`0x38`) + `SwingArm` (`0x36`) to place the selected hotbar block.
@@ -3847,14 +4046,14 @@ pub fn McClientConn.send_place_block(
     let sw = std.bytes.Bytes.with_capacity(1u64)
     mc_write_varint(mut sw, 0)
     queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// Sends a play packet written elsewhere: its number, then its body.
 pub fn McClientConn.send_own(mut conn: McClientConn, packet: [u8]) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
     queue_packet(mut conn.tx, packet[0u64].to_i32(), packet[1u64..packet.len()], conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
+    conn.flush()
 }
 
 /// One play packet, `[id][payload]` as the server sent it, applied to the client's state. Replies are
@@ -4134,80 +4333,9 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
         return false
     }
 
-    if conn.tx.len() > 0u64 {
-        if !flush_tx_nonblocking(conn.fd, mut conn.tx) {
-            conn.last_error = .Some(.IoFailed)
-            conn.phase = ClientPhase.Disconnected
-            return false
-        }
-    }
-
-    let tok = std.sys.Token { raw: 1u64 }
-    let need_write = conn.tx.len() > 0u64
-    if need_write != conn.want_write {
-        let next_i = if need_write {
-            std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
-        } else {
-            std.sys.Interest.of(std.sys.InterestFlag.Readable)
-        }
-        let _mod_ok = try {
-            if conn.poller.take() is .Some(v) {
-                let p = v
-                std.sys.Poll.modify_fd(mut p, std.os.Fd.borrow(conn.fd), tok, next_i)?
-                conn.poller = .Some(p)
-            }
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        conn.want_write = need_write
-    }
-
-    let n_ev = try {
-        if conn.poller.take() is .Some(v) {
-            let p = v
-            let n = std.sys.Poll.wait(mut p, mut conn.events, .Some(wait_ns))?
-            conn.poller = .Some(p)
-            n
-        } else { 0u64 }
-    } catch {
-        std.sys.IoError { .. } => 0u64,
-    }
-    if n_ev == 0u64 {
-        return true
-    }
-
-    let ev = conn.events[0u64]
-    if ev.error {
-        conn.last_error = .Some(.IoFailed)
-        conn.phase = ClientPhase.Disconnected
-        return false
-    }
-    if ev.writable && conn.tx.len() > 0u64 {
-        if !flush_tx_nonblocking(conn.fd, mut conn.tx) {
-            conn.last_error = .Some(.IoFailed)
-            conn.phase = ClientPhase.Disconnected
-            return false
-        }
-    }
-    if ev.readable || ev.hangup {
-        let eof = false
-        loop {
-            let r: i32 = try {
-                let n = std.sys.Net.recv_upto(conn.fd, mut conn.rx, 65_536u64)?
-                if n == 0u64 { 2 } else { 1 }
-            } catch {
-                std.sys.IoError { kind, .. } => {
-                    if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
-                },
-            }
-            if r == 0 { break }
-            if r == 2 {
-                eof = true
-                break
-            }
-        }
-
+    if !conn.pump(wait_ns) && conn.rx.len() == 0u64 { return false }
+    let eof = conn.closed
+    if true {
         while conn.rx.len() > 0u64 && conn.last_error.is_none() {
             let dec_res = try try_decode_mc_frame(conn.rx.view_of(), conn.threshold)
             let frame_opt = match dec_res {
@@ -4225,34 +4353,14 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
             let raw = frame.payload.view_of()
 
             if conn.phase == ClientPhase.Login {
-                if frame.packet_id == 0x03 {
-                    let .Ok((new_th, _np)) = try mc_read_varint(raw, 0u64) else {
-                        conn.last_error = .Some(.ProtocolError)
-                        break
-                    }
-                    conn.threshold = new_th
-                } else if frame.packet_id == 0x02 {
-                    if raw.len() >= 16u64 {
-                        if (try mc_read_i64_be(raw, 0u64)) is .Ok((hi, _)) { conn.player_uuid_hi = hi.to_u64() }
-                        if (try mc_read_i64_be(raw, 8u64)) is .Ok((lo, _)) { conn.player_uuid_lo = lo.to_u64() }
-                    }
-                    let empty: [u8] = []
-                    queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
-                    conn.phase = ClientPhase.Config
-                    // Send Config C2S `ClientInformation (0x00)` requesting full `conn.view_distance` (default 16 -> up to 25x25+ chunks)!
-                    let ci = std.bytes.Bytes.with_capacity(32u64)
-                    mc_write_string(mut ci, "en_US")
-                    ci.push_byte(conn.view_distance)
-                    mc_write_varint(mut ci, 0) // chat_mode = enabled
-                    mc_write_bool(mut ci, true) // chat_colors
-                    ci.push_byte(0x7fu8)     // displayed skin parts
-                    mc_write_varint(mut ci, 1) // main_hand = right
-                    mc_write_bool(mut ci, false) // enable_text_filtering
-                    mc_write_bool(mut ci, true)  // allow_server_listings
-                    queue_packet(mut conn.tx, 0x00, ci.view_of(), conn.threshold, mut conn.packets_out)
-                } else if frame.packet_id == 0x00 {
-                    conn.last_error = .Some(.UnexpectedDisconnect)
-                    break
+                // `sign_in` answers these; this is for a server that lets an unsigned client straight in.
+                match login_step(frame.packet_id, raw, [], conn.cookies) {
+                    .Send { id, body } => { queue_packet(mut conn.tx, id, body.view_of(), conn.threshold, mut conn.packets_out) },
+                    .Compress { from } => { conn.threshold = from },
+                    .Done { uuid_hi, uuid_lo } => { conn.enter_configuration(uuid_hi, uuid_lo) },
+                    .Refused { reason } => { conn.disconnect_reason = reason.clone(); conn.last_error = .Some(.UnexpectedDisconnect) },
+                    .Key { .. } => { conn.disconnect_reason = "disconnect.loginFailedInfo.invalidSession"; conn.last_error = .Some(.UnexpectedDisconnect) },
+                    .Broken => { conn.last_error = .Some(.ProtocolError) },
                 }
             } else if conn.phase == ClientPhase.Config {
                 if frame.packet_id == 0x0e {
@@ -4273,16 +4381,21 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
                     conn.phase = ClientPhase.Play
                 } else if frame.packet_id == 0x02 {
+                    conn.disconnect_reason = component_said(raw)
                     conn.last_error = .Some(.UnexpectedDisconnect)
                     break
+                } else {
+                    conn.cookie_packet(false, frame.packet_id, raw)
                 }
             } else if conn.phase == ClientPhase.Play {
+                if frame.packet_id == 0x1d { conn.disconnect_reason = component_said(raw) }
+                conn.cookie_packet(true, frame.packet_id, raw)
                 conn.apply_play_packet(mut world, frame.packet_id, raw)
             }
         }
 
         if conn.tx.len() > 0u64 && conn.last_error.is_none() {
-            let _ = flush_tx_nonblocking(conn.fd, mut conn.tx)
+            let _ = conn.flush()
         }
 
         if eof {

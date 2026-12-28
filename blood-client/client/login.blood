@@ -1,0 +1,346 @@
+/// Signing in to a server, as vanilla's login handler does it: the server's key request, the session join with the
+/// account's token, the cipher, compression, cookies and the reasons for being turned away. The account's token
+/// comes from outside (`--accessToken`, or `MC_ACCESS_TOKEN`) and is never written anywhere.
+/// @derived net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl
+namespace voxel_client
+
+pub const SESSION_JOIN_URL: str = "https://sessionserver.mojang.com/session/minecraft/join"
+priv const LOGIN_WAIT_NS: u64 = 30_000_000_000u64
+
+/// The account to sign in as. `token` is a secret: nothing prints or keeps it.
+pub struct Account {
+    pub token: str = ""
+    /// The profile's id as 32 hex digits.
+    pub profile: str = ""
+    pub session_url: str = SESSION_JOIN_URL
+}
+
+pub fn Account.offline() -> Account { Account {} }
+
+/// The account a launcher hands over: `--accessToken` and `--uuid` as vanilla is given them, else `MC_ACCESS_TOKEN`
+/// and `MC_PROFILE_ID`. None of either plays unsigned, as before.
+/// @derived net/minecraft/client/main/Main.main
+pub fn Account.from_outside() -> Account needs { std.sys.Env } {
+    let account = Account {}
+    if std.sys.Env.var("MC_ACCESS_TOKEN") is .Some(token) { account.token = token }
+    if std.sys.Env.var("MC_PROFILE_ID") is .Some(id) { account.profile = id.replace("-", "") }
+    let args = std.os.args()
+    for i in 0u64..args.len() {
+        if i + 1u64 >= args.len() { break }
+        if args[i] == "--accessToken" { account.token = args[i + 1u64].clone() }
+        if args[i] == "--uuid" { account.profile = args[i + 1u64].replace("-", "") }
+    }
+    account
+}
+
+pub fn Account.signed_in(a: Account) -> bool { !a.token.is_empty() && !a.profile.is_empty() }
+
+/// The words of a reason for being turned away: a translation key, or a text component written as JSON.
+/// @derived net/minecraft/network/chat/Component$Serializer
+pub fn login_said(reason: str, lang: Map<str, str>) -> str {
+    // A join the session service turned down is told as vanilla tells it: failed to log in, and why.
+    if reason.starts_with("disconnect.loginFailedInfo:") {
+        let outer = translate_chat_line("disconnect.loginFailedInfo", lang)
+        return outer.replace("%s", reason["disconnect.loginFailedInfo:".len()..reason.len()])
+    }
+    if reason.starts_with("disconnect.loginFailedInfo.") {
+        let why = translate_chat_line(reason.clone(), lang)
+        let outer = translate_chat_line("disconnect.loginFailedInfo", lang)
+        return outer.replace("%s", why)
+    }
+    if reason.starts_with("\"") && reason.ends_with("\"") && reason.len() >= 2u64 { return reason[1u64..reason.len() - 1u64].clone() }
+    if !reason.starts_with("{") { return translate_chat_line(reason, lang) }
+    let root = std.json.Cursor.new(std.bytes.of_str(reason).view_of())
+    if (try root.field("translate")) is .Ok(key) {
+        let name = try key.as_str()
+        if name is .Ok(n) {
+            let text = translate_chat_line(n.clone(), lang)
+            if (try root.field("with")) is .Ok(with) {
+                let parts = with
+                let i = 0u64
+                loop {
+                    let .Ok(.Some(part)) = try parts.next_elem() else { break }
+                    let said = try part.as_str()
+                    if said is .Ok(word) {
+                        let place = "%${i + 1u64}$$s"
+                        text = if text.contains(place) { text.replace(place, word) } else if (try text.find("%s")) is .Ok(at) { "${text[0u64..at]}${word}${text[at + 2u64..text.len()]}" } else { text }
+                    }
+                    i += 1u64
+                }
+            }
+            return text
+        }
+    }
+    if (try root.field("text")) is .Ok(plain) {
+        let said = try plain.as_str()
+        if said is .Ok(word) { return word.clone() }
+    }
+    reason.clone()
+}
+
+/// `key.value` cookies a server has had this client keep, handed back when it asks, across a transfer too.
+pub struct Cookies {
+    pub names: Vec<str> = []
+    pub values: Vec<Vec<u8>> = []
+}
+
+pub fn Cookies.keep(mut c: Cookies, name: str, move value: Vec<u8>) {
+    for i in 0u64..c.names.len() {
+        if c.names[i] == name { c.values[i] = move value; return }
+    }
+    c.names.push(name.clone())
+    c.values.push(move value)
+}
+
+/// The body of a cookie response: the name, then the cookie if there is one.
+/// @derived net/minecraft/network/protocol/cookie/ServerboundCookieResponsePacket
+pub fn Cookies.answer(c: Cookies, name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_string(mut out, name)
+    for i in 0u64..c.names.len() {
+        if c.names[i] == name {
+            out.push_byte(1u8)
+            mc_write_varint(mut out, c.values[i].len().to_u32().to_i32())
+            out.push_bytes(c.values[i].view_of())
+            return std.bytes.Bytes.into_vec(move out)
+        }
+    }
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A varint-counted run of bytes at `at`, and where the next field starts.
+pub fn login_bytes(raw: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    let .Ok((n, start)) = try mc_read_varint(raw, at) else { return .None }
+    if n < 0 || start + n.to_i64().to_u64() > raw.len() { return .None }
+    let end = start + n.to_i64().to_u64()
+    let out: Vec<u8> = []
+    for i in start..end { out.push(raw[i]) }
+    .Some((out, end))
+}
+
+/// A packet's number and body, ready to be framed.
+pub struct LoginPacket {
+    pub id: i32
+    pub body: Vec<u8>
+}
+
+/// The handshake's body; `intent` is 2 to log in and 3 when transferred.
+/// @derived net/minecraft/network/protocol/handshake/ClientIntentionPacket
+pub fn login_intention(host: str, port: u16, intent: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_varint(mut out, MC_PROTOCOL_1_21_1)
+    mc_write_string(mut out, host)
+    out.push_u16_be(port)
+    mc_write_varint(mut out, intent)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The hello's body: the player's name and profile id.
+/// @derived net/minecraft/network/protocol/login/ServerboundHelloPacket
+pub fn login_hello(username: str, account: Account) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_string(mut out, username)
+    let uuid = if account.signed_in() { profile_bytes(account.profile) } else { make_offline_uuid(username) }
+    out.push_bytes(uuid.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What is sent once the server says the login took: the acknowledgement, the client's brand and how it is set.
+/// @derived net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl.handleGameProfile & net/minecraft/server/level/ClientInformation.write
+pub fn login_joined(view_distance: u8) -> Vec<LoginPacket> {
+    let brand = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_string(mut brand, "minecraft:brand")
+    mc_write_string(mut brand, "vanilla")
+    let set = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_string(mut set, "en_us")
+    set.push_byte(view_distance)
+    mc_write_varint(mut set, 0) // chat shown in full
+    mc_write_bool(mut set, true) // chat colours
+    set.push_byte(0x7fu8) // every skin part
+    mc_write_varint(mut set, 1) // right handed
+    mc_write_bool(mut set, false) // no text filtering
+    mc_write_bool(mut set, true) // listed to others
+    let none: Vec<u8> = []
+    [LoginPacket { id: 0x03, body: none }, LoginPacket { id: 0x02, body: std.bytes.Bytes.into_vec(move brand) }, LoginPacket { id: 0x00, body: std.bytes.Bytes.into_vec(move set) }]
+}
+
+/// What the client does about a cookie or transfer packet.
+pub enum CommonStep {
+    Nothing
+    /// Hand a cookie back.
+    Send { id: i32, body: Vec<u8> }
+    /// Leave for another server.
+    Move { host: str, port: u16 }
+}
+
+/// A cookie or transfer packet; configuration and play number them differently.
+/// @derived net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl.handleRequestCookie & .handleStoreCookie & .handleTransfer
+pub fn common_step(play: bool, id: i32, raw: [u8], mut cookies: Cookies) -> CommonStep {
+    let asks: i32 = if play { 0x16 } else { 0x00 }
+    let stores: i32 = if play { 0x6b } else { 0x0a }
+    let moves: i32 = if play { 0x73 } else { 0x0b }
+    if id != asks && id != stores && id != moves { return .Nothing }
+    let .Some((first, at)) = login_bytes(raw, 0u64) else { return .Nothing }
+    let name = try { std.text.from_utf8_slice(first.view_of())? } catch { _ => "" }
+    if id == asks { return .Send { id: if play { 0x11 } else { 0x01 }, body: cookies.answer(name) } }
+    if id == stores {
+        let .Some((value, _)) = login_bytes(raw, at) else { return .Nothing }
+        cookies.keep(name, move value)
+        return .Nothing
+    }
+    let .Ok((port, _)) = try mc_read_varint(raw, at) else { return .Nothing }
+    .Move { host: name.clone(), port: port.to_u32().to_u16() }
+}
+
+/// What the client does about one login packet.
+pub enum LoginStep {
+    /// Send a packet and go on.
+    Send { id: i32, body: Vec<u8> }
+    /// The server asked for its key exchange: join the session with `hash` when `authenticate`, then send `body` and
+    /// encipher everything after it with `secret`.
+    Key { hash: str, body: Vec<u8>, secret: Vec<u8>, authenticate: bool }
+    Compress { from: i32 }
+    /// Signed in as this id: acknowledge and go on to configuration.
+    Done { uuid_hi: u64, uuid_lo: u64 }
+    /// Turned away, with the server's own words as a text component.
+    Refused { reason: str }
+    Broken
+}
+
+/// One login packet from the server. `random` supplies the shared secret (its first 16 bytes) and the padding of the
+/// key exchange (the rest, at least 512 bytes).
+/// @derived net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl.handleHello & .handleGameProfile & .handleCompression & .handleCustomQuery & .handleRequestCookie & .handleDisconnect
+pub fn login_step(packet_id: i32, raw: [u8], random: [u8], cookies: Cookies) -> LoginStep {
+    if packet_id == 0x00 {
+        let .Some((text, _)) = login_bytes(raw, 0u64) else { return .Broken }
+        return .Refused { reason: try { std.text.from_utf8_slice(text.view_of())? } catch { _ => "" } }
+    }
+    if packet_id == 0x01 {
+        let .Some((id_bytes, after_id)) = login_bytes(raw, 0u64) else { return .Broken }
+        let .Some((public_key, after_key)) = login_bytes(raw, after_id) else { return .Broken }
+        let .Some((challenge, after_challenge)) = login_bytes(raw, after_key) else { return .Broken }
+        if after_challenge >= raw.len() || random.len() < 16u64 { return .Broken }
+        let server_id = try { std.text.from_utf8_slice(id_bytes.view_of())? } catch { _ => "" }
+        let .Some(key) = LoginKey.read(public_key.view_of()) else { return .Broken }
+        let secret: Vec<u8> = []
+        for i in 0u64..16u64 { secret.push(random[i]) }
+        let noise = random[16u64..random.len()]
+        // The two paddings must differ; the second takes the bytes from the middle on.
+        let half = noise.len() / 2u64
+        let .Some(sealed_secret) = key.encrypt(secret.view_of(), noise[0u64..half]) else { return .Broken }
+        let .Some(sealed_challenge) = key.encrypt(challenge.view_of(), noise[half..noise.len()]) else { return .Broken }
+        let body = std.bytes.Bytes.with_capacity(600u64)
+        mc_write_varint(mut body, sealed_secret.len().to_u32().to_i32())
+        body.push_bytes(sealed_secret.view_of())
+        mc_write_varint(mut body, sealed_challenge.len().to_u32().to_i32())
+        body.push_bytes(sealed_challenge.view_of())
+        let hash = login_server_hash(server_id, secret.view_of(), public_key.view_of())
+        return .Key { hash, body: std.bytes.Bytes.into_vec(move body), secret, authenticate: raw[after_challenge] != 0u8 }
+    }
+    if packet_id == 0x02 {
+        if raw.len() < 16u64 { return .Broken }
+        let .Ok((hi, _)) = try mc_read_i64_be(raw, 0u64) else { return .Broken }
+        let .Ok((lo, _)) = try mc_read_i64_be(raw, 8u64) else { return .Broken }
+        return .Done { uuid_hi: hi.to_u64(), uuid_lo: lo.to_u64() }
+    }
+    if packet_id == 0x03 {
+        let .Ok((from, _)) = try mc_read_varint(raw, 0u64) else { return .Broken }
+        return .Compress { from }
+    }
+    if packet_id == 0x04 {
+        // A question of the server's own that vanilla has no answer to: said so, by its number.
+        let .Ok((transaction, _)) = try mc_read_varint(raw, 0u64) else { return .Broken }
+        let body = std.bytes.Bytes.with_capacity(8u64)
+        mc_write_varint(mut body, transaction)
+        body.push_byte(0u8)
+        return .Send { id: 0x02, body: std.bytes.Bytes.into_vec(move body) }
+    }
+    if packet_id == 0x05 {
+        let .Some((name, _)) = login_bytes(raw, 0u64) else { return .Broken }
+        return .Send { id: 0x04, body: cookies.answer(try { std.text.from_utf8_slice(name.view_of())? } catch { _ => "" }) }
+    }
+    .Broken
+}
+
+/// A field of the session service's answer, "" when it has none.
+priv fn answer_field(body: str, name: str) -> str {
+    let root = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let .Ok(field) = try root.field(name) else { return "" }
+    let said = try field.as_str()
+    match said { .Ok(word) => word.clone(), .Err(_) => "" }
+}
+
+/// What the session service's answer to a join means: "" for joined, a translation key for why not, or for an error
+/// vanilla has no words for, `disconnect.loginFailedInfo:` and what the service said.
+/// @derived net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl.authenticateServer & com/mojang/authlib/exceptions/MinecraftClientHttpException.toAuthenticationException
+pub fn join_refusal(status: u16, body: str) -> str {
+    if status >= 200u16 && status < 300u16 { return "" }
+    let error = answer_field(body, "error")
+    let is = error.lower()
+    if is == "forbiddenoperationexception" { return "disconnect.loginFailedInfo.invalidSession" }
+    if is == "multiplayer.access.banned" || is == "forced_username_change" { return "disconnect.loginFailedInfo.userBanned" }
+    if is == "insufficientprivilegesexception" { return "disconnect.loginFailedInfo.insufficientPrivileges" }
+    if status == 401u16 { return "disconnect.loginFailedInfo.invalidSession" }
+    if status >= 500u16 { return "disconnect.loginFailedInfo.serversUnavailable" }
+    let message = answer_field(body, "errorMessage")
+    let told = if !message.is_empty() { message } else if !error.is_empty() { error } else { "Status: $status" }
+    "disconnect.loginFailedInfo:$told"
+}
+
+/// The request's body, as authlib writes it.
+/// @derived com/mojang/authlib/yggdrasil/request/JoinMinecraftServerRequest
+pub fn join_request(account: Account, hash: str) -> str {
+    "{\"accessToken\":\"${account.token}\",\"selectedProfile\":\"${account.profile}\",\"serverId\":\"${hash}\"}"
+}
+
+/// Tells the session service this account joins the server with `hash`: "" when it agrees, else why not.
+priv fn join_session(account: Account, hash: str) -> str needs { http.Client, http.ClientFetchCtrl } {
+    if !account.signed_in() { return "disconnect.loginFailedInfo.invalidSession" }
+    let request = http.ClientRequest.post(account.session_url).with_json_body(join_request(account, hash))
+    let answered = try http.Client.execute(request)
+    match answered {
+        .Ok(response) => join_refusal(response.status, try { std.text.from_utf8_slice(response.body.view_of())? } catch { _ => "" }),
+        .Err(_) => "disconnect.loginFailedInfo.serversUnavailable",
+    }
+}
+
+/// Reads and answers login packets until the server lets the client into configuration, or turns it away. On
+/// failure `conn.disconnect_reason` says why, as a translation key or the server's own text component.
+/// @derived net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl & net/minecraft/network/Connection.setEncryptionKey
+pub fn McClientConn.sign_in(mut conn: McClientConn, account: Account) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl } {
+    let deadline = std.sys.Clock.now() + LOGIN_WAIT_NS
+    while conn.phase == ClientPhase.Login {
+        if std.sys.Clock.now() > deadline { conn.disconnect_reason = "disconnect.timeout"; break }
+        if !conn.pump(10_000_000u64) { conn.disconnect_reason = "disconnect.closed"; break }
+        loop {
+            if conn.phase != ClientPhase.Login { break }
+            let .Ok(decoded) = try try_decode_mc_frame(conn.rx.view_of(), conn.threshold) else { conn.disconnect_reason = "disconnect.packetError"; conn.phase = ClientPhase.Disconnected; break }
+            let .Some(frame) = decoded else { break }
+            conn.rx.consume(frame.consumed)
+            conn.packets_in += 1u64
+            let random = try { std.sys.Random.bytes(1040)? } catch { _ => [] }
+            match login_step(frame.packet_id, frame.payload.view_of(), random.view_of(), conn.cookies) {
+                .Send { id, body } => { queue_packet(mut conn.tx, id, body.view_of(), conn.threshold, mut conn.packets_out) },
+                .Key { hash, body, secret, authenticate } => {
+                    let refusal = if authenticate { join_session(account, hash) } else { "" }
+                    if !refusal.is_empty() { conn.disconnect_reason = refusal; conn.phase = ClientPhase.Disconnected }
+                    else {
+                        // The key goes in the clear; the cipher starts with the byte after it.
+                        queue_packet(mut conn.tx, 0x01, body.view_of(), conn.threshold, mut conn.packets_out)
+                        conn.start_cipher(secret.view_of())
+                    }
+                },
+                .Compress { from } => { conn.threshold = from },
+                .Done { uuid_hi, uuid_lo } => { conn.enter_configuration(uuid_hi, uuid_lo) },
+                .Refused { reason } => { conn.disconnect_reason = reason.clone(); conn.phase = ClientPhase.Disconnected },
+                .Broken => { conn.disconnect_reason = "disconnect.packetError"; conn.phase = ClientPhase.Disconnected },
+            }
+        }
+    }
+    if conn.phase == ClientPhase.Disconnected {
+        conn.last_error = .Some(.UnexpectedDisconnect)
+        return false
+    }
+    true
+}

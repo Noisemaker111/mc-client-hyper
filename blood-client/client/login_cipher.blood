@@ -1,0 +1,285 @@
+/// The cryptography of an online login: the server hash told to Mojang, the secret sent under the server's key, and
+/// the cipher every byte of the connection goes through after it. The secret and the padding come in from outside.
+/// @derived net/minecraft/util/Crypt
+namespace voxel_client
+
+/// Vanilla's server hash: SHA-1 of the server's id, the shared secret and its public key, written as a signed number
+/// in base sixteen.
+/// @derived net/minecraft/util/Crypt.digestData & net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl.handleHello
+pub fn login_server_hash(server_id: str, secret: [u8], public_key: [u8]) -> str {
+    let data = std.bytes.Bytes.with_capacity(256u64)
+    data.push_str(server_id)
+    data.push_bytes(secret)
+    data.push_bytes(public_key)
+    let sum = std.crypto.sha1(data.view_of())
+    let digest: Vec<u8> = []
+    for i in 0u64..20u64 { digest.push(sum[i]) }
+    let below = digest[0u64] >= 128u8
+    if below {
+        // Two's complement, to write the number's size after a minus sign.
+        let carry = 1u32
+        let i = 20u64
+        while i > 0u64 {
+            i -= 1u64
+            let v = (255u32 - digest[i].to_u32()) + carry
+            digest[i] = (v & 255u32).to_u8()
+            carry = v >> 8u32
+        }
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(41u64)
+    if below { out.push_byte(45u8) }
+    let begun = false
+    for i in 0u64..40u64 {
+        let byte = digest[i / 2u64]
+        let n = if i % 2u64 == 0u64 { byte >> 4u8 } else { byte & 15u8 }
+        if n != 0u8 || begun || i == 39u64 {
+            begun = true
+            out.push_byte(hex.byte(n.to_u64()))
+        }
+    }
+    let text = out.view_of()
+    try { std.text.from_utf8_slice(text)? } catch { _ => "" }
+}
+
+// ---- AES-128 (FIPS 197), encrypting only: CFB8 reads and writes with the same direction ----
+
+const AES_SBOX: [u8; 256] = [
+    99u8,124u8,119u8,123u8,242u8,107u8,111u8,197u8,48u8,1u8,103u8,43u8,254u8,215u8,171u8,118u8,202u8,130u8,201u8,125u8,250u8,89u8,71u8,240u8,173u8,212u8,162u8,175u8,156u8,164u8,114u8,192u8,
+    183u8,253u8,147u8,38u8,54u8,63u8,247u8,204u8,52u8,165u8,229u8,241u8,113u8,216u8,49u8,21u8,4u8,199u8,35u8,195u8,24u8,150u8,5u8,154u8,7u8,18u8,128u8,226u8,235u8,39u8,178u8,117u8,
+    9u8,131u8,44u8,26u8,27u8,110u8,90u8,160u8,82u8,59u8,214u8,179u8,41u8,227u8,47u8,132u8,83u8,209u8,0u8,237u8,32u8,252u8,177u8,91u8,106u8,203u8,190u8,57u8,74u8,76u8,88u8,207u8,
+    208u8,239u8,170u8,251u8,67u8,77u8,51u8,133u8,69u8,249u8,2u8,127u8,80u8,60u8,159u8,168u8,81u8,163u8,64u8,143u8,146u8,157u8,56u8,245u8,188u8,182u8,218u8,33u8,16u8,255u8,243u8,210u8,
+    205u8,12u8,19u8,236u8,95u8,151u8,68u8,23u8,196u8,167u8,126u8,61u8,100u8,93u8,25u8,115u8,96u8,129u8,79u8,220u8,34u8,42u8,144u8,136u8,70u8,238u8,184u8,20u8,222u8,94u8,11u8,219u8,
+    224u8,50u8,58u8,10u8,73u8,6u8,36u8,92u8,194u8,211u8,172u8,98u8,145u8,149u8,228u8,121u8,231u8,200u8,55u8,109u8,141u8,213u8,78u8,169u8,108u8,86u8,244u8,234u8,101u8,122u8,174u8,8u8,
+    186u8,120u8,37u8,46u8,28u8,166u8,180u8,198u8,232u8,221u8,116u8,31u8,75u8,189u8,139u8,138u8,112u8,62u8,181u8,102u8,72u8,3u8,246u8,14u8,97u8,53u8,87u8,185u8,134u8,193u8,29u8,158u8,
+    225u8,248u8,152u8,17u8,105u8,217u8,142u8,148u8,155u8,30u8,135u8,233u8,206u8,85u8,40u8,223u8,140u8,161u8,137u8,13u8,191u8,230u8,66u8,104u8,65u8,153u8,45u8,15u8,176u8,84u8,187u8,22u8,
+]
+
+/// One direction of the connection: AES-128 in CFB8, with the key as the starting register, as vanilla has it.
+/// @derived net/minecraft/util/Crypt.getCipher & net/minecraft/network/CipherBase
+pub struct LoginCipher {
+    round_keys: Vec<u8>
+    register: Vec<u8>
+}
+
+priv fn aes_double(v: u8) -> u8 {
+    let w = v.to_u32() << 1u32
+    ((if w >= 256u32 { w ^ 0x11bu32 } else { w }) & 255u32).to_u8()
+}
+
+pub fn LoginCipher.new(key: [u8]) -> LoginCipher {
+    let w: Vec<u8> = []
+    for i in 0u64..16u64 { w.push(key[i]) }
+    let rcon = 1u8
+    for i in 4u64..44u64 {
+        let a = w[(i - 1u64) * 4u64]
+        let b = w[(i - 1u64) * 4u64 + 1u64]
+        let c = w[(i - 1u64) * 4u64 + 2u64]
+        let d = w[(i - 1u64) * 4u64 + 3u64]
+        if i % 4u64 == 0u64 {
+            let first = a
+            a = AES_SBOX[b.to_u64()] ^ rcon
+            b = AES_SBOX[c.to_u64()]
+            c = AES_SBOX[d.to_u64()]
+            d = AES_SBOX[first.to_u64()]
+            rcon = aes_double(rcon)
+        }
+        let back = (i - 4u64) * 4u64
+        let k0 = w[back] ^ a
+        let k1 = w[back + 1u64] ^ b
+        let k2 = w[back + 2u64] ^ c
+        let k3 = w[back + 3u64] ^ d
+        w.push(k0); w.push(k1); w.push(k2); w.push(k3)
+    }
+    let register: Vec<u8> = []
+    for i in 0u64..16u64 { register.push(key[i]) }
+    LoginCipher { round_keys: w, register }
+}
+
+/// The first byte of the register encrypted: all that CFB8 uses of a block.
+priv fn LoginCipher.pad(c: LoginCipher) -> u8 {
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { s[i] = c.register[i] ^ c.round_keys[i] }
+    for round in 1u64..11u64 {
+        // Substitute and shift rows: byte `col * 4 + row` comes from column `col + row`.
+        let t: [u8; 16] = [0u8; 16]
+        for col in 0u64..4u64 {
+            for row in 0u64..4u64 { t[col * 4u64 + row] = AES_SBOX[s[((col + row) % 4u64) * 4u64 + row].to_u64()] }
+        }
+        if round < 10u64 {
+            for col in 0u64..4u64 {
+                let a = t[col * 4u64]
+                let b = t[col * 4u64 + 1u64]
+                let d = t[col * 4u64 + 2u64]
+                let e = t[col * 4u64 + 3u64]
+                let all = a ^ b ^ d ^ e
+                t[col * 4u64] = a ^ all ^ aes_double(a ^ b)
+                t[col * 4u64 + 1u64] = b ^ all ^ aes_double(b ^ d)
+                t[col * 4u64 + 2u64] = d ^ all ^ aes_double(d ^ e)
+                t[col * 4u64 + 3u64] = e ^ all ^ aes_double(e ^ a)
+            }
+        }
+        for i in 0u64..16u64 { s[i] = t[i] ^ c.round_keys[round * 16u64 + i] }
+    }
+    s[0u64]
+}
+
+priv fn LoginCipher.shift_in(mut c: LoginCipher, byte: u8) {
+    for i in 0u64..15u64 { c.register[i] = c.register[i + 1u64] }
+    c.register[15u64] = byte
+}
+
+/// Enciphers `data` onto the end of `out`.
+pub fn LoginCipher.encrypt(mut c: LoginCipher, data: [u8], mut out: std.bytes.Bytes) {
+    for i in 0u64..data.len() {
+        let sent = data[i] ^ c.pad()
+        c.shift_in(sent)
+        out.push_byte(sent)
+    }
+}
+
+/// Deciphers `data` onto the end of `out`.
+pub fn LoginCipher.decrypt(mut c: LoginCipher, data: [u8], mut out: std.bytes.Bytes) {
+    for i in 0u64..data.len() {
+        let came = data[i]
+        out.push_byte(came ^ c.pad())
+        c.shift_in(came)
+    }
+}
+
+// ---- RSA with the server's key (RFC 8017), which vanilla's servers make 1024 bits long ----
+
+/// A public key's modulus and exponent.
+pub struct LoginKey {
+    pub n: Vec<u8>
+    pub e: Vec<u8>
+}
+
+/// Where a DER element's contents lie: its tag, start and end. `.None` when it does not fit.
+priv fn der_element(raw: [u8], at: u64) -> Option<(u8, u64, u64)> {
+    if at + 2u64 > raw.len() { return .None }
+    let tag = raw[at]
+    let len = raw[at + 1u64].to_u64()
+    let start = at + 2u64
+    if len >= 128u64 {
+        let count = len - 128u64
+        if count == 0u64 || count > 3u64 || start + count > raw.len() { return .None }
+        len = 0u64
+        for i in 0u64..count { len = len * 256u64 + raw[start + i].to_u64() }
+        start += count
+    }
+    if start + len > raw.len() { return .None }
+    .Some((tag, start, start + len))
+}
+
+/// Reads a `SubjectPublicKeyInfo`, which is how the server sends its key.
+/// @derived net/minecraft/util/Crypt.byteToPublicKey
+pub fn LoginKey.read(raw: [u8]) -> Option<LoginKey> {
+    let .Some((outer, start, _)) = der_element(raw, 0u64) else { return .None }
+    let .Some((_, _, algorithm_end)) = der_element(raw, start) else { return .None }
+    let .Some((bits, bits_start, _)) = der_element(raw, algorithm_end) else { return .None }
+    let .Some((inner, key_start, _)) = der_element(raw, bits_start + 1u64) else { return .None }
+    let .Some((n_tag, n_start, n_end)) = der_element(raw, key_start) else { return .None }
+    let .Some((e_tag, e_start, e_end)) = der_element(raw, n_end) else { return .None }
+    if outer != 0x30u8 || bits != 0x03u8 || inner != 0x30u8 || n_tag != 0x02u8 || e_tag != 0x02u8 { return .None }
+    let n: Vec<u8> = []
+    for i in n_start..n_end { if !n.is_empty() || raw[i] != 0u8 { n.push(raw[i]) } }
+    let e: Vec<u8> = []
+    for i in e_start..e_end { if !e.is_empty() || raw[i] != 0u8 { e.push(raw[i]) } }
+    if n.len() < 64u64 || n.len() > 512u64 || e.is_empty() { return .None }
+    .Some(LoginKey { n, e })
+}
+
+/// `a` as `words` little-endian 32-bit words, from big-endian bytes.
+priv fn login_words_of(a: [u8], words: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(words, 0u64)
+    for i in 0u64..a.len() {
+        let place = a.len() - 1u64 - i
+        out[place / 4u64] = out[place / 4u64] | (a[i].to_u64() << (place % 4u64 * 8u64))
+    }
+    out
+}
+
+/// `a * b mod n`, by long multiplication and then long division bit by bit.
+priv fn mul_mod(a: [u64], b: [u64], n: [u64]) -> Vec<u64> {
+    let k = n.len()
+    let wide: Vec<u64> = Vec.filled<u64>(k * 2u64, 0u64)
+    for i in 0u64..k {
+        let carry = 0u64
+        for j in 0u64..k {
+            // A word times a word, and two more words, still fits.
+            let v = a[i] * b[j] + wide[i + j] + carry
+            wide[i + j] = v & 0xffffffffu64
+            carry = v >> 32u64
+        }
+        wide[i + k] = carry
+    }
+    let rest: Vec<u64> = Vec.filled<u64>(k + 1u64, 0u64)
+    let bit = k * 64u64
+    while bit > 0u64 {
+        bit -= 1u64
+        let carry = (wide[bit / 32u64] >> (bit % 32u64)) & 1u64
+        for i in 0u64..(k + 1u64) {
+            let v = (rest[i] << 1u64) | carry
+            rest[i] = v & 0xffffffffu64
+            carry = v >> 32u64
+        }
+        let fits = rest[k] != 0u64
+        if !fits {
+            fits = true
+            let i = k
+            while i > 0u64 {
+                i -= 1u64
+                if rest[i] != n[i] { fits = rest[i] > n[i]; break }
+            }
+        }
+        if fits {
+            let borrow = 0u64
+            for i in 0u64..(k + 1u64) {
+                let take = (if i < k { n[i] } else { 0u64 }) + borrow
+                if rest[i] >= take { rest[i] = rest[i] - take; borrow = 0u64 }
+                else { rest[i] = rest[i] + 0x100000000u64 - take; borrow = 1u64 }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0u64..k { out.push(rest[i]) }
+    out
+}
+
+/// `message` under the server's key, padded as `RSA/ECB/PKCS1Padding` pads it; `noise` supplies the padding's
+/// nonzero bytes and must be at least as long as the key. `.None` when the message is too long for the key.
+/// @derived net/minecraft/util/Crypt.encryptUsingKey
+pub fn LoginKey.encrypt(key: LoginKey, message: [u8], noise: [u8]) -> Option<Vec<u8>> {
+    let size = key.n.len()
+    if message.len() + 11u64 > size { return .None }
+    let block: Vec<u8> = []
+    block.push(0u8); block.push(2u8)
+    let used = 0u64
+    while block.len() < size - message.len() - 1u64 {
+        if used >= noise.len() { return .None }
+        if noise[used] != 0u8 { block.push(noise[used]) }
+        used += 1u64
+    }
+    block.push(0u8)
+    for i in 0u64..message.len() { block.push(message[i]) }
+    let words = (size + 3u64) / 4u64
+    let n = login_words_of(key.n.view_of(), words)
+    let base = login_words_of(block.view_of(), words)
+    let out: Vec<u64> = Vec.filled<u64>(words, 0u64)
+    out[0u64] = 1u64
+    for i in 0u64..key.e.len() {
+        let bit = 8u32
+        while bit > 0u32 {
+            bit -= 1u32
+            out = mul_mod(out.view_of(), out.view_of(), n.view_of())
+            if (key.e[i].to_u32() >> bit) & 1u32 == 1u32 { out = mul_mod(out.view_of(), base.view_of(), n.view_of()) }
+        }
+    }
+    let sealed: Vec<u8> = []
+    for i in 0u64..size {
+        let place = size - 1u64 - i
+        sealed.push(((out[place / 4u64] >> (place % 4u64 * 8u64)) & 255u64).to_u32().to_u8())
+    }
+    .Some(sealed)
+}
