@@ -258,7 +258,7 @@ if (import.meta.main) {
   const theirs = await play("vanilla", server, name), ours = await play("ours", server, name);
   // What vanilla's own client could not do on this server says nothing about ours.
   if (theirs.stopped) { console.error(`vanilla's client ${theirs.stopped.slice(0, 600)}`); process.exit(3); }
-  if (process.env.STEP_WIRE) writeFileSync(process.env.STEP_WIRE, theirs.packets.map((p) => `${p.tick} ${p.to} ${p.state} ${p.id.toString(16)} ${p.body.length}`).join("\n"));
+  if (process.env.STEP_WIRE) for (const [who, run] of [["vanilla", theirs], ["ours", ours]] as const) writeFileSync(`${process.env.STEP_WIRE}.${who}`, run.packets.map((p) => `${p.tick} ${p.to} ${p.state} ${p.id.toString(16)} ${p.body.length} ${p.body.subarray(0, 40).toString("hex")}`).join("\n"));
   const sends = differ(sent(theirs, table, name), sent(ours, table, name));
   const holds = STEPS[name].from === "join" ? [] : differ(held(theirs), held(ours));
   const all = [...(ours.stopped ? [`our client ${ours.stopped}`] : []), ...sends, ...holds];
