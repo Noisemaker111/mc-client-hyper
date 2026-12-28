@@ -70,18 +70,10 @@ pub struct CombatSyncState {
     pub spawn_y: i32
     pub spawn_z: i32
     pub last_level_event: i32
-    pub has_break_burst: bool
-    pub break_bx: i32
-    pub break_by: i32
-    pub break_bz: i32
-    pub last_sound_id: i32
-    pub last_sound_vol: f32
-    pub last_sound_pitch: f32
     pub damage_events: u64
     pub hurt_anims: u64
     pub entity_events: u64
     pub level_events: u64
-    pub sound_events: u64
     pub animate_events: u64
     pub death_events: u64
     pub level_ups: u64
@@ -118,7 +110,6 @@ pub struct CombatSyncState {
     pub difficulty_locked: bool
     pub block_events: u64
     pub online_players: u32
-    pub stop_sound_events: u64
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -141,13 +132,10 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         center_cx: 0, center_cz: 0,
         spawn_x: 0, spawn_y: 64, spawn_z: 0,
         last_level_event: 0,
-        has_break_burst: false, break_bx: 0, break_by: 0, break_bz: 0,
-        last_sound_id: 0, last_sound_vol: 0.0f32, last_sound_pitch: 1.0f32,
         damage_events: 0u64,
         hurt_anims: 0u64,
         entity_events: 0u64,
         level_events: 0u64,
-        sound_events: 0u64,
         animate_events: 0u64,
         death_events: 0u64,
         level_ups: 0u64,
@@ -165,7 +153,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
         attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32,
         simulation_distance: 10u8, difficulty: 2u8, difficulty_locked: false, block_events: 0u64,
-        online_players: 1u32, stop_sound_events: 0u64,
+        online_players: 1u32,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
@@ -776,28 +764,6 @@ pub fn decode_set_equipment_packet(raw: [u8]) -> (i32, Vec<(u8, ContainerSlotIte
     (eid, entries)
 }
 
-/// Decodes Play S2C `Sound` (`0x68`) or `SoundEntity` (`0x67`) returning `(sound_id, volume, pitch)`.
-/// @derived net/minecraft/network/protocol/game/ClientboundSoundPacket
-pub fn decode_sound_packet(pid: i32, raw: [u8]) -> (i32, f32, f32) fails { NetError } {
-    let (id_p1, cur) = mc_read_varint(raw, 0u64)?
-    let sound_id = if id_p1 > 0 { id_p1 - 1 } else { 0 }
-    if id_p1 == 0 {
-        let (_name, p1) = mc_read_string(raw, cur)?
-        let (has_range, p2) = mc_read_u8(raw, p1)?
-        cur = if has_range != 0u8 { p2 + 4u64 } else { p2 }
-    }
-    let (_cat, p3) = mc_read_varint(raw, cur)?
-    let pos_after = if pid == S2C_SOUND_ENTITY {
-        let (_eid, p4) = mc_read_varint(raw, p3)?
-        p4
-    } else {
-        p3 + 12u64
-    }
-    let (vol, p5) = mc_read_f32_be(raw, pos_after)?
-    let (pitch, _p6) = mc_read_f32_be(raw, p5)?
-    (sound_id, vol, pitch)
-}
-
 /// Decodes Protocol 767 `S2C_LIGHT_UPDATE (0x2A)` and applies live sky/block light nibble arrays
 /// directly to loaded sections in `world`, marking modified columns dirty for immediate re-meshing.
 /// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacket
@@ -914,9 +880,15 @@ priv fn apply_world_sync_play_packet(
                                     }
                                 }
                             }
-                            combat.has_break_burst = true; combat.break_bx = cx; combat.break_by = cy; combat.break_bz = cz
                             // `Explosion.finalizeExplosion`: large from power 2 up, unless it keeps blocks.
-                            let keeps = if (try mc_read_f32_be(raw, cur)) is .Ok((_kx, a)) && (try mc_read_f32_be(raw, a)) is .Ok((_ky, b)) && (try mc_read_f32_be(raw, b)) is .Ok((_kz, c)) && (try mc_read_varint(raw, c)) is .Ok((mode, _d)) { mode == 0 } else { false }
+                            let keeps = false
+                            if (try mc_read_varint(raw, cur + 12u64)) is .Ok((mode, d)) {
+                                keeps = mode == 0
+                                // Its two particle types carry nothing but their numbers; then its sound.
+                                if (try mc_read_varint(raw, d)) is .Ok((_small, e)) && (try mc_read_varint(raw, e)) is .Ok((_big, f)) && (try read_sound_event(raw, f)) is .Ok((boom, _g)) {
+                                    world.sounds.push(SoundCue { name: boom, source: SOUND_BLOCKS, x: ex, y: ey, z: ez, volume: 4.0f32, pitch: 0.7f32, wobble: 0.2f32 })
+                                }
+                            }
                             let large = if _pow >= 2.0f32 && !keeps { 1 } else { 0 }
                             if world.level_events.len() < 4_096u64 { world.level_events.push(LevelEvent { kind: EXPLOSION_EVENT, x: cx, y: cy, z: cz, data: large }) }
                         }
@@ -953,7 +925,10 @@ priv fn apply_world_sync_play_packet(
         return true
     }
     if apply_screen_sync_packet(pid, raw, mut combat, mut chat_messages) { return true }
-    if pid == S2C_STOP_SOUND { combat.stop_sound_events += 1u64; return true }
+    if pid == S2C_STOP_SOUND {
+        if (try read_stop_sound_packet(raw)) is .Ok(cue) && world.sounds.len() < 4_096u64 { world.sounds.push(move cue) }
+        return true
+    }
     if pid == S2C_PLAYER_INFO_UPDATE {
         if (try mc_read_u8(raw, 0u64)) is .Ok((actions, p1)) {
             if (try mc_read_varint(raw, p1)) is .Ok((cnt, _p2)) {
@@ -1194,12 +1169,9 @@ pub fn apply_combat_play_packet(
                     if world.level_events.len() < 4_096u64 { world.level_events.push(LevelEvent { kind: ev_id, x: ex, y: ey, z: ez, data }) }
                 }
             }
-            if ev_id == 2001 {
-                if (try mc_read_i64_be(raw, p1)) is .Ok((packed, _p2)) {
-                    let (bx, by, bz) = mc_unpack_block_pos_1211(packed.to_u64())
-                    combat.has_break_burst = true
-                    combat.break_bx = bx; combat.break_by = by; combat.break_bz = bz
-                }
+            if ev_id == 2001 && (try mc_read_i64_be(raw, p1)) is .Ok((packed, p2)) && (try mc_read_i32_be(raw, p2)) is .Ok((broken, _p3)) {
+                let (bx, by, bz) = mc_unpack_block_pos_1211(packed.to_u64())
+                if broken > 0 && world.sounds.len() < 4_096u64 { world.sounds.push(block_break_cue(broken.to_u16(), bx, by, bz)) }
             }
         }
         return true
@@ -1310,12 +1282,7 @@ pub fn apply_combat_play_packet(
         return true
     }
     if pid == S2C_SOUND || pid == S2C_SOUND_ENTITY {
-        if (try decode_sound_packet(pid, raw)) is .Ok((sid, vol, pitch)) {
-            combat.sound_events += 1u64
-            combat.last_sound_id = sid
-            combat.last_sound_vol = vol
-            combat.last_sound_pitch = pitch
-        }
+        if (try read_sound_packet(raw, pid == S2C_SOUND_ENTITY)) is .Ok(cue) && world.sounds.len() < 4_096u64 { world.sounds.push(move cue) }
         return true
     }
     if pid == S2C_SET_CHUNK_CACHE_RADIUS {
@@ -1603,7 +1570,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_i64_be(mut le_b, mc_pack_block_pos_1211(4, 64, 5).to_i64())
     le_b.push_u32_be(1u32); le_b.push_byte(0u8)
     assert apply_combat_play_packet(S2C_LEVEL_EVENT, le_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.level_events == 1u64 && cs.last_level_event == 2001 && cs.has_break_burst && cs.break_bx == 4
+    assert cs.level_events == 1u64 && cs.last_level_event == 2001
 
     // Wave 8: hurt camera roll tilt and Sound (0x68) decoding
     let roll = cs.step_hurt_tilt(0.1f32)
@@ -1615,7 +1582,9 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_f32_be(mut snd_b, 0.8f32); mc_write_f32_be(mut snd_b, 1.1f32)
     mc_write_i64_be(mut snd_b, 99i64)
     assert apply_combat_play_packet(S2C_SOUND, snd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.sound_events == 1u64 && cs.last_sound_id == 42 && cs.last_sound_vol > 0.7f32
+    let last_heard = w.sounds.len() - 1u64
+    assert w.sounds[last_heard].name == SOUND_EVENT_NAMES[42u64] && w.sounds[last_heard].source == SOUND_BLOCKS
+    assert w.sounds[last_heard].x == 4.0 && w.sounds[last_heard].y == 64.0 && w.sounds[last_heard].z == 5.0 && w.sounds[last_heard].volume == 0.8f32
 
     // Wave 9: S2C_ANIMATE (0x03) arm-swing sync & S2C_PLAYER_COMBAT_KILL (0x3C) death screen
     w.entities_dirty = false
@@ -1785,17 +1754,11 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     tcam.step_sprint_fov(true, 0.1f32)
     assert tcam.fov_y_rad > 1.25f32
 
-    // Wave 19: 3D spatial stereo audio mixer, StopSound (0x6C), PlayerInfoUpdate/Remove (0x3E/0x3D)
-    let (lg, rg) = compute_spatial_stereo_gain(0.0f32, 64.0f32, 0.0f32, 0.0f32, 4.0f32, 64.0f32, 0.0f32, 1.0f32)
-    assert rg > lg && lg > 0.3f32
-    let src_pcm: Vec<u8> = [0x00u8, 0x20u8, 0x00u8, 0x40u8, 0x00u8, 0x20u8, 0x00u8, 0x10u8]
-    let dst_pcm: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
-    let mixed = mix_mono_pcm16_into_stereo(src_pcm.view_of(), 1.0f32, lg, rg, mut dst_pcm.items.slice_mut(0u64, 16u64))
-    assert mixed == 4u64 && (dst_pcm[2u64] != 0u8 || dst_pcm[3u64] != 0u8)
+    // Wave 19: StopSound (0x6C), PlayerInfoUpdate/Remove (0x3E/0x3D)
     let pi_add = std.bytes.Bytes.with_capacity(8u64); pi_add.push_byte(1u8); mc_write_varint(mut pi_add, 2)
     assert apply_combat_play_packet(S2C_PLAYER_INFO_UPDATE, pi_add.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.online_players == 3u32
     let pi_rem = std.bytes.Bytes.with_capacity(4u64); mc_write_varint(mut pi_rem, 1)
     assert apply_combat_play_packet(S2C_PLAYER_INFO_REMOVE, pi_rem.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.online_players == 2u32
     let ss_b = std.bytes.Bytes.with_capacity(2u64); ss_b.push_byte(0u8)
-    assert apply_combat_play_packet(S2C_STOP_SOUND, ss_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.stop_sound_events == 1u64
+    assert apply_combat_play_packet(S2C_STOP_SOUND, ss_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && w.sounds[w.sounds.len() - 1u64].stop
 }
