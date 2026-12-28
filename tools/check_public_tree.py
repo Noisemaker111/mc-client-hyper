@@ -32,6 +32,7 @@ ORIGINAL_JDK_TOOLS = {
     "truth-pack/numbers/ask/AskMaps.java",
     "truth-pack/numbers/ask/AskMovement.java",
     "truth-pack/numbers/ask/AskOptions.java",
+    "truth-pack/numbers/ask/AskOverlays.java",
     "truth-pack/numbers/ask/AskPacks.java",
     "truth-pack/numbers/ask/AskParticles.java",
     "truth-pack/numbers/ask/AskPistons.java",
