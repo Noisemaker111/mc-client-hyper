@@ -119,6 +119,9 @@ pub struct BakedBlockModel {
     pub overlay_side_tile: u32 // non-zero for `grass_block` smooth-tinted side overlay
     pub elem_start: u32
     pub elem_count: u32
+    /// A whole cube's six numbers in `BakedRegistry.cube_turns` for each of its `turns_total` models, where any is turned.
+    pub turns_start: u32 = 0u32
+    pub turns_total: u8 = 0u8
 }
 
 pub fn BakedBlockModel.air() -> BakedBlockModel {
@@ -189,6 +192,8 @@ pub struct BakedRegistry {
     pub state_emission: Vec<u16> = []
     pub state_placement: Vec<u16> = []
     pub state_shading: Vec<u16> = []
+    /// How each side's picture lies (`cube_side_turn`), six a model.
+    pub cube_turns: Vec<u8> = []
     pub state_join: Vec<u16> = []
     pub state_profile: Vec<u16> = []
     pub face_profiles: Vec<u16> = []
@@ -1620,6 +1625,31 @@ priv fn bake_multipart_block(
     m.tile_south = icon_tile
     m.tile_north = icon_tile
     .Some(m)
+}
+
+/// Draws every block in vanilla's layer. One vanilla cuts out stays solid here while none of its pictures has a hole.
+/// @derived net/minecraft/client/renderer/ItemBlockRenderTypes.getChunkRenderType
+priv fn set_draw_layers(state_shading: [u16], mut state_to_model: Vec<u16>, mut models: Vec<BakedBlockModel>) {
+    let moved: Map<u32, u16> = Map.new()
+    for state in 0u64..state_shading.len() {
+        let m = models[state_to_model[state].to_u64()]
+        if m.shape_kind != SHAPE_FULL_CUBE && m.shape_kind != SHAPE_ELEMENTS || m.render_pass == PASS_AIR { continue }
+        let layer = state_shading[state] / 16u16
+        let pass = if layer == 0u16 { PASS_OPAQUE } else if layer == 2u16 { PASS_TRANSLUCENT } else if m.render_pass == PASS_OPAQUE { PASS_OPAQUE } else { PASS_CUTOUT }
+        if pass == m.render_pass { continue }
+        // States of other blocks may share the model, so this one takes a copy.
+        let key = state_to_model[state].to_u32() * 4u32 + pass.to_u32()
+        if moved.lookup(key) is .Some(mid) {
+            state_to_model[state] = mid
+            continue
+        }
+        let copy = m.clone()
+        copy.render_pass = pass
+        models.push(copy)
+        let mid = (models.len() - 1u64).to_u16()
+        moved.insert(key, mid)
+        state_to_model[state] = mid
+    }
 }
 
 /// Parses ALL 1,060 Vanilla 1.21.1 `blockstates/*.json` + `models/block/*.json`,
@@ -4470,11 +4500,14 @@ pub fn build_vanilla_registry_with_packer(
         }
     }
 
-    // Every block modelled by elements takes each state's models from its blockstate file.
+    // Every block with a model takes each state's from its blockstate file.
+    let cube_turns: Vec<u8> = []
     bake_states_from_blockstates(
         archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements,
-        mut models, mut state_to_model,
+        mut models, mut state_to_model, mut cube_turns,
     )
+    let state_shading = expand_runs(STATE_SHADING_RUNS)
+    set_draw_layers(state_shading.view_of(), mut state_to_model, mut models)
 
     // Parse official Mojang `display.firstperson_righthand` & `thirdperson_righthand` transforms straight from `1.21.1/client.jar`
     // (`block/block.json`, `item/generated.json`, `item/handheld.json`, `item/bow.json` — zero hardcoded guesses!).
@@ -4518,7 +4551,8 @@ pub fn build_vanilla_registry_with_packer(
     BakedRegistry {
         state_emission: expand_runs(STATE_EMISSION_RUNS),
         state_placement: expand_runs(STATE_PLACEMENT_RUNS),
-        state_shading: expand_runs(STATE_SHADING_RUNS),
+        state_shading,
+        cube_turns,
         state_join: expand_runs(STATE_JOIN_RUNS),
         state_profile: expand_runs(STATE_PROFILE_RUNS),
         face_profiles: decimal_list(FACE_PROFILES),

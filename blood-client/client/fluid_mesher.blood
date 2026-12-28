@@ -114,18 +114,21 @@ priv fn surface_seen_from_below(job: SectionMeshJob, lava: bool, x: i64, y: i64,
     false
 }
 
-/// `LevelRenderer.getLightColor`: block light is at least what the block standing there gives off.
-priv fn lit_at(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u8, u8) {
+/// `LevelRenderer.getLightColor`: block light is at least what the block standing there gives off, and all light is full where
+/// that block draws itself so.
+priv fn lit_at(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64) -> (u8, u8) {
     let (sky, blk) = section_job_get_light(job, x, y, z)
-    let emission = state_light_emission(section_job_get_state(job, x, y, z))
+    let state = section_job_get_state(job, x, y, z)
+    if reg.state_full_bright(state) { return (15u8, 15u8) }
+    let emission = state_light_emission(state)
     (sky, if emission > blk { emission } else { blk })
 }
 
 /// `LiquidBlockRenderer.getLightColor`: the brighter of the cell and the one above it.
 /// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.getLightColor
-priv fn fluid_light(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u8, u8) {
-    let (s0, b0) = lit_at(job, x, y, z)
-    let (s1, b1) = lit_at(job, x, y + 1, z)
+priv fn fluid_light(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64) -> (u8, u8) {
+    let (s0, b0) = lit_at(job, reg, x, y, z)
+    let (s1, b1) = lit_at(job, reg, x, y + 1, z)
     (if s0 > s1 { s0 } else { s1 }, if b0 > b1 { b0 } else { b1 })
 }
 
@@ -208,7 +211,7 @@ priv fn emit_fluid_cell(
     }
     if !(shown[0u64] || shown[1u64] || shown[2u64] || shown[3u64] || shown[4u64] || shown[5u64]) { return (no_flat(), 0u64) }
 
-    let (sky, blk) = fluid_light(job, bx, by, bz)
+    let (sky, blk) = fluid_light(job, reg, bx, by, bz)
     if job.cull_buried_dark_caves && (job.key.sy * 16 + by.to_i32()) < 54 && sky == 0u8 && blk == 0u8 { return (no_flat(), 0u64) }
     let s8 = vanilla_light_to_u8(sky.to_f32())
     let b8 = vanilla_light_to_u8(blk.to_f32())
@@ -247,7 +250,7 @@ priv fn emit_fluid_cell(
     }
 
     if shown[1u64] {
-        let (bsky, bblk) = fluid_light(job, bx, by - 1, bz)
+        let (bsky, bblk) = fluid_light(job, reg, bx, by - 1, bz)
         let p: [(f32, f32, f32); 4] = [(x0, floor, z1), (x0, floor, z0), (x1, floor, z0), (x1, floor, z1)]
         let uv: [(f32, f32); 4] = [(0.0f32, 1.0f32), (0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32)]
         push_fluid_quad(mut verts, mut inds, p, uv, still.tile_down, 1u32, pass, false, tint, vanilla_light_to_u8(bsky.to_f32()), vanilla_light_to_u8(bblk.to_f32()))
