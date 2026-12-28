@@ -1,0 +1,354 @@
+/// Vanilla's `LiquidBlockRenderer`: the water and lava of one section, including the water a waterlogged block
+/// holds around its own model. Only still, level tops merge; every other face is its own quad.
+namespace voxel_client
+
+/// Vanilla's full fluid height, eight ninths.
+priv const SOURCE_HEIGHT: f32 = 0.8888889f32
+
+priv fn is_lava_fluid(st: u16) -> bool { st >= 96u16 && st <= 111u16 }
+
+priv fn holds_fluid(st: u16) -> bool { is_lava_fluid(st) || holds_water(st) }
+
+priv fn is_same_fluid(lava: bool, other: u16) -> bool {
+    if lava { is_lava_fluid(other) } else { holds_water(other) }
+}
+
+/// The fluid's level property; waterlogged blocks hold a source.
+priv fn fluid_level(st: u16) -> u16 {
+    if st >= 80u16 && st <= 95u16 { st - 80u16 } else if is_lava_fluid(st) { st - 96u16 } else { 0u16 }
+}
+
+/// `FlowingFluid.getOwnHeight`: sources and falling fluid are eight ninths, flowing level `L` is `(8 - L)` ninths.
+/// @derived net/minecraft/world/level/material/FlowingFluid.getOwnHeight
+priv fn fluid_own_height(st: u16) -> f32 {
+    let level = fluid_level(st)
+    if level == 0u16 || level >= 8u16 { return SOURCE_HEIGHT }
+    (8u16 - level).to_f32() / 9.0f32
+}
+
+/// `LiquidBlockRenderer.getHeight`: full under the same fluid, else the fluid's own height; an open
+/// neighbour counts as empty and a solid or unloaded one (-1) does not count.
+/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.getHeight
+priv fn fluid_height_at(job: SectionMeshJob, lava: bool, x: i64, y: i64, z: i64) -> f32 {
+    if !section_job_loaded(job, x, z) { return -1.0f32 }
+    let st = section_job_get_state(job, x, y, z)
+    if is_same_fluid(lava, st) {
+        if is_same_fluid(lava, section_job_get_state(job, x, y + 1, z)) { return 1.0f32 }
+        return fluid_own_height(st)
+    }
+    if is_solid_to_fluid(st) { -1.0f32 } else { 0.0f32 }
+}
+
+priv fn fluid_weight(h: f32) -> (f32, f32) {
+    if h >= 0.8f32 { (h * 10.0f32, 10.0f32) } else if h >= 0.0f32 { (h, 1.0f32) } else { (0.0f32, 0.0f32) }
+}
+
+/// `LiquidBlockRenderer.calculateAverageHeight`: one corner from this cell, its two sides and the diagonal.
+/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.calculateAverageHeight
+priv fn fluid_corner_height(own: f32, a: f32, b: f32, diagonal: f32) -> f32 {
+    if a >= 1.0f32 || b >= 1.0f32 { return 1.0f32 }
+    let sum = 0.0f32
+    let weight = 0.0f32
+    if a > 0.0f32 || b > 0.0f32 {
+        if diagonal >= 1.0f32 { return 1.0f32 }
+        let (s, w) = fluid_weight(diagonal)
+        sum += s; weight += w
+    }
+    let (s0, w0) = fluid_weight(own)
+    let (s1, w1) = fluid_weight(a)
+    let (s2, w2) = fluid_weight(b)
+    (sum + s0 + s1 + s2) / (weight + w0 + w1 + w2)
+}
+
+/// Corner heights (north-west, north-east, south-west, south-east) of the fluid surface in one cell.
+priv fn fluid_corners(job: SectionMeshJob, st: u16, x: i64, y: i64, z: i64) -> (f32, f32, f32, f32) {
+    let lava = is_lava_fluid(st)
+    if is_same_fluid(lava, section_job_get_state(job, x, y + 1, z)) { return (1.0f32, 1.0f32, 1.0f32, 1.0f32) }
+    let own = fluid_own_height(st)
+    let n = fluid_height_at(job, lava, x, y, z - 1)
+    let s = fluid_height_at(job, lava, x, y, z + 1)
+    let w = fluid_height_at(job, lava, x - 1, y, z)
+    let e = fluid_height_at(job, lava, x + 1, y, z)
+    (
+        fluid_corner_height(own, n, w, fluid_height_at(job, lava, x - 1, y, z - 1)),
+        fluid_corner_height(own, n, e, fluid_height_at(job, lava, x + 1, y, z - 1)),
+        fluid_corner_height(own, s, w, fluid_height_at(job, lava, x - 1, y, z + 1)),
+        fluid_corner_height(own, s, e, fluid_height_at(job, lava, x + 1, y, z + 1)),
+    )
+}
+
+/// `FlowingFluid.getFlow`, the horizontal part: which way the surface runs, or `(0, 0)` when it stands.
+/// @derived net/minecraft/world/level/material/FlowingFluid.getFlow
+priv fn fluid_flow(job: SectionMeshJob, st: u16, x: i64, y: i64, z: i64) -> (f32, f32) {
+    let lava = is_lava_fluid(st)
+    let own = fluid_own_height(st)
+    let fx = 0.0f32
+    let fz = 0.0f32
+    for dir in 2u32..6u32 {
+        let (dx, _, dz) = neighbor_offset_for_dir(dir)
+        let nb = section_job_get_state(job, x + dx, y, z + dz)
+        if holds_fluid(nb) && !is_same_fluid(lava, nb) { continue }
+        let drop = 0.0f32
+        if is_same_fluid(lava, nb) {
+            drop = own - fluid_own_height(nb)
+        } else if !blocks_fluid_motion(nb) {
+            let below = section_job_get_state(job, x + dx, y - 1, z + dz)
+            if is_same_fluid(lava, below) { drop = own - (fluid_own_height(below) - SOURCE_HEIGHT) }
+        }
+        fx += dx.to_f32() * drop
+        fz += dz.to_f32() * drop
+    }
+    (fx, fz)
+}
+
+/// `LiquidBlockRenderer.shouldRenderBackwardUpFace`: the surface also shows from below when anything
+/// around the cell above is neither this fluid nor a solid block.
+/// @derived net/minecraft/world/level/material/FluidState.shouldRenderBackwardUpFace
+priv fn surface_seen_from_below(job: SectionMeshJob, lava: bool, x: i64, y: i64, z: i64) -> bool {
+    for dx in -1i64..2i64 {
+        for dz in -1i64..2i64 {
+            let st = section_job_get_state(job, x + dx, y + 1, z + dz)
+            if !is_same_fluid(lava, st) && !hides_water_surface(st) { return true }
+        }
+    }
+    false
+}
+
+/// `LevelRenderer.getLightColor`: block light is at least what the block standing there gives off.
+priv fn lit_at(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u8, u8) {
+    let (sky, blk) = section_job_get_light(job, x, y, z)
+    let emission = state_light_emission(section_job_get_state(job, x, y, z))
+    (sky, if emission > blk { emission } else { blk })
+}
+
+/// `LiquidBlockRenderer.getLightColor`: the brighter of the cell and the one above it.
+/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.getLightColor
+priv fn fluid_light(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u8, u8) {
+    let (s0, b0) = lit_at(job, x, y, z)
+    let (s1, b1) = lit_at(job, x, y + 1, z)
+    (if s0 > s1 { s0 } else { s1 }, if b0 > b1 { b0 } else { b1 })
+}
+
+/// A level face that may merge with its neighbours: a still surface or a bottom.
+@derive(Copy, Eq)
+priv struct FluidFlat {
+    filled: bool
+    both_sides: bool
+    pass: u8
+    tile: u32
+    tint: u32
+    sky8: u8
+    blk8: u8
+}
+
+priv fn no_flat() -> FluidFlat {
+    FluidFlat { filled: false, both_sides: false, pass: 0u8, tile: 0u32, tint: 0u32, sky8: 0u8, blk8: 0u8 }
+}
+
+/// Repeats the last quad wound the other way, each corner keeping its own texture and light.
+priv fn push_reversed(mut verts: Vec<Vertex>, mut inds: Vec<u32>) {
+    let from = verts.len() - 4u64
+    let base: u32 = verts.len().to_u32()
+    let order: [u64; 4] = [1u64, 0u64, 3u64, 2u64]
+    for k in 0u64..4u64 {
+        let v = verts[from + order[k]]
+        verts.push(v)
+    }
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+}
+
+priv fn push_fluid_quad(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>,
+    p: [(f32, f32, f32); 4], uv: [(f32, f32); 4],
+    tile: u32, face_dir: u32, pass: u8, both_sides: bool, tint: u32, s8: u8, b8: u8,
+) {
+    push_lit_quad_uv4_ao(
+        mut verts, mut inds, p[0u64], p[1u64], p[2u64], p[3u64], uv[0u64], uv[1u64], uv[2u64], uv[3u64],
+        tile, face_dir, pass, true,
+        (tint & 255u32).to_u8(), ((tint >> 8u32) & 255u32).to_u8(), ((tint >> 16u32) & 255u32).to_u8(),
+        1.0f32, 1.0f32, 1.0f32, 1.0f32, s8, s8, s8, s8, b8, b8, b8, b8,
+    )
+    if both_sides { push_reversed(mut verts, mut inds) }
+}
+
+/// One cell's sloped and upright faces; its still surface and its bottom are returned for merging.
+/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.tesselate
+priv fn emit_fluid_cell(
+    job: SectionMeshJob, reg: BakedRegistry, st: u16, bx: i64, by: i64, bz: i64,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>,
+) -> (FluidFlat, u64) {
+    let lava = is_lava_fluid(st)
+    let still = reg.model_for_state(if lava { 96u16 } else { 80u16 })
+    let flowing = reg.model_for_state(if lava { 97u16 } else { 81u16 })
+    let pass = still.render_pass
+    let above = section_job_get_state(job, bx, by + 1, bz)
+    let show_up = !is_same_fluid(lava, above)
+
+    // Which faces show: not against the same fluid, the holder's own full face, or a neighbour covering it.
+    let shown: [bool; 6] = [false; 6]
+    let below = section_job_get_state(job, bx, by - 1, bz)
+    shown[1u64] = !is_same_fluid(lava, below) && !covers_from_above(st) && !covers_from_below(below)
+    let corners = fluid_corners(job, st, bx, by, bz)
+    let (nw, ne, sw, se) = corners
+    let brim = nw >= 1.0f32 && ne >= 1.0f32 && sw >= 1.0f32 && se >= 1.0f32
+    shown[0u64] = show_up && !(brim && covers_from_above(above))
+    // Each side's two top heights, left then right as seen from outside: north, south, west, east.
+    let heights: [(f32, f32); 6] = [(0.0f32, 0.0f32), (0.0f32, 0.0f32), (ne, se), (sw, nw), (se, sw), (nw, ne)]
+    for dir in 2u32..6u32 {
+        let (dx, _, dz) = neighbor_offset_for_dir(dir)
+        let nb = section_job_get_state(job, bx + dx, by, bz + dz)
+        if is_same_fluid(lava, nb) || !section_job_loaded(job, bx + dx, bz + dz) { continue }
+        // Sides in `fluid_facts` order: east, west, south, north.
+        let side = dir - 2u32
+        if covered_height(st, side ^ 1u32) >= 1.0f32 { continue }
+        let (a, b) = heights[dir.to_u64()]
+        let tallest = if a > b { a } else { b }
+        shown[dir.to_u64()] = covered_height(nb, side) < tallest
+    }
+    if !(shown[0u64] || shown[1u64] || shown[2u64] || shown[3u64] || shown[4u64] || shown[5u64]) { return (no_flat(), 0u64) }
+
+    let (sky, blk) = fluid_light(job, bx, by, bz)
+    if job.cull_buried_dark_caves && (job.key.sy * 16 + by.to_i32()) < 54 && sky == 0u8 && blk == 0u8 { return (no_flat(), 0u64) }
+    let s8 = vanilla_light_to_u8(sky.to_f32())
+    let b8 = vanilla_light_to_u8(blk.to_f32())
+    let (tr, tg, tb) = section_job_tint(job, reg, bx, by, bz, still.tint_mode)
+    let tint = pack_rgb_u32(tr, tg, tb)
+
+    let x0 = (job.key.cx * 16 + bx.to_i32()).to_f32(); let x1 = x0 + 1.0f32
+    let y0 = (job.key.sy * 16 + by.to_i32()).to_f32()
+    let z0 = (job.key.cz * 16 + bz.to_i32()).to_f32(); let z1 = z0 + 1.0f32
+    let inset = 0.001f32
+    let floor = if shown[1u64] { y0 + inset } else { y0 }
+
+    let top = no_flat()
+    if shown[0u64] {
+        let (fx, fz) = fluid_flow(job, st, bx, by, bz)
+        let both = surface_seen_from_below(job, lava, bx, by, bz)
+        let calm = fx == 0.0f32 && fz == 0.0f32
+        let level = (nw - SOURCE_HEIGHT).abs() < 0.0001f32 && (ne - SOURCE_HEIGHT).abs() < 0.0001f32
+            && (sw - SOURCE_HEIGHT).abs() < 0.0001f32 && (se - SOURCE_HEIGHT).abs() < 0.0001f32
+        if calm && level {
+            top = FluidFlat { filled: true, both_sides: both, pass, tile: still.tile_up, tint, sky8: s8, blk8: b8 }
+        } else {
+            let uv: [(f32, f32); 4] = [(0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32)]
+            let tile = still.tile_up
+            if !calm {
+                // The flow sprite turned to face downstream, a half-size square around its middle.
+                let angle = std.f32.atan2(fz, fx) - 1.5707964f32
+                let s = std.f32.sin(angle) * 0.25f32
+                let c = std.f32.cos(angle) * 0.25f32
+                uv = [(0.5f32 - c - s, 0.5f32 - c + s), (0.5f32 - c + s, 0.5f32 + c + s), (0.5f32 + c + s, 0.5f32 + c - s), (0.5f32 + c - s, 0.5f32 - c - s)]
+                tile = flowing.tile_up
+            }
+            let p: [(f32, f32, f32); 4] = [(x0, y0 + nw - inset, z0), (x0, y0 + sw - inset, z1), (x1, y0 + se - inset, z1), (x1, y0 + ne - inset, z0)]
+            push_fluid_quad(mut verts, mut inds, p, uv, tile, 0u32, pass, both, tint, s8, b8)
+        }
+    }
+
+    if shown[1u64] {
+        let (bsky, bblk) = fluid_light(job, bx, by - 1, bz)
+        let p: [(f32, f32, f32); 4] = [(x0, floor, z1), (x0, floor, z0), (x1, floor, z0), (x1, floor, z1)]
+        let uv: [(f32, f32); 4] = [(0.0f32, 1.0f32), (0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32)]
+        push_fluid_quad(mut verts, mut inds, p, uv, still.tile_down, 1u32, pass, false, tint, vanilla_light_to_u8(bsky.to_f32()), vanilla_light_to_u8(bblk.to_f32()))
+    }
+
+    for dir in 2u32..6u32 {
+        if !shown[dir.to_u64()] { continue }
+        let (a, b) = heights[dir.to_u64()]
+        // Left and right top corners as seen from outside.
+        let (lx, lz, rx, rz, lh, rh) = if dir == 5u32 { (x0, z0 + inset, x1, z0 + inset, a, b) }
+            else if dir == 4u32 { (x1, z1 - inset, x0, z1 - inset, a, b) }
+            else if dir == 3u32 { (x0 + inset, z1, x0 + inset, z0, a, b) }
+            else { (x1 - inset, z0, x1 - inset, z1, a, b) }
+        let (dx, _, dz) = neighbor_offset_for_dir(dir)
+        let glassy = !lava && shows_water_overlay(section_job_get_state(job, bx + dx, by, bz + dz))
+        let tile = if glassy { flowing.overlay_side_tile } else { flowing.tile_up }
+        // The flow sprite's top left quarter, cropped to the surface; the overlay sprite is used likewise.
+        let p: [(f32, f32, f32); 4] = [(lx, y0 + lh, lz), (rx, y0 + rh, rz), (rx, floor, rz), (lx, floor, lz)]
+        let uv: [(f32, f32); 4] = [(0.0f32, (1.0f32 - lh) * 0.5f32), (0.5f32, (1.0f32 - rh) * 0.5f32), (0.5f32, 0.5f32), (0.0f32, 0.5f32)]
+        push_fluid_quad(mut verts, mut inds, p, uv, tile, dir, pass, !glassy, tint, s8, b8)
+    }
+    let faces: u64 = 0u64
+    for dir in 0u64..6u64 { if shown[dir] { faces += 1u64 } }
+    (top, faces)
+}
+
+/// Every fluid face of the section: lava into the opaque buffers, water into the translucent ones.
+/// Returns (faces exposed, quads drawn) for each.
+priv fn mesh_section_fluids(
+    job: SectionMeshJob, reg: BakedRegistry,
+    mut op_verts: Vec<Vertex>, mut op_inds: Vec<u32>, mut tr_verts: Vec<Vertex>, mut tr_inds: Vec<u32>,
+) -> (u64, u64, u64, u64) {
+    let op_start = op_verts.len() / 4u64
+    let tr_start = tr_verts.len() / 4u64
+    let op_raw: u64 = 0u64
+    let tr_raw: u64 = 0u64
+    let tops: Vec<FluidFlat> = Vec.filled<FluidFlat>(256u64, no_flat())
+    for by in 0i64..16i64 {
+        for bz in 0i64..16i64 {
+            for bx in 0i64..16i64 {
+                let st = section_job_get_state(job, bx, by, bz)
+                if is_air_state(st) || !(is_lava_fluid(st) || holds_water(st)) { continue }
+                let (top, faces) = if is_lava_fluid(st) {
+                    emit_fluid_cell(job, reg, st, bx, by, bz, mut op_verts, mut op_inds)
+                } else {
+                    emit_fluid_cell(job, reg, st, bx, by, bz, mut tr_verts, mut tr_inds)
+                }
+                if is_lava_fluid(st) { op_raw += faces } else { tr_raw += faces }
+                tops[(bz * 16 + bx).to_u64()] = top
+            }
+        }
+        let y = (job.key.sy * 16 + by.to_i32()).to_f32() + SOURCE_HEIGHT - 0.001f32
+        merge_surfaces(job, mut tops.items.slice_mut(0u64, 256u64), y, mut op_verts, mut op_inds, mut tr_verts, mut tr_inds)
+    }
+    (op_raw, op_verts.len() / 4u64 - op_start, tr_raw, tr_verts.len() / 4u64 - tr_start)
+}
+
+/// Draws one layer's still surfaces as rectangles and clears the layer.
+priv fn merge_surfaces(
+    job: SectionMeshJob, mut flats: [FluidFlat], y: f32,
+    mut op_verts: Vec<Vertex>, mut op_inds: Vec<u32>, mut tr_verts: Vec<Vertex>, mut tr_inds: Vec<u32>,
+) {
+    for bz in 0i64..16i64 {
+        for bx in 0i64..16i64 {
+            let cell = flats[(bz * 16 + bx).to_u64()]
+            if !cell.filled { continue }
+            let w: i64 = 1
+            while bx + w < 16 && flats[(bz * 16 + bx + w).to_u64()] == cell { w += 1 }
+            let h: i64 = 1
+            while bz + h < 16 {
+                let du: i64 = 0
+                while du < w && flats[((bz + h) * 16 + bx + du).to_u64()] == cell { du += 1 }
+                if du < w { break }
+                h += 1
+            }
+            for dv in 0i64..h {
+                for du in 0i64..w { flats[((bz + dv) * 16 + bx + du).to_u64()] = no_flat() }
+            }
+            if cell.pass == PASS_OPAQUE {
+                emit_surface(mut op_verts, mut op_inds, job, cell, bx, y, bz, w, h)
+            } else {
+                emit_surface(mut tr_verts, mut tr_inds, job, cell, bx, y, bz, w, h)
+            }
+        }
+    }
+}
+
+priv fn emit_surface(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>,
+    job: SectionMeshJob, cell: FluidFlat, bx: i64, y: f32, bz: i64, w: i64, h: i64,
+) {
+    let x0 = (job.key.cx * 16 + bx.to_i32()).to_f32(); let x1 = x0 + w.to_f32()
+    let z0 = (job.key.cz * 16 + bz.to_i32()).to_f32(); let z1 = z0 + h.to_f32()
+    // A single face samples directly; a merged one repeats its tile.
+    let direct = w == 1 && h == 1
+    push_lit_quad(
+        mut verts, mut inds,
+        (x0, y, z0), (x0, y, z1), (x1, y, z1), (x1, y, z0),
+        0.0f32, 0.0f32, w.to_f32(), h.to_f32(), cell.tile, 0u32, cell.pass, direct, true,
+        (cell.tint & 255u32).to_u8(), ((cell.tint >> 8u32) & 255u32).to_u8(), ((cell.tint >> 16u32) & 255u32).to_u8(),
+        3u8, 3u8, 3u8, 3u8, cell.sky8, cell.sky8, cell.sky8, cell.sky8, cell.blk8, cell.blk8, cell.blk8, cell.blk8,
+    )
+    if cell.both_sides { push_reversed(mut verts, mut inds) }
+}

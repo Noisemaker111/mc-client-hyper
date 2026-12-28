@@ -513,19 +513,47 @@ priv fn push_item_quad(
     mut indices: Vec<u32>,
     p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32), p3: (f32, f32, f32),
     u0: f32, v0: f32, u1: f32, v1: f32,
-    tile_id: u32, face_dir: u32, sky8: u8, blk8: u8,
+    tile_id: u32, face_dir: u32, tint: u32, sky8: u8, blk8: u8,
 ) {
-    let s = vanilla_entity_mix_light(p0, p1, p2)
-    push_lit_quad(mut vertices, mut indices, p0, p1, p2, p3, u0, v0, u1, v1, tile_id, face_dir, PASS_CUTOUT, true, false, s, s, s, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    let s = vanilla_entity_mix_light(p0, p1, p2).to_u32()
+    let r = (s * (tint & 255u32) / 255u32).to_u8()
+    let g = (s * ((tint >> 8u32) & 255u32) / 255u32).to_u8()
+    let b = (s * ((tint >> 16u32) & 255u32) / 255u32).to_u8()
+    push_lit_quad(mut vertices, mut indices, p0, p1, p2, p3, u0, v0, u1, v1, tile_id, face_dir, PASS_CUTOUT, true, false, r, g, b, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
 }
 
-/// A flat item's model: its picture front and back, and a one-pixel-deep wall for every row and column with an
-/// edge in it, reaching from the first such pixel to the last. Vanilla turns the left walls to face right and the
-/// right ones left, so each is seen across the item from the other side.
-/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.processFrames & createSideElements & getSpans
+/// A flat item's model, one shape for each of its textures.
+/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.generateBlockModel
 pub fn emit_item_model_generator_mesh(
     pose: Pose4,
     tile_id: u32,
+    sky8: u8,
+    blk8: u8,
+    reg: BakedRegistry,
+    mut vertices: Vec<Vertex>,
+    mut indices: Vec<u32>,
+) -> u64 {
+    let .Some(layers) = reg.tile_layers.get_view(tile_id) else {
+        return emit_item_layer(pose, tile_id, 0x00ff_ffffu32, sky8, blk8, reg, mut vertices, mut indices)
+    }
+    let quads: u64 = 0u64
+    // Vanilla draws a later layer over an earlier one in the same place; here the first one drawn stays.
+    let i = layers.len()
+    while i > 0u64 {
+        i -= 1u64
+        quads += emit_item_layer(pose, layers[i].0, layers[i].1, sky8, blk8, reg, mut vertices, mut indices)
+    }
+    quads
+}
+
+/// One texture of a flat item: its picture front and back, and a one-pixel-deep wall for every row and column with an
+/// edge in it, reaching from the first such pixel to the last. Vanilla turns the left walls to face right and the
+/// right ones left, so each is seen across the item from the other side.
+/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.processFrames & createSideElements & getSpans
+priv fn emit_item_layer(
+    pose: Pose4,
+    tile_id: u32,
+    tint: u32,
     sky8: u8,
     blk8: u8,
     reg: BakedRegistry,
@@ -539,13 +567,13 @@ pub fn emit_item_model_generator_mesh(
         mut vertices, mut indices,
         pose.transform_pt(0.0f32, 1.0f32, far), pose.transform_pt(0.0f32, 0.0f32, far),
         pose.transform_pt(1.0f32, 0.0f32, far), pose.transform_pt(1.0f32, 1.0f32, far),
-        0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, sky8, blk8,
+        0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, tint, sky8, blk8,
     )
     push_item_quad(
         mut vertices, mut indices,
         pose.transform_pt(1.0f32, 1.0f32, near), pose.transform_pt(1.0f32, 0.0f32, near),
         pose.transform_pt(0.0f32, 0.0f32, near), pose.transform_pt(0.0f32, 1.0f32, near),
-        1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, sky8, blk8,
+        1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, tint, sky8, blk8,
     )
     if !reg.has_tile_mask(tile_id) { return quads }
     let step: f32 = 1.0f32 / 16.0f32
@@ -589,7 +617,7 @@ pub fn emit_item_model_generator_mesh(
                 mut vertices, mut indices,
                 pose.transform_pt(a.0, a.1, a.2), pose.transform_pt(b.0, b.1, b.2),
                 pose.transform_pt(c.0, c.1, c.2), pose.transform_pt(d.0, d.1, d.2),
-                lo.0, lo.1, hi.0, hi.1, tile_id, side.to_u32(), sky8, blk8,
+                lo.0, lo.1, hi.0, hi.1, tile_id, side.to_u32(), tint, sky8, blk8,
             )
             quads += 1u64
         }

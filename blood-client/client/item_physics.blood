@@ -39,14 +39,6 @@ priv fn floor_block(v: f64) -> i32 {
     std.f64.floor(v).to_i64().to_i32()
 }
 
-priv fn is_lava_filled_state(st: u16) -> bool {
-    st >= 96u16 && st <= 111u16
-}
-
-priv fn holds_fluid(st: u16, lava: bool) -> bool {
-    if lava { is_lava_filled_state(st) } else { is_water_filled_state(st) }
-}
-
 /// The solid boxes of the block at a place, in world coordinates.
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getCollisionShape
 priv fn push_solid_boxes(mut out: Vec<SolidBox>, world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: i32) {
@@ -132,7 +124,7 @@ priv fn collide_item(world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: f
 
 /// Which way the fluid in a block runs, as a unit vector: toward lower neighbours, and down a fall.
 /// @derived net/minecraft/world/level/material/FlowingFluid.getFlow
-priv fn fluid_flow(world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: i32, lava: bool) -> (f64, f64, f64) {
+priv fn stream_at(world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: i32, lava: bool) -> (f64, f64, f64) {
     let own_st = world.get_block(bx, by, bz)
     let own = fluid_own_height(own_st).to_f64()
     let fx: f64 = 0.0
@@ -142,11 +134,11 @@ priv fn fluid_flow(world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: 
         let (dx, dz) = around[i]
         let st = world.get_block(bx + dx, by, bz + dz)
         let drop: f64 = 0.0
-        if holds_fluid(st, lava) {
+        if is_same_fluid(lava, st) {
             drop = own - fluid_own_height(st).to_f64()
-        } else if !holds_fluid(st, !lava) && !reg.is_solid_collider(st) {
+        } else if !is_same_fluid(!lava, st) && !reg.is_solid_collider(st) {
             let under = world.get_block(bx + dx, by - 1, bz + dz)
-            if holds_fluid(under, lava) { drop = own - (fluid_own_height(under).to_f64() - 0.8888889) }
+            if is_same_fluid(lava, under) { drop = own - (fluid_own_height(under).to_f64() - 0.8888889) }
         }
         fx += dx.to_f64() * drop
         fz += dz.to_f64() * drop
@@ -184,12 +176,12 @@ priv fn push_by_fluid(world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: 
         for by in floor_block(bottom)..=floor_block(y + ITEM_SIZE - 0.001) {
             for bz in floor_block(z - ITEM_HALF + 0.001)..=floor_block(z + ITEM_HALF - 0.001) {
                 let st = world.get_block(bx, by, bz)
-                if !holds_fluid(st, lava) { continue }
-                let full = holds_fluid(world.get_block(bx, by + 1, bz), lava)
+                if !is_same_fluid(lava, st) { continue }
+                let full = is_same_fluid(lava, world.get_block(bx, by + 1, bz))
                 let top = by.to_f64() + (if full { 1.0 } else { fluid_own_height(st).to_f64() })
                 if top < bottom { continue }
                 if top - bottom > deep { deep = top - bottom }
-                let f = fluid_flow(world, reg, bx, by, bz, lava)
+                let f = stream_at(world, reg, bx, by, bz, lava)
                 let share = if deep < 0.4 { deep } else { 1.0 }
                 px += f.0 * share; py += f.1 * share; pz += f.2 * share
                 wet += 1.0
