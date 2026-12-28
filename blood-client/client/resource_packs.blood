@@ -1,0 +1,175 @@
+/// Resource packs: the zips the player picked laid over the game's own jar, so that everything read from the jar
+/// (textures, models, block states, fonts, words, pictures of screens) reads the pack's file where it has one.
+/// Language files join key by key; any other file replaces the one under it.
+/// @derived net/minecraft/server/packs/resources/MultiPackResourceManager & net/minecraft/client/resources/language/ClientLanguage.loadFrom & net/minecraft/client/Options.loadSelectedResourcePacks
+namespace voxel_client
+
+priv fn is_words(path: str) -> bool { path.contains("/lang/") && path.ends_with(".json") }
+
+/// The fields of a JSON object, without its braces; empty for anything else.
+priv fn object_body(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from = 0u64
+    while from < raw.len() && raw[from] != 123u8 { from += 1u64 }
+    let to = raw.len()
+    while to > 0u64 && raw[to - 1u64] != 125u8 { to -= 1u64 }
+    if to == 0u64 || from + 1u64 >= to { return out }
+    let start = from + 1u64
+    let end = to - 1u64
+    while start < end && raw[start] <= 32u8 { start += 1u64 }
+    while end > start && raw[end - 1u64] <= 32u8 { end -= 1u64 }
+    for i in start..end { out.push(raw[i]) }
+    out
+}
+
+/// Two language files as one object, the upper one's words last so that they win.
+priv fn joined_words(under: [u8], over: [u8]) -> Vec<u8> {
+    let a = object_body(under)
+    let b = object_body(over)
+    let out: Vec<u8> = [123u8]
+    for i in 0u64..a.len() { out.push(a[i]) }
+    if a.len() > 0u64 && b.len() > 0u64 { out.push(44u8); out.push(10u8) }
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out.push(125u8)
+    out
+}
+
+/// `base` with `packs` over it, lowest first, as one zip. A pack that cannot be read is left out.
+pub fn stacked_packs(base: [u8], packs: [Vec<u8>]) -> Option<Vec<u8>> {
+    let opts = jar_zip_options()
+    let .Ok(whole) = try zip.Archive.from_bytes_with(base, opts) else { return .None }
+    for p in 0u64..packs.len() {
+        let .Ok(pack) = try zip.Archive.from_bytes_with(packs[p].view_of(), opts) else { continue }
+        // Vanilla does not list a pack without one.
+        if (try pack.bytes("pack.mcmeta", opts)) is .Err(_) { continue }
+        let count = pack.entries().len()
+        for i in 0u64..count {
+            let path = pack.entries()[i].path.clone()
+            if !path.starts_with("assets/") || path.ends_with("/") { continue }
+            let .Ok(plain) = try pack.bytes_at(i, opts) else { continue }
+            let text = plain
+            if is_words(path) && (try whole.bytes(path, opts)) is .Ok(under) { text = joined_words(under.view_of(), text.view_of()) }
+            let _ = try whole.put(path, text.view_of(), .Stored)
+        }
+    }
+    .Some(whole.to_bytes())
+}
+
+/// The pack files `options.txt` has picked, lowest first: `resourcePacks:["vanilla","file/a.zip"]`.
+pub fn picked_packs(lines: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = setting_value(lines, "resourcePacks") else { return out }
+    let parts = list.split("\"")
+    for i in 0u64..parts.len() {
+        if i % 2u64 == 1u64 && (try parts[i].strip_prefix("file/")) is .Ok(name) && !name.contains("..") { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The jar to load from: `assets_path` itself, or a copy with the picked packs of `folder/resourcepacks` over it.
+pub fn assets_with_packs(assets_path: str, folder: str) -> str needs { std.sys.Fs } {
+    let names = picked_packs(settings_kept_in(folder).view_of())
+    let packs: Vec<Vec<u8>> = []
+    for i in 0u64..names.len() {
+        if (try std.sys.Fs.read("${folder}/resourcepacks/${names[i]}")) is .Ok(raw) { packs.push(raw) }
+    }
+    if packs.len() == 0u64 { return assets_path.clone() }
+    let .Ok(base) = try std.sys.Fs.read(assets_path) else { return assets_path.clone() }
+    let .Some(whole) = stacked_packs(base.view_of(), packs.view_of()) else { return assets_path.clone() }
+    let stacked = "${folder}/stacked.jar"
+    try {
+        std.sys.Fs.write(stacked, whole.view_of())?
+        stacked.clone()
+    } catch { _ => assets_path.clone() }
+}
+
+/// A language file's keys and words, in the order written; a later line of the same key is the one that counts.
+/// @derived net/minecraft/locale/Language.loadFromJson
+pub fn words_of(raw: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let _ = try read_words(raw, mut out)
+    out
+}
+
+priv fn read_words(raw: [u8], mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    while c.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        out.push((key, strings_only(field.value.as_str()?)))
+    }
+}
+
+/// The folders of `assets/minecraft` this client reads anything from.
+priv fn is_read(kind: str) -> bool {
+    match kind {
+        "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "sounds" => true,
+        "textures/block" | "textures/colormap" | "textures/entity" | "textures/environment" | "textures/font" | "textures/gui" => true,
+        "textures/item" | "textures/map" | "textures/misc" | "textures/mob_effect" | "textures/models" | "textures/painting" | "textures/particle" => true,
+        _ => false,
+    }
+}
+
+/// Everything of one kind the client holds with `packs` picked, lowest first (the game's jar is the lowest): the
+/// English words as key and words, any other file as its path, size and SHA-1.
+pub fn pack_loads(packs: Vec<Vec<u8>>, kind: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if packs.len() == 0u64 || !is_read(kind) { return out }
+    let over: Vec<Vec<u8>> = []
+    for i in 1u64..packs.len() { over.push(packs[i].clone()) }
+    let .Some(whole) = stacked_packs(packs[0u64].view_of(), over.view_of()) else { return out }
+    let opts = jar_zip_options()
+    let .Ok(archive) = try zip.Archive.from_bytes_with(whole.view_of(), opts) else { return out }
+    let under = "assets/minecraft/${kind}/"
+    let count = archive.entries().len()
+    for i in 0u64..count {
+        let path = archive.entries()[i].path.clone()
+        if !path.starts_with(under) || path.ends_with("/") || (kind == "lang" && path != "assets/minecraft/lang/en_us.json") { continue }
+        let .Ok(plain) = try archive.bytes_at(i, opts) else { continue }
+        if kind == "lang" {
+            let words = words_of(plain.view_of())
+            for w in 0u64..words.len() { out.push((words[w].0.clone(), words[w].1.clone())) }
+            continue
+        }
+        let sum = std.crypto.sha1(plain.view_of())
+        let said = "${plain.len()} "
+        for b in 0u64..20u64 { push_hex_byte(mut said, sum[b]) }
+        out.push((path["assets/minecraft/".len()..path.len()].clone(), said))
+    }
+    out
+}
+
+priv fn push_hex_byte(mut s: str, b: u8) {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4u8).to_u64()
+    let lo = (b & 15u8).to_u64()
+    s.push(digits[hi..hi + 1u64])
+    s.push(digits[lo..lo + 1u64])
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Number formats become string ones, keeping their argument's place: `%1$.2f` reads as `%1$s`.
+/// @derived net/minecraft/locale/Language.UNSUPPORTED_FORMAT_PATTERN
+priv fn strings_only(said: str) -> str {
+    if !said.contains("%") { return said.clone() }
+    let n = said.len()
+    let out = ""
+    let kept = 0u64
+    let i = 0u64
+    while i < n {
+        if said.byte(i) != 37u8 { i += 1u64; continue }
+        let place = i + 1u64
+        while place < n && is_digit(said.byte(place)) { place += 1u64 }
+        let from = if place < n && place > i + 1u64 && said.byte(place) == 36u8 { place + 1u64 } else { i + 1u64 }
+        let at = from
+        while at < n && (is_digit(said.byte(at)) || said.byte(at) == 46u8) { at += 1u64 }
+        if at < n && (said.byte(at) == 100u8 || said.byte(at) == 102u8) {
+            out.push(said[kept..from])
+            out.push("s")
+            kept = at + 1u64
+        }
+        i = at + 1u64
+    }
+    out.push(said[kept..n])
+    out
+}
