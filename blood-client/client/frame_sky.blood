@@ -17,6 +17,7 @@ pub struct SkyMoment {
     /// A boss bar that thickens the fog, and one that darkens the screen.
     pub boss_fog: bool
     pub boss_darkens: bool
+    pub darkened: f32 = -1.0f32
     /// Ticks the eye has been under water, which it takes 600 of to see clearly there.
     pub water_ticks: i32 = 600i32
     /// The player's age in ticks, which the darkness effect pulses by.
@@ -107,6 +108,9 @@ pub struct EyeClock {
     /// Bolts that have struck and not been heard.
     pub struck: Vec<i32> = []
     flash_ticks: i32 = 0i32
+    pub darkened: f32 = 0.0f32
+    /// `Player.sleepCounter`: up to 100 in bed, and on to 110 after getting out.
+    pub sleep_ticks: i32 = 0i32
     pub flash: f32 = 0.0f32
     water_since_ns: u64 = 0u64
     water_from: u32 = 0u32
@@ -138,6 +142,23 @@ pub fn EyeClock.advance(mut c: EyeClock, now_ns: u64, under_water: bool) {
         c.water_ticks += if under_water { 1i32 } else { -10i32 }
         if c.water_ticks < 0i32 { c.water_ticks = 0i32 } else if c.water_ticks > 600i32 { c.water_ticks = 600i32 }
         c.flicker = (c.flicker + (c.roll() - c.roll()) * c.roll() * c.roll() * 0.1f32) * 0.9f32
+    }
+}
+
+/// A boss's darkness comes over in a second and lifts in four, and the eyes close in five seconds of lying down, through
+/// the ticks `advance` just ran.
+/// @derived net/minecraft/client/renderer/GameRenderer.getDarkenWorldAmount
+/// @derived net/minecraft/client/renderer/GameRenderer.tick
+/// @derived net/minecraft/world/entity/player/Player.tick
+pub fn EyeClock.lie_and_darken(mut c: EyeClock, boss_darkens: bool, sleeping: bool) {
+    for _ in 0u64..c.fresh {
+        c.darkened = unit_f32(c.darkened + if boss_darkens { 0.05f32 } else { -0.0125f32 })
+        if sleeping {
+            if c.sleep_ticks < 100i32 { c.sleep_ticks += 1i32 } else { c.sleep_ticks = 100i32 }
+        } else if c.sleep_ticks > 0i32 {
+            c.sleep_ticks += 1i32
+            if c.sleep_ticks >= 110i32 { c.sleep_ticks = 0i32 }
+        }
     }
 }
 
@@ -200,6 +221,21 @@ pub fn EyeClock.water_colour(mut c: EyeClock, now_ns: u64, biome_kind: u8, under
         c.water_since_ns = now_ns
     }
     .Some(now)
+}
+
+/// How much night vision brightens: all of it, then flashing through its last ten seconds.
+/// @derived net/minecraft/client/renderer/GameRenderer.getNightVisionScale
+pub fn night_vision_scale(effects: MobEffectsState) -> f32 {
+    if !effects.has(MOB_EFFECT_NIGHT_VISION) { return 0.0f32 }
+    let left = effects.duration[MOB_EFFECT_NIGHT_VISION.to_u64()]
+    // No end, or no count of one.
+    if left <= 0 || left > 200 { return 1.0f32 }
+    0.7f32 + std.f32.sin(left.to_f32() * 3.1415927f32 * 0.2f32) * 0.3f32
+}
+
+/// How far a boss has darkened the world: as far as the ticks have brought it, or all the way where none are counted.
+fn darken_amount(m: SkyMoment) -> f32 {
+    if m.darkened >= 0.0f32 { m.darkened } else if m.boss_darkens { 1.0f32 } else { 0.0f32 }
 }
 
 /// A clear noon over the plains, behind the screens that have no world.
@@ -354,10 +390,11 @@ priv fn fog_colour(cam: Camera, m: SkyMoment, eye: EyeIn, sky: math.Vec3, glow: 
     let floor: f32 = if m.dim == DIM_OVERWORLD { -64.0f32 } else { 0.0f32 }
     let lit = unit_f32(if m.effects.has(MOB_EFFECT_BLINDNESS) || m.effects.has(MOB_EFFECT_DARKNESS) { 0.0f32 } else { (cam.position.y - floor) * 0.03125f32 })
     if eye != EyeIn.PowderSnow { c = c.scale(lit * lit) }
-    if m.boss_darkens { c = math.Vec3.new(c.x * 0.7f32, c.y * 0.6f32, c.z * 0.6f32) }
+    let dim = darken_amount(m)
+    if dim > 0.0f32 { c = math.Vec3.new(c.x * (1.0f32 - 0.3f32 * dim), c.y * (1.0f32 - 0.4f32 * dim), c.z * (1.0f32 - 0.4f32 * dim)) }
     let clear = if eye == EyeIn.Water {
         vanilla_water_vision(m.water_ticks)
-    } else if m.effects.has(MOB_EFFECT_NIGHT_VISION) && !m.effects.has(MOB_EFFECT_DARKNESS) { 1.0f32 } else { 0.0f32 }
+    } else if !m.effects.has(MOB_EFFECT_DARKNESS) { night_vision_scale(m.effects) } else { 0.0f32 }
     if c.x == 0.0f32 || c.y == 0.0f32 || c.z == 0.0f32 { return c }
     let most = if c.x > c.y { c.x } else { c.y }
     if c.z > most { most = c.z }
@@ -407,10 +444,10 @@ pub fn frame_sky(cam: Camera, m: SkyMoment) -> FrameSky {
         light: FrameLight {
             sky_darken: sky_darken(m),
             flashing: m.flash > 0.0f32,
-            night_vision: if m.effects.has(MOB_EFFECT_NIGHT_VISION) { 1.0f32 } else { 0.0f32 },
+            night_vision: night_vision_scale(m.effects),
             darkness: if pulse > 0.0f32 { pulse } else { 0.0f32 },
             flicker: m.flicker,
-            boss_darken: if m.boss_darkens { 1.0f32 } else { 0.0f32 },
+            boss_darken: darken_amount(m),
             gamma: if m.gamma > dark { m.gamma - dark } else { 0.0f32 },
         },
         fog_start, fog_end, fog_cylinder,
@@ -442,7 +479,7 @@ pub fn frame_uniforms(cam: Camera, m: SkyMoment, f: FrameSky, anim_time_sec: f32
     push_vec4(mut b, right.x, right.y, right.z, cam.aspect)
     push_vec4(mut b, up.x, up.y, up.z, if f.fog_cylinder { 1.0f32 } else { 0.0f32 })
     let cols = (ATLAS_WIDTH / ATLAS_TILE_PX).to_f32()
-    let rows = (ATLAS_HEIGHT / ATLAS_TILE_PX).to_f32()
+    let rows = ATLAS_HEIGHT.to_f32() / ATLAS_TILE_PX.to_f32()
     push_vec4(mut b, cols, rows, 1.0f32 / cols, 1.0f32 / rows)
     push_mat4_le(mut b, if a.shadow_strength > 0.0f32 { compute_sun_light_vp(compute_shadow_center(cam), f.sun_dir, SHADOW_RADIUS_BLOCKS) } else { math.Mat4.IDENTITY })
     push_vec4(mut b, f.cloud_shift, f.light.flicker, a.shadow_strength, f.light.gamma)

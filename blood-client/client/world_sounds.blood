@@ -78,8 +78,17 @@ priv fn event_sound(kind: i32, data: i32) -> Option<EventSound> {
     .Some(e)
 }
 
+/// The jukebox falls quiet: told so, or its record is taken out.
+/// @derived net/minecraft/client/renderer/LevelRenderer.stopJukeboxSong
+pub fn jukebox_stop(ev: LevelEvent) -> Option<SoundCue> {
+    if ev.kind != 1011 { return .None }
+    .Some(SoundCue { name: "", source: SOUND_RECORDS, x: ev.x.to_f64() + 0.5, y: ev.y.to_f64() + 0.5, z: ev.z.to_f64() + 0.5, stop: true })
+}
+
 /// What a level event sounds like. `ears` is where the listener is, for what is heard the same from anywhere.
-/// @derived net/minecraft/client/renderer/LevelRenderer.levelEvent & net/minecraft/client/renderer/LevelRenderer.globalLevelEvent
+/// @derived net/minecraft/client/renderer/LevelRenderer.levelEvent
+/// @derived net/minecraft/client/renderer/LevelRenderer.globalLevelEvent
+/// @derived net/minecraft/client/renderer/LevelRenderer.playJukeboxSong
 pub fn level_event_cues(ev: LevelEvent, world: VoxelWorld, facts: BlockFacts, ears: (f64, f64, f64), mut dice: JavaRandom, mut cues: Vec<SoundCue>) {
     let kind = ev.kind
     let data = ev.data
@@ -94,6 +103,11 @@ pub fn level_event_cues(ev: LevelEvent, world: VoxelWorld, facts: BlockFacts, ea
         let near = if far > 0.0 { 2.0 / far } else { 0.0 }
         let name = if kind == 1023 { "entity.wither.spawn" } else if kind == 1038 { "block.end_portal.spawn" } else { "entity.ender_dragon.death" }
         cues.push(SoundCue { name, source: SOUND_HOSTILE, x: ears.0 + dx * near, y: ears.1 + dy * near, z: ears.2 + dz * near, volume: if kind == 1028 { 5.0f32 } else { 1.0f32 } })
+    } else if kind == 1010 {
+        // The record carries 64 blocks.
+        if data >= 0 && data.to_u64() < world.jukebox_songs.len() && (try world.jukebox_songs[data.to_u64()].strip_prefix("minecraft:")) is .Ok(song) {
+            cues.push(SoundCue { name: "music_disc.${song}", source: SOUND_RECORDS, x, y, z, volume: 4.0f32 })
+        }
     } else if kind == 1032 {
         cues.push(SoundCue { name: "block.portal.travel", source: SOUND_AMBIENT, volume: 0.25f32, pitch: dice.next_f32() * 0.4f32 + 0.8f32, relative: true })
     } else if kind == 1051 {

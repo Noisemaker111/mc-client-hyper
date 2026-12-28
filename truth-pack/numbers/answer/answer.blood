@@ -1030,6 +1030,65 @@ priv fn answer_pistons(mut q: Question, mut out: std.bytes.Bytes) {
     }
 }
 
+/// What the client is heard to do itself, each case so many times over: a level event (`level_event_cues` and `ParticleEngine.level_event`), a block
+/// standing there (`animate_block` and `tick_block_entity`), placed, dug, walked on or through and fallen on. Every sound is told as it was made.
+priv fn answer_block_sounds(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let cases = q.int()
+    for n in 0..cases {
+        let kind = q.byte(); let number = q.int(); let data = q.int(); let state = q.short().to_u16(); let under = q.short().to_u16(); let tries = q.int()
+        let world = VoxelWorld.new()
+        let _ = world.set_block(8, 65, 8, state)
+        let _ = world.set_block(8, 64, 8, under)
+        let dice = JavaRandom.seeded(n.to_u64() + 1u64)
+        let engine = ParticleEngine.new(n.to_u64() + 1u64)
+        engine.set_eye(8.5, 66.5, 12.5)
+        let cues: Vec<SoundCue> = []
+        for i in 0..tries {
+            if kind == 0u8 {
+                let ev = LevelEvent { kind: number, x: 8, y: 65, z: 8, data }
+                level_event_cues(ev, world, reg.particle_art.facts, (3.5, 70.62, 20.25), mut dice, mut cues)
+                engine.level_event(world, reg, ev)
+            } else if kind == 1u8 {
+                engine.animate_block(world, reg, 8, 65, 8)
+                engine.tick_block_entity(world, reg, 8, 65, 8)
+            } else if kind == 2u8 { block_step_cues(world, 8, 65, 8, (8.5, 66.0, 8.5), mut cues) }
+            else if kind == 3u8 { block_fall_cues(world, (8.5, 66.0, 8.5), mut cues) }
+            else if kind == 4u8 { cues.push(block_place_cue(state, 8, 65, 8)) }
+            else if kind == 5u8 { cues.push(block_dig_cue(state, 8, 65, 8)) }
+            else { block_step_cues(world, 8, 64, 8, (8.5, 65.0, 8.5), mut cues) }
+            if i % 16 == 15 { engine.clear() }
+        }
+        while (try engine.sounds.pop()) is .Ok(cue) { cues.push(move cue) }
+        out.push_u32_le(cues.len().to_u32())
+        for c in cues {
+            write_text(mut out, c.name)
+            out.push_byte(c.source); out.push_byte(if c.relative { 1u8 } else { 0u8 })
+            for v in [c.volume, c.pitch, c.wobble] { out.push_u32_le(v.to_bits()) }
+            for v in [c.x, c.y, c.z] { let b = v.to_bits(); out.push_u32_le((b & 4_294_967_295u64).to_u32()); out.push_u32_le((b >> 32u32).to_u32()) }
+        }
+    }
+}
+
+/// Every sound event played with each asked seed, volume and pitch: `SoundBook.pick` for the file, `voicing` for what the speakers are told.
+priv fn answer_soundevents(mut q: Question, mut out: std.bytes.Bytes, sounds_json: [u8]) {
+    let book = SoundBook { root: "", events: read_sounds_json(sounds_json), hashes: Map.new() }
+    let events = q.short(); let tries = q.short()
+    for _ in 0u32..events {
+        let name = q.text()
+        for _ in 0u32..tries {
+            let hi = q.int().to_u32().to_u64(); let lo = q.int().to_u32().to_u64()
+            let volume = f32.from_bits(q.int().to_u32()); let pitch = f32.from_bits(q.int().to_u32())
+            let dice = JavaRandom.seeded((hi << 32u32) | lo)
+            let .Some(choice) = book.pick(name.clone(), mut dice) else { out.push_byte(0u8); continue }
+            let .Some(v) = voicing(choice, volume, pitch) else { out.push_byte(0u8); continue }
+            out.push_byte(1u8)
+            write_text(mut out, choice.name)
+            out.push_byte(if choice.stream { 1u8 } else { 0u8 })
+            for f in [v.gain, v.speed, v.range] { out.push_u32_le(f.to_bits()) }
+        }
+    }
+}
+
 /// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
 pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
@@ -1065,6 +1124,12 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
         answer_textures(mut q, mut out, raw.view_of())
     } else if args[2u64] == "pistons" {
         answer_pistons(mut q, mut out)
+    } else if args[2u64] == "block-sounds" {
+        answer_block_sounds(mut q, mut out, reg)
+    } else if args[2u64] == "soundevents" {
+        // Beside the questions the scorer puts what is not in the jar.
+        let sounds_json = try { std.sys.Fs.read("${args[3u64]}.sounds.json")? } catch { std.sys.IoError { .. } => return 4u8 }
+        answer_soundevents(mut q, mut out, sounds_json.view_of())
     } else if args[2u64] == "clouds" {
         answer_clouds(mut q, mut out, packer)
     } else {

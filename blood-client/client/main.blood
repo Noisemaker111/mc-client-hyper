@@ -1301,12 +1301,12 @@ priv fn run_interactive_window_client(
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let particles = ParticleGame.new(std.sys.Clock.now()); let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
-    let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now()); let portal = PortalEffect {};
+    let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now()); let portal = PortalEffect {}; let footsteps = Footsteps { last: phys.feet_pos }; let followers = EntitySounds {};
     if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
     let author: str = username.clone()
-    let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
+    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
     let eye_clock = EyeClock {}
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
@@ -1372,9 +1372,10 @@ priv fn run_interactive_window_client(
             }
         }
         if paused && st.lmb_clicked {
-            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone())
+            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of()))
             if shown is .Some(widgets) {
                 let (action, opens) = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
+                focus_press(widgets.view_of(), mut menu_focus, st.cursor_x / 2, st.cursor_y / 2)
                 if action == ACTION_BACK_TO_GAME { paused = false }
                 if action == ACTION_TURN {
                     if is_world_setup_screen(menu_name) || is_block_editor(menu_name) || is_book_screen(menu_name) { menu_turned.push(opens.clone()) }
@@ -1382,6 +1383,9 @@ priv fn run_interactive_window_client(
                     video.press(opens)
                     if video != world.video && !video.keep() { write_line("the video settings could not be kept for next time") }
                     world.set_video(video)
+                    settings_take_video(mut settings, video.lines())
+                    let line = setting_next(settings.view_of(), opens)
+                    if setting_taken(mut settings, video.lines(), line) && !settings_keep_in(own_folder(), [line.clone()]) { write_line("the settings could not be kept for next time") }
                 }
                 if action == ACTION_SLIDE { sliding = opens.clone() }
                 // Done saves the book; signing it saves it too.
@@ -1401,14 +1405,17 @@ priv fn run_interactive_window_client(
             }
         }
         if !paused || !(st.lmb_held || st.lmb_clicked) { sliding = "" }
-        if !sliding.is_empty() && menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video) is .Some(widgets) {
+        if !sliding.is_empty() && menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of())) is .Some(widgets) {
             if slider_at(widgets.view_of(), sliding, st.cursor_x / 2) is .Some(at) {
                 let video = world.video
                 video.slide(sliding, at)
                 if video != world.video {
                     if !video.keep() { write_line("the video settings could not be kept for next time") }
                     world.set_video(video)
+                    settings_take_video(mut settings, video.lines())
                 }
+                let line = setting_slid(sliding, at)
+                if setting_taken(mut settings, video.lines(), line) && !settings_keep_in(own_folder(), [line.clone()]) { write_line("the settings could not be kept for next time") }
             }
         }
         let (next_slot, slot_changed) = step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta)
@@ -1471,6 +1478,13 @@ priv fn run_interactive_window_client(
             let queasy = conn.mob_effects.has(EFFECT_NAUSEA) && (conn.mob_effects.duration[8u64] < 0 || conn.mob_effects.duration[8u64] >= 60)
             let swirl: Vec<SoundCue> = []
             portal.tick(in_portal, queasy, mut sounds.dice, mut swirl)
+            footsteps.tick(world, Footing {
+                feet: phys.feet_pos, on_ground: phys.on_ground, flying: phys.flying, sneaking: phys.sneaking, fell: phys.landed_fall,
+                climbing: aabb_on_climbable(world, phys.feet_pos.x, phys.feet_pos.y, phys.feet_pos.z),
+            }, mut swirl)
+            phys.landed_fall = 0.0f32
+            let ears_under = is_water_state(world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z)))
+            followers.tick(mut world, Rider { vehicle: conn.combat.riding_vehicle_eid, underwater: ears_under }, mut swirl)
             while (try swirl.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         }
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
@@ -1692,7 +1706,7 @@ priv fn run_interactive_window_client(
         }
         let (pr, pu) = (cam.right(), cam.up())
         let heard: Vec<SoundCue> = []
-        for i in 0u64..world.level_events.len() { level_event_cues(world.level_events[i], world, assets.registry.particle_art.facts, (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()), mut sounds.dice, mut heard) }
+        for i in 0u64..world.level_events.len() { if jukebox_stop(world.level_events[i]) is .Some(quiet) { heard.push(move quiet) }; level_event_cues(world.level_events[i], world, assets.registry.particle_art.facts, (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()), mut sounds.dice, mut heard) }
         while (try heard.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         let part_count = particles.frame(mut world, assets.registry, who, dt, (pr.x, pr.y, pr.z), (pu.x, pu.y, pu.z), mut part_bytes)
         let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_count)
@@ -1733,14 +1747,18 @@ priv fn run_interactive_window_client(
         // A screen takes the cursor from the world, and a sign the keys as well.
         let wanted: i32 = if conn.sign_edit.is_some() || draft.open || (conn.container.kind == CONTAINER_CREATIVE && conn.container.creative.tab == 6u64) || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
         if wanted != window_mode { window_mode = wanted; set_win32_mode(wanted) }
+        // A screen newly shown has nothing focused.
+        if !paused || menu_name != focused_screen { menu_focus = UiFocus {}; focused_screen = menu_name.clone() }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
         if paused {
-            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone())
+            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of()))
             if shown is .Some(widgets) {
+                focus_show(mut widgets, menu_focus)
                 draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry)
             }
         }
         // Nausea warps the view instead of showing the portal.
+        hud.sleep_ticks = eye_clock.sleep_ticks
         hud.portal_intensity = if conn.mob_effects.has(EFFECT_NAUSEA) { 0.0f32 } else { portal.intensity }
         upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
 
@@ -1758,6 +1776,7 @@ priv fn run_interactive_window_client(
             if world.entities.get_view(id) is .Some(e) && e.entity_type == ENTITY_TYPE_LIGHTNING_BOLT { bolts.push(id) }
         }
         eye_clock.see_lightning(now, bolts.view_of())
+        eye_clock.lie_and_darken(conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, world.self_sleeping)
         while (try eye_clock.struck.pop()) is .Ok(id) {
             let .Some(e) = world.entities.get_view(id) else { continue }
             let (x, y, z) = (e.x, e.y, e.z)
@@ -1769,7 +1788,7 @@ priv fn run_interactive_window_client(
         while (try particles.engine.sounds.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         sounds.self_id = conn.entity_id
         sounds.frame(mut world, Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() })
-        let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, water_ticks: eye_clock.water_ticks, player_age: (eye_clock.age).to_f32(), flicker: eye_clock.flicker, air: .Some(world.air_around(cam.position)), water_fog: eye_clock.water_colour(now, eye_bi, is_water_state(eye_blk)), flash: eye_clock.flash }
+        let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, water_ticks: eye_clock.water_ticks, player_age: (eye_clock.age).to_f32(), flicker: eye_clock.flicker, air: .Some(world.air_around(cam.position)), water_fog: eye_clock.water_colour(now, eye_bi, is_water_state(eye_blk)), flash: eye_clock.flash, darkened: eye_clock.darkened }
         let frame = frame_sky(cam, moment)
         frame.cloud_shift = cloud_shift
         frame.atmo.shadow_strength = 0.0f32
@@ -1787,6 +1806,14 @@ priv fn run_interactive_window_client(
 
     conn.close()
     0u8
+}
+
+/// The lines a screen is drawn with: what was turned on it for the screens that hold that, the kept settings for the rest.
+priv fn shown_turned(name: str, turned: [str], settings: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let held = if is_world_setup_screen(name) || is_block_editor(name) || is_book_screen(name) { turned } else { settings }
+    for i in 0u64..held.len() { out.push(held[i].clone()) }
+    out
 }
 
 pub fn main() -> u8 {

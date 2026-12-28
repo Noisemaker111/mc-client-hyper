@@ -1081,3 +1081,237 @@ final class Pushed {
         System.out.println("yards " + yards + ", moments " + moments + ", raw " + o.size());
     }
 }
+
+/** What is heard of every block there is, as it breaks, is placed, dug, walked on, fallen on and simply stands there, and of every level event a server can send. Where luck has a say it is asked many times, and how often, how loud, how high and where from are told as a mean and a spread. */
+final class Noises {
+    static final int EVENT = 0, STANDS = 1, WALKED = 2, FALLEN = 3, PLACED = 4, DUG = 5, THROUGH = 6;
+    static Stage stage;
+    static Heard.Hearer me;
+    static final List<Object[]> heard = new ArrayList<>(); // name, source, kept to the ears, loud, high, x, y, z
+    static DataOutputStream asked, said;
+    static int cases, sounds;
+
+    static final class Ears extends net.minecraft.client.sounds.SoundManager {
+        Ears() { super(null); }
+        @Override public void play(net.minecraft.client.resources.sounds.SoundInstance s) { heard.add(new Object[] { s.getLocation().getPath(), s.getSource().ordinal(), s.isRelative(), Heard.number(s, "volume"), Heard.number(s, "pitch"), s.getX(), s.getY(), s.getZ() }); }
+        @Override public void stop(net.minecraft.client.resources.sounds.SoundInstance s) {}
+    }
+    /** Nothing is seen here, so nothing is made to be seen. */
+    static final class Unseen extends net.minecraft.client.particle.ParticleEngine {
+        static int thrown;
+        Unseen() { super(null, null); }
+        @Override public net.minecraft.client.particle.Particle createParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { thrown++; return null; }
+        @Override public void destroy(BlockPos p, BlockState s) { thrown++; }
+    }
+    static final class Bare extends net.minecraft.client.gui.Gui { Bare() { super(null); } @Override public void setNowPlaying(net.minecraft.network.chat.Component song) {} }
+    /** What the level itself was told to play since the last time. */
+    static void take() {
+        for (Object[] f : stage.fallen) if (f[0] instanceof SoundEvent e) heard.add(new Object[] { e.getLocation().getPath(), ((SoundSource) f[6]).ordinal(), false, f[4], f[5], f[1], f[2], f[3] });
+        stage.fallen.clear();
+    }
+    static void put(BlockPos p, BlockState s) { stage.setBlock(p, s, 2 | 16); }
+
+    interface Once { void run() throws Exception; }
+    /** Tries it so many times and writes down the question and what was heard. */
+    static void ask(int kind, String thing, String what, int number, int data, BlockState at, BlockState under, int tries, Once once) throws Exception {
+        put(Stage.AT, at); put(Stage.UNDER, under);
+        heard.clear(); stage.fallen = new ArrayList<>();
+        stage.random.setSeed(cases + 1);
+        for (int i = 0; i < tries; i++) { once.run(); take(); }
+        asked.writeByte(kind); asked.writeInt(number); asked.writeInt(data); asked.writeShort(id(at)); asked.writeShort(id(under)); asked.writeInt(tries);
+        said.writeUTF(thing); said.writeUTF(what); said.writeByte(kind); said.writeInt(tries);
+        var by = new TreeMap<String, List<Object[]>>();
+        for (Object[] h : heard) by.computeIfAbsent(h[0] + "|" + h[1] + "|" + ((Boolean) h[2] ? 1 : 0), k -> new ArrayList<>()).add(h);
+        said.writeByte(by.size());
+        for (var e : by.entrySet()) {
+            said.writeUTF(e.getKey()); said.writeInt(e.getValue().size());
+            for (int k = 3; k < 8; k++) {
+                double sum = 0, square = 0, off = k < 5 ? 0 : k == 5 ? Stage.AT.getX() : k == 6 ? Stage.AT.getY() : Stage.AT.getZ();
+                if (e.getKey().endsWith("|1")) off = 0;
+                for (Object[] h : e.getValue()) { double v = ((Number) h[k]).doubleValue() - off; sum += v; square += v * v; }
+                int n = e.getValue().size(); double mean = sum / n;
+                said.writeFloat((float) mean); said.writeFloat((float) Math.sqrt(Math.max(0, square / n - mean * mean)));
+            }
+            sounds++;
+        }
+        cases++;
+    }
+    static int id(BlockState s) { return net.minecraft.world.level.block.Block.getId(s); }
+    static String name(net.minecraft.world.level.block.Block b) { return BuiltInRegistries.BLOCK.getKey(b).getPath(); }
+    static String told(BlockState s) { return s.toString().replaceAll("Block\\{minecraft:[a-z_0-9]+\\}", ""); }
+
+    public static void main(String[] args) throws Exception {
+        Vanilla.start();
+        stage = Stage.start();
+        var mc = Vanilla.minecraft;
+        Class<?> MC = net.minecraft.client.Minecraft.class;
+        Vanilla.set(mc, MC, "soundManager", Vanilla.blank(Ears.class));
+        Vanilla.set(mc, MC, "gui", Vanilla.blank(Bare.class));
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "localGameProfile", new com.mojang.authlib.GameProfile(new UUID(0, 1), "Someone"));
+        var store = Vanilla.get(stage.getChunkSource(), ClientChunkCache.class, "storage");
+        var held = (java.util.concurrent.atomic.AtomicReferenceArray<net.minecraft.world.level.chunk.LevelChunk>) Vanilla.get(store, store.getClass(), "chunks");
+        for (int cz = -1; cz < 2; cz++) for (int cx = -1; cx < 2; cx++) held.set((Integer) Vanilla.call(store.getClass(), store, "getIndex", cx, cz), new net.minecraft.world.level.chunk.LevelChunk(stage, new net.minecraft.world.level.ChunkPos(cx, cz)));
+        stage.real = true; stage.broken = new ArrayList<>();
+        me = new Heard.Hearer(stage);
+        Vanilla.set(mc, MC, "player", me);
+        var renderer = Vanilla.blank(LevelRenderer.class);
+        Vanilla.set(renderer, LevelRenderer.class, "minecraft", mc); Vanilla.set(renderer, LevelRenderer.class, "level", stage); Vanilla.set(renderer, LevelRenderer.class, "playingJukeboxSongs", new HashMap<>());
+        var game = Vanilla.blank(GameRenderer.class);
+        var camera = new net.minecraft.client.Camera(); Vanilla.set(camera, net.minecraft.client.Camera.class, "position", new net.minecraft.world.phys.Vec3(3.5, 70.62, 20.25));
+        Vanilla.UNSAFE.putBoolean(camera, Vanilla.UNSAFE.objectFieldOffset(Vanilla.field(net.minecraft.client.Camera.class, "initialized")), true);
+        Vanilla.set(game, GameRenderer.class, "mainCamera", camera); Vanilla.set(mc, MC, "gameRenderer", game);
+        Vanilla.set(mc, MC, "particleEngine", Vanilla.blank(Unseen.class));
+        var asks = new ByteArrayOutputStream(); asked = new DataOutputStream(asks);
+        var says = new ByteArrayOutputStream(); said = new DataOutputStream(says);
+        BlockState air = Blocks.AIR.defaultBlockState(), stone = Blocks.STONE.defaultBlockState();
+
+        // Every level event: `ClientPacketListener.handleLevelEvent`. Each number is tried with everything it might be told; what neither sounds nor shows is no event.
+        var data = new TreeSet<Integer>(List.of(-1, 0, 1, 2, 3, 5, 10, 63, 64, 65, 100, 128, 200, 448, 1000));
+        for (int event = 1000; event < 3100; event++) {
+            boolean everywhere = event == 1023 || event == 1028 || event == 1038;
+            int number = event;
+            var all = new TreeSet<>(data);
+            if (event == 1010) for (int i = 0; i < Stage.access.registryOrThrow(Registries.JUKEBOX_SONG).size(); i++) all.add(i);
+            for (int d : all) {
+                if ((event == 2001 || event == 3008) && d != 0) continue; // the blocks come below
+                Once once = () -> { if (everywhere) renderer.globalLevelEvent(number, Stage.AT, d); else renderer.levelEvent(number, Stage.AT, d); };
+                heard.clear(); stage.fallen = new ArrayList<>(); put(Stage.AT, air);
+                Unseen.thrown = 0;
+                try { for (int i = 0; i < 40; i++) once.run(); } catch (IndexOutOfBoundsException t) { continue; } // no server says that: vanilla has no answer
+                if (stage.fallen.isEmpty() && heard.isEmpty() && Unseen.thrown == 0) continue;
+                ask(EVENT, "level event " + event, "with " + d, event, d, air, stone, 400, once);
+            }
+        }
+        for (int number : new int[] { 1010, 1011 }) ask(EVENT, "level event " + number, "with nothing playing", number, -1, air, stone, 1, () -> renderer.levelEvent(number, Stage.AT, -1));
+        for (boolean wet : new boolean[] { false, true }) ask(EVENT, "level event 3007", wet ? "from a shrieker under water" : "from a shrieker", 3007, 0, Blocks.SCULK_SHRIEKER.defaultBlockState().setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, wet), stone, 400, () -> renderer.levelEvent(3007, Stage.AT, 0));
+
+        for (var b : BuiltInRegistries.BLOCK) {
+            BlockState plain = b.defaultBlockState();
+            if (plain.isAir()) continue;
+            String name = name(b);
+            ask(EVENT, name, "broken", 2001, id(plain), plain, stone, 1, () -> renderer.levelEvent(2001, Stage.AT, id(plain)));
+            ask(EVENT, name, "brushed away", 3008, id(plain), plain, stone, 1, () -> renderer.levelEvent(3008, Stage.AT, id(plain)));
+            // `BlockItem.place` and `MultiPlayerGameMode.continueDestroyBlock`, told of its `SoundType`.
+            var type = plain.getSoundType();
+            if (b.asItem() instanceof BlockItem item) ask(PLACED, name, "placed", 0, 0, plain, stone, 1, () -> stage.playLocalSound(Stage.AT, (SoundEvent) Vanilla.call(BlockItem.class, item, "getPlaceSound", plain), SoundSource.BLOCKS, (type.getVolume() + 1) / 2, type.getPitch() * 0.8f, false));
+            ask(DUG, name, "being dug", 0, 0, plain, stone, 1, () -> mc.getSoundManager().play(new net.minecraft.client.resources.sounds.SimpleSoundInstance(type.getHitSound(), SoundSource.BLOCKS, (type.getVolume() + 1) / 8, type.getPitch() * 0.5f, net.minecraft.client.resources.sounds.SoundInstance.createUnseededRandom(), Stage.AT)));
+            // Its own footsteps: over it, through it, and landing on it.
+            me.setPos(8.5, 66, 8.5);
+            ask(WALKED, name, "walked on", 0, 0, plain, stone, 1, () -> Vanilla.call(Player.class, me, "playStepSound", Stage.AT, plain));
+            ask(FALLEN, name, "fallen on", 0, 0, plain, stone, 1, () -> Vanilla.call(LivingEntity.class, me, "playBlockFallSound"));
+            me.setPos(8.5, 65, 8.5);
+            ask(THROUGH, name, "walked through, over stone", 0, 0, plain, stone, 1, () -> Vanilla.call(Player.class, me, "playStepSound", Stage.UNDER, stone));
+        }
+        // Every state as it stands: `ClientLevel.doAnimateTick` and its block entity's own tick.
+        var at = new BlockPos.MutableBlockPos();
+        var luck = net.minecraft.util.RandomSource.create(5);
+        for (var b : BuiltInRegistries.BLOCK) {
+            if (b.defaultBlockState().isAir()) continue;
+            var loud = new ArrayList<BlockState>();
+            for (BlockState s : b.getStateDefinition().getPossibleStates()) {
+                put(Stage.AT, s); put(Stage.UNDER, stone); heard.clear(); stage.fallen = new ArrayList<>();
+                Once once = stands(s, at, luck);
+                for (int i = 0; i < 250; i++) { once.run(); stage.fallen.removeIf(f -> !(f[0] instanceof SoundEvent)); if (!stage.fallen.isEmpty()) break; }
+                if (!stage.fallen.isEmpty()) loud.add(s);
+            }
+            boolean quiet = !loud.contains(b.defaultBlockState());
+            if (quiet) ask(STANDS, name(b), "standing there " + told(b.defaultBlockState()), 0, 0, b.defaultBlockState(), stone, 6000, stands(b.defaultBlockState(), at, luck));
+            for (int i = 0; i < loud.size(); i += Math.max(1, loud.size() / 6)) ask(STANDS, name(b), "standing there " + told(loud.get(i)), 0, 0, loud.get(i), stone, 6000, stands(loud.get(i), at, luck));
+        }
+        var q = new ByteArrayOutputStream(); new DataOutputStream(q).writeInt(cases); asks.writeTo(q);
+        var o = new ByteArrayOutputStream(); new DataOutputStream(o).writeInt(cases); says.writeTo(o);
+        AskEntities.write(Path.of(args[0]).resolve("block-sounds.asked.gz"), q); AskEntities.write(Path.of(args[0]).resolve("block-sounds.said.gz"), o);
+        System.out.println("cases " + cases + ", sounds " + sounds + ", raw " + o.size());
+        System.exit(0);
+    }
+
+    static Once stands(BlockState s, BlockPos.MutableBlockPos at, net.minecraft.util.RandomSource luck) {
+        luck.setSeed(7);
+        var be = s.getBlock() instanceof net.minecraft.world.level.block.EntityBlock ? stage.getBlockEntity(Stage.AT) : null;
+        net.minecraft.world.level.block.entity.BlockEntityTicker ticker = be == null ? null : ((net.minecraft.world.level.block.EntityBlock) s.getBlock()).getTicker(stage, s, be.getType());
+        return () -> {
+            stage.doAnimateTick(8, 65, 8, 1, luck, null, at);
+            if (ticker != null) ticker.tick(stage, Stage.AT, s, be);
+            stage.fallen.removeIf(f -> !(f[0] instanceof SoundEvent));
+        };
+    }
+}
+
+/** Every sound event there is, played through vanilla's own engine: which of its files luck picks, and what the sound card is told of it. */
+final class Played {
+    /** The game's files that are not in its jar, by name: only which sounds there are is read, so the others stand empty. */
+    record Held(Path game, Set<String> names) implements net.minecraft.server.packs.PackResources {
+        public net.minecraft.server.packs.resources.IoSupplier<InputStream> getRootResource(String... p) { return null; }
+        public net.minecraft.server.packs.resources.IoSupplier<InputStream> getResource(PackType t, ResourceLocation at) {
+            String name = at.getNamespace() + "/" + at.getPath();
+            return name.equals("minecraft/sounds.json") ? () -> open() : names.contains(name) ? InputStream::nullInputStream : null;
+        }
+        InputStream open() throws IOException { return java.nio.file.Files.newInputStream(game.resolve("sounds.json")); }
+        public void listResources(PackType t, String space, String folder, ResourceOutput out) {
+            for (String n : names) if (n.startsWith(space + "/" + folder + "/")) out.accept(ResourceLocation.fromNamespaceAndPath(space, n.substring(space.length() + 1)), InputStream::nullInputStream);
+        }
+        public Set<String> getNamespaces(PackType t) { return Set.of("minecraft"); }
+        public <T> T getMetadataSection(net.minecraft.server.packs.metadata.MetadataSectionSerializer<T> s) { return null; }
+        public net.minecraft.server.packs.PackLocationInfo location() { return new net.minecraft.server.packs.PackLocationInfo("files", net.minecraft.network.chat.Component.literal("files"), net.minecraft.server.packs.repository.PackSource.BUILT_IN, Optional.empty()); }
+        public void close() {}
+    }
+    static com.mojang.blaze3d.audio.Library.Pool pool;
+    static final class Card extends com.mojang.blaze3d.audio.Library {
+        @Override public com.mojang.blaze3d.audio.Channel acquireChannel(Pool of) { pool = of; return (com.mojang.blaze3d.audio.Channel) Vanilla.call(com.mojang.blaze3d.audio.Channel.class, null, "create"); }
+        @Override public com.mojang.blaze3d.audio.Listener getListener() { return new com.mojang.blaze3d.audio.Listener(); }
+    }
+    /** No file is ever ready, and nothing waits for one. */
+    static final class Unread extends net.minecraft.client.sounds.SoundBufferLibrary {
+        Unread() { super(null); }
+        @Override public java.util.concurrent.CompletableFuture<com.mojang.blaze3d.audio.SoundBuffer> getCompleteBuffer(ResourceLocation at) { return new java.util.concurrent.CompletableFuture<>(); }
+        @Override public java.util.concurrent.CompletableFuture<AudioStream> getStream(ResourceLocation at, boolean again) { return new java.util.concurrent.CompletableFuture<>(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Vanilla.start();
+        Path game = Path.of(args[1]);
+        var names = new TreeSet<String>();
+        try (var in = java.nio.file.Files.newBufferedReader(game.resolve("assets.json"))) { names.addAll(com.google.gson.JsonParser.parseReader(in).getAsJsonObject().getAsJsonObject("objects").keySet()); }
+        var files = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(new Held(game, names)));
+        Class<?> M = net.minecraft.client.sounds.SoundManager.class, E = SoundEngine.class;
+        var manager = Vanilla.blank(net.minecraft.client.sounds.SoundManager.class);
+        var ready = Vanilla.call(M, manager, "prepare", files, InactiveProfiler.INSTANCE);
+        Vanilla.set(manager, M, "registry", Vanilla.get(ready, ready.getClass(), "registry"));
+        var engine = new SoundEngine(manager, Vanilla.minecraft.options, files);
+        var card = new Card();
+        Vanilla.set(engine, E, "library", card); Vanilla.set(engine, E, "listener", card.getListener());
+        Vanilla.set(engine, E, "channelAccess", new ChannelAccess(card, Runnable::run)); Vanilla.set(engine, E, "soundBuffers", new Unread());
+        Vanilla.UNSAFE.putBoolean(engine, Vanilla.UNSAFE.objectFieldOffset(Vanilla.field(E, "loaded")), true);
+
+        float[][] cues = { { 1, 1 }, { 0.3f, 0.8f }, { 4, 1.7f }, { 1.5f, 0.3f }, { 0.5f, 2.6f }, { 0.01f, 0.5f }, { 1, 2 }, { 16, 1 } };
+        var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
+        var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
+        int tries = 32, silent = 0;
+        var events = new ArrayList<SoundEvent>(); BuiltInRegistries.SOUND_EVENT.forEach(events::add);
+        q.writeShort(events.size()); q.writeShort(tries); o.writeShort(events.size()); o.writeShort(tries);
+        for (SoundEvent e : events) {
+            String name = e.getLocation().getPath();
+            q.writeUTF(name); o.writeUTF(name);
+            for (int i = 0; i < tries; i++) {
+                // Seeds as a server sends them, small and large.
+                long seed = i < 8 ? i : new Random(name.hashCode() * 31L + i).nextLong();
+                float[] c = cues[i % cues.length];
+                q.writeInt((int) (seed >>> 32)); q.writeInt((int) seed); q.writeFloat(c[0]); q.writeFloat(c[1]);
+                org.lwjgl.openal.AL10.TOLD.clear(); pool = null;
+                var s = new net.minecraft.client.resources.sounds.SimpleSoundInstance(e, SoundSource.BLOCKS, c[0], c[1], net.minecraft.util.RandomSource.create(seed), 8.5, 65.5, 8.5);
+                engine.play(s);
+                o.writeFloat(c[0]); o.writeFloat(c[1]);
+                o.writeBoolean(pool != null);
+                if (pool == null) { silent++; continue; }
+                var told = org.lwjgl.openal.AL10.TOLD;
+                o.writeUTF(s.getSound().getLocation().getPath()); o.writeBoolean(pool == com.mojang.blaze3d.audio.Library.Pool.STREAMING);
+                // AL_GAIN, AL_PITCH, AL_MAX_DISTANCE; it falls away in a straight line from the ear itself.
+                o.writeFloat(told.get(0x100A)[0]); o.writeFloat(told.get(0x1003)[0]); o.writeFloat(told.get(0x1023)[0]);
+                if (told.get(0x1021)[0] != 1 || told.get(0x1020)[0] != 0 || told.get(0xD000)[0] != 0xD003) throw new IllegalStateException(name + " falls away some other way");
+            }
+        }
+        AskEntities.write(Path.of(args[0]).resolve("soundevents.asked.gz"), asked); AskEntities.write(Path.of(args[0]).resolve("soundevents.said.gz"), said);
+        System.out.println("events " + events.size() + ", tries " + tries + " each, silent " + silent + ", raw " + said.size());
+        System.exit(0);
+    }
+}

@@ -1,0 +1,204 @@
+//! The sounds that stay on what makes them: the client's own tickable sound instances, told anew every tick where
+//! they are and how loud and high they have become.
+namespace voxel_client
+
+/// Entity events that start a sound: a guardian takes aim, a sniffer starts to dig.
+pub const EVENT_GUARDIAN_ATTACK: u8 = 21u8
+pub const EVENT_SNIFFER_DIG: u8 = 63u8
+
+/// Your own player, as these sounds hear it: what you ride and whether your head is under.
+@derive(Copy)
+pub struct Rider {
+    pub vehicle: i32
+    pub underwater: bool
+}
+
+@derive(Copy, Eq)
+enum Instance { Minecart, Riding, Bee, Guardian, Sniffer }
+
+struct Playing {
+    what: Instance
+    entity: i32
+    name: str
+    source: u8
+    /// The cart's own pitch counter, or how long a guardian has aimed.
+    age: f32
+    /// Whether this is the angry bee's or the underwater ride's sound.
+    other: bool
+}
+
+pub struct EntitySounds {
+    playing: Vec<Playing> = []
+    /// The carts and bees already given their sound, and the vehicle ridden.
+    heard: Vec<i32> = []
+    riding: i32 = 0
+}
+
+pub fn is_minecart(kind: i32) -> bool {
+    kind == ENTITY_TYPE_MINECART || kind == ENTITY_TYPE_CHEST_MINECART || kind == ENTITY_TYPE_COMMAND_BLOCK_MINECART
+        || kind == ENTITY_TYPE_FURNACE_MINECART || kind == ENTITY_TYPE_HOPPER_MINECART || kind == ENTITY_TYPE_SPAWNER_MINECART
+        || kind == ENTITY_TYPE_TNT_MINECART
+}
+
+fn clamp(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// How fast it moves over the ground, in blocks a tick.
+fn across(world: VoxelWorld, id: i32) -> f32 {
+    if world.entity_motion.lookup(id) is .Some(m) { std.f32.sqrt(m.0 * m.0 + m.2 * m.2) } else { 0.0f32 }
+}
+
+fn begin(mut playing: Vec<Playing>, mut cues: Vec<SoundCue>, move p: Playing, volume: f32, relative: bool, looping: bool) {
+    cues.push(SoundCue { name: p.name.clone(), source: p.source, entity: p.entity, volume, relative, looping })
+    playing.push(move p)
+}
+
+fn end(p: Playing, mut cues: Vec<SoundCue>) {
+    cues.push(SoundCue { name: p.name.clone(), source: p.source, entity: p.entity, stop: true })
+}
+
+fn steer(p: Playing, volume: f32, pitch: f32, mut cues: Vec<SoundCue>) {
+    cues.push(SoundCue { name: p.name.clone(), source: p.source, entity: p.entity, volume, pitch, steer: true })
+}
+
+/// One tick of every sound that follows something: what starts, what changes and what ends.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.postAddEntitySoundInstance
+/// @derived net/minecraft/client/player/LocalPlayer.startRiding
+pub fn EntitySounds.tick(mut s: EntitySounds, mut world: VoxelWorld, me: Rider, mut cues: Vec<SoundCue>) {
+    let next: Vec<Playing> = []
+    let playing = std.mem.take(mut s.playing)
+    while (try playing.pop()) is .Ok(p) {
+        match p.what {
+            .Minecart => tick_minecart(move p, world, mut next, mut cues),
+            .Riding => tick_riding(move p, world, me, mut next, mut cues),
+            .Bee => tick_bee(move p, world, mut next, mut cues),
+            .Guardian => tick_guardian(move p, world, mut next, mut cues),
+            .Sniffer => tick_sniffer(move p, world, mut next, mut cues),
+        }
+    }
+
+    let gone: Vec<i32> = []
+    for i in 0u64..s.heard.len() { if world.entities.get_view(s.heard[i]).is_none() { gone.push(s.heard[i]) } }
+    if gone.len() > 0u64 {
+        let kept: Vec<i32> = []
+        for i in 0u64..s.heard.len() { if world.entities.get_view(s.heard[i]).is_some() { kept.push(s.heard[i]) } }
+        s.heard = move kept
+    }
+    let new: Vec<RemoteEntity> = []
+    for id in world.entities.keys_view() {
+        let .Some(e) = world.entities.lookup(id) else { continue }
+        if (e.entity_type == ENTITY_TYPE_BEE || is_minecart(e.entity_type)) && !s.heard.contains(id) { new.push(e) }
+    }
+    for i in 0u64..new.len() {
+        let e = new[i]
+        s.heard.push(e.entity_id)
+        if e.entity_type == ENTITY_TYPE_BEE {
+            let angry = (e.mob_flags & 0x80u8) != 0u8
+            begin(mut next, mut cues, move bee(e.entity_id, angry), 0.0f32, false, true)
+        } else {
+            begin(mut next, mut cues, move Playing { what: .Minecart, entity: e.entity_id, name: "entity.minecart.riding", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 0.0f32, false, true)
+        }
+    }
+
+    if me.vehicle != s.riding {
+        s.riding = me.vehicle
+        if world.entities.get_view(me.vehicle) is .Some(v) && is_minecart(v.entity_type) {
+            begin(mut next, mut cues, move Playing { what: .Riding, entity: me.vehicle, name: "entity.minecart.inside.underwater", source: SOUND_NEUTRAL, age: 0.0f32, other: true }, 0.0f32, true, true)
+            begin(mut next, mut cues, move Playing { what: .Riding, entity: me.vehicle, name: "entity.minecart.inside", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 0.0f32, true, true)
+        }
+    }
+    while (try world.sound_events.pop()) is .Ok(event) {
+        let (id, status) = event
+        let .Some(e) = world.entities.get_view(id) else { continue }
+        if world.silent.contains(id) { continue }
+        if status == EVENT_GUARDIAN_ATTACK && (e.entity_type == ENTITY_TYPE_GUARDIAN || e.entity_type == ENTITY_TYPE_ELDER_GUARDIAN) {
+            begin(mut next, mut cues, move Playing { what: .Guardian, entity: id, name: "entity.guardian.attack", source: SOUND_HOSTILE, age: 0.0f32, other: false }, 0.0f32, true, true)
+        } else if status == EVENT_SNIFFER_DIG && e.entity_type == ENTITY_TYPE_SNIFFER {
+            begin(mut next, mut cues, move Playing { what: .Sniffer, entity: id, name: "entity.sniffer.digging", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 1.0f32, false, false)
+        }
+    }
+    s.playing = move next
+}
+
+fn bee(id: i32, angry: bool) -> Playing {
+    let name = if angry { "entity.bee.loop_aggressive" } else { "entity.bee.loop" }
+    Playing { what: .Bee, entity: id, name, source: SOUND_NEUTRAL, age: 0.0f32, other: angry }
+}
+
+/// @derived net/minecraft/client/resources/sounds/MinecartSoundInstance.tick
+/// @derived net/minecraft/client/resources/sounds/MinecartSoundInstance.canPlaySound
+/// @derived net/minecraft/client/resources/sounds/MinecartSoundInstance.canStartSilent
+fn tick_minecart(move p: Playing, world: VoxelWorld, mut next: Vec<Playing>, mut cues: Vec<SoundCue>) {
+    if world.entities.get_view(p.entity).is_none() || world.silent.contains(p.entity) { end(p, mut cues); return }
+    let h = across(world, p.entity)
+    let volume = 0.0f32
+    if h >= 0.01f32 {
+        p.age = clamp(p.age + 0.0025f32, 0.0f32, 1.0f32)
+        volume = clamp(h, 0.0f32, 0.5f32) * 0.7f32
+    } else {
+        p.age = 0.0f32
+    }
+    steer(p, volume, p.age, mut cues)
+    next.push(move p)
+}
+
+/// @derived net/minecraft/client/resources/sounds/RidingMinecartSoundInstance.tick
+/// @derived net/minecraft/client/resources/sounds/RidingMinecartSoundInstance.canPlaySound
+/// @derived net/minecraft/client/resources/sounds/RidingMinecartSoundInstance.canStartSilent
+fn tick_riding(move p: Playing, world: VoxelWorld, me: Rider, mut next: Vec<Playing>, mut cues: Vec<SoundCue>) {
+    if world.entities.get_view(p.entity).is_none() || me.vehicle != p.entity || world.silent.contains(p.entity) { end(p, mut cues); return }
+    let h = across(world, p.entity)
+    let volume = if p.other == me.underwater && h >= 0.01f32 { clamp(h * 0.75f32, 0.0f32, 0.75f32) } else { 0.0f32 }
+    steer(p, volume, 1.0f32, mut cues)
+    next.push(move p)
+}
+
+/// An angry bee's buzz takes over from a calm one's and back.
+/// @derived net/minecraft/client/resources/sounds/BeeSoundInstance.tick
+/// @derived net/minecraft/client/resources/sounds/BeeSoundInstance.canPlaySound
+/// @derived net/minecraft/client/resources/sounds/BeeSoundInstance.canStartSilent
+/// @derived net/minecraft/client/resources/sounds/BeeSoundInstance.getMinPitch
+/// @derived net/minecraft/client/resources/sounds/BeeSoundInstance.getMaxPitch
+/// @derived net/minecraft/client/resources/sounds/BeeSoundInstance.shouldSwitchSounds
+/// @derived net/minecraft/client/resources/sounds/BeeSoundInstance.getAlternativeSoundInstance
+fn tick_bee(move p: Playing, world: VoxelWorld, mut next: Vec<Playing>, mut cues: Vec<SoundCue>) {
+    let .Some(e) = world.entities.get_view(p.entity) else { end(p, mut cues); return }
+    if world.silent.contains(p.entity) { end(p, mut cues); return }
+    let angry = (e.mob_flags & 0x80u8) != 0u8
+    if angry != p.other {
+        end(p, mut cues)
+        begin(mut next, mut cues, move bee(e.entity_id, angry), 0.0f32, false, true)
+        return
+    }
+    let h = across(world, p.entity)
+    let (lo, hi) = if e.baby { (1.1f32, 1.5f32) } else { (0.7f32, 1.1f32) }
+    let (volume, pitch) = if h >= 0.01f32 {
+        (clamp(h, 0.0f32, 0.5f32) * 1.2f32, lo + clamp(h, lo, hi) * (hi - lo))
+    } else {
+        (0.0f32, 0.0f32)
+    }
+    steer(p, volume, pitch, mut cues)
+    next.push(move p)
+}
+
+/// It rises as the beam charges, over `Guardian.getAttackDuration` ticks.
+/// @derived net/minecraft/client/resources/sounds/GuardianAttackSoundInstance.tick
+/// @derived net/minecraft/client/resources/sounds/GuardianAttackSoundInstance.canPlaySound
+fn tick_guardian(move p: Playing, world: VoxelWorld, mut next: Vec<Playing>, mut cues: Vec<SoundCue>) {
+    let .Some(e) = world.entities.get_view(p.entity) else { end(p, mut cues); return }
+    if world.silent.contains(p.entity) || !world.aiming.contains(p.entity) { end(p, mut cues); return }
+    let takes = if e.entity_type == ENTITY_TYPE_ELDER_GUARDIAN { 60.0f32 } else { 80.0f32 }
+    if p.age < takes { p.age += 1.0f32 }
+    let charge = p.age / takes
+    steer(p, charge * charge, 0.7f32 + 0.5f32 * charge, mut cues)
+    next.push(move p)
+}
+
+/// It plays once, and is cut off when the sniffer stops digging or searching.
+/// @derived net/minecraft/client/resources/sounds/SnifferSoundInstance.tick
+/// @derived net/minecraft/client/resources/sounds/SnifferSoundInstance.canPlaySound
+fn tick_sniffer(move p: Playing, world: VoxelWorld, mut next: Vec<Playing>, mut cues: Vec<SoundCue>) {
+    let .Some(e) = world.entities.get_view(p.entity) else { end(p, mut cues); return }
+    // `Sniffer.State`: searching is 4, digging 5.
+    if world.silent.contains(p.entity) || (e.variant != 4 && e.variant != 5) { end(p, mut cues); return }
+    next.push(move p)
+}

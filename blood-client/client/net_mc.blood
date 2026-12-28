@@ -1124,6 +1124,16 @@ pub fn apply_set_entity_data_packet(
         cur += 1u64
         if idx == 0xffu8 { break }
         let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
+        // `Entity.DATA_SILENT`, and `Guardian.DATA_ID_ATTACK_TARGET`: who its beam is on, or nobody (0).
+        if idx == 4u8 && ser == 8 && p1 < payload.len() {
+            if payload[p1] != 0u8 { world.silent.insert(eid) } else { let _ = world.silent.remove(eid) }
+        }
+        if idx == 17u8 && ser == 1 && (etype == ENTITY_TYPE_GUARDIAN || etype == ENTITY_TYPE_ELDER_GUARDIAN)
+            && (try mc_read_varint(payload, p1)) is .Ok((target, _)) {
+            if target != 0 { world.aiming.insert(eid) } else { let _ = world.aiming.remove(eid) }
+        }
+        // Your own `Entity.DATA_POSE` (6): `Pose.SLEEPING` is 2.
+        if is_self && idx == 6u8 && ser == 21 && p1 < payload.len() { world.self_sleeping = payload[p1] == 2u8 }
 
         if is_self && idx == 1u8 && ser == 1 {
             let .Ok((air_v, p2)) = try mc_read_varint(payload, p1) else { break }
@@ -2301,11 +2311,17 @@ priv fn push_chat_message(mut msgs: Vec<str>, text: str) {
     }
 }
 
-/// Keeps the entry names of a `minecraft:painting_variant` `RegistryData`, whose order is the wire id.
+/// The painting variants by their wire number.
 /// @derived net/minecraft/network/protocol/configuration/ClientboundRegistryDataPacket
 pub fn parse_painting_registry_packet(payload: [u8], mut names: Vec<str>) -> bool {
+    parse_registry_names_packet(payload, "minecraft:painting_variant", mut names)
+}
+
+/// Keeps the entry names of the `RegistryData` of one registry, whose order is the wire id.
+/// @derived net/minecraft/network/protocol/configuration/ClientboundRegistryDataPacket
+pub fn parse_registry_names_packet(payload: [u8], registry: str, mut names: Vec<str>) -> bool {
     let .Ok((reg_id, p1)) = try mc_read_string(payload, 0u64) else { return false }
-    if reg_id != "minecraft:painting_variant" { return false }
+    if reg_id != registry { return false }
     let .Ok((cnt, cur)) = try mc_read_varint(payload, p1) else { return false }
     if cnt <= 0 || cnt > 256 { return false }
     names.clear()
@@ -3090,6 +3106,13 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 let (vz, _v3) = mc_read_i16_be(payload, v2)?
                 dragon_velocity(mut world, eid, (vx.to_f32() / 8000.0f32, vy.to_f32() / 8000.0f32, vz.to_f32() / 8000.0f32))
             }
+            if etype == ENTITY_TYPE_BEE || is_minecart(etype) {
+                let (_data, v0) = mc_read_varint(payload, _p9)?
+                let (vx, v1) = mc_read_i16_be(payload, v0)?
+                let (vy, v2) = mc_read_i16_be(payload, v1)?
+                let (vz, _v3) = mc_read_i16_be(payload, v2)?
+                world.entity_motion.insert(eid, (vx.to_f32() / 8000.0f32, vy.to_f32() / 8000.0f32, vz.to_f32() / 8000.0f32))
+            }
             let rocket = etype == ENTITY_TYPE_FIREWORK_ROCKET
             if gravity > 0.0f64 || etype == ENTITY_TYPE_ITEM || rocket {
                 let (_data, v0) = mc_read_varint(payload, _p9)?
@@ -3835,8 +3858,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         }
     } else if packet_id == S2C_OPEN_SCREEN {
         if (try decode_open_screen_packet(raw)) is .Ok((wid, wtype, title)) {
-            let tag = if wtype == 19 { "__merchant__:${title}" } else if wtype == 9 { "__beacon__" } else if wtype == 17 { "__lectern__" } else { title }
-            conn.container.open_server_window(wid, wtype, tag)
+            conn.container.open_server_window(wid, wtype, window_tag(wtype, title))
             let shulker_open = wtype == 20
             if world.shulker_box_open != shulker_open {
                 world.shulker_box_open = shulker_open
@@ -4161,6 +4183,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     conn.registries_received += 1u64
                     let _ = parse_biome_registry_packet(raw, mut conn.biome_registry)
                     let _ = parse_painting_registry_packet(raw, mut world.painting_registry)
+                    let _ = parse_registry_names_packet(raw, "minecraft:jukebox_song", mut world.jukebox_songs)
                 } else if frame.packet_id == 0x04 || frame.packet_id == 0x05 {
                     queue_packet(mut conn.tx, frame.packet_id, raw, conn.threshold, mut conn.packets_out)
                 } else if frame.packet_id == 0x03 {
@@ -4308,4 +4331,9 @@ priv fn VoxelWorld.set_entity_foil(mut world: VoxelWorld, entity_id: i32, foils:
         next.foils = foils
         world.upsert_entity(next)
     }
+}
+
+/// What the client keeps as an open window's title: some screens are told apart by it.
+pub fn window_tag(wtype: i32, title: str) -> str {
+    if wtype == 19 { "__merchant__:${title}" } else if wtype == 9 { "__beacon__" } else if wtype == 17 { "__lectern__" } else { title.clone() }
 }
