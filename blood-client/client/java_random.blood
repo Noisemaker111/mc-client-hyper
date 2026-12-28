@@ -1,0 +1,58 @@
+/// The dice vanilla rolls, so that what it scatters by chance falls in the same places here.
+namespace voxel_client
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource & net/minecraft/world/level/levelgen/MarsagliaPolarGaussian
+pub struct JavaRandom {
+    seed: u64
+    /// The second of each pair of gaussians, kept for the next asking.
+    spare: f64 = 0.0f64
+    has_spare: bool = false
+}
+
+pub fn JavaRandom.seeded(seed: u64) -> JavaRandom {
+    JavaRandom { seed: (seed ^ 25_214_903_917u64) & 281_474_976_710_655u64 }
+}
+
+/// `next(count)`: the top `count` bits of the next 48-bit state.
+pub fn JavaRandom.bits(mut r: JavaRandom, count: u64) -> u64 {
+    r.seed = r.seed.wrapping_mul(25_214_903_917u64).wrapping_add(11u64) & 281_474_976_710_655u64
+    r.seed >> (48u64 - count)
+}
+
+/// `nextInt(bound)`
+pub fn JavaRandom.below(mut r: JavaRandom, bound: u64) -> u64 {
+    if bound & (bound - 1u64) == 0u64 { return (bound * r.bits(31u64)) >> 31u64 }
+    loop {
+        let drawn = r.bits(31u64)
+        let pick = drawn % bound
+        if drawn - pick + (bound - 1u64) < 2_147_483_648u64 { return pick }
+    }
+    0u64
+}
+
+pub fn JavaRandom.next_f32(mut r: JavaRandom) -> f32 {
+    r.bits(24u64).to_f32() / 16_777_216.0f32
+}
+
+pub fn JavaRandom.next_f64(mut r: JavaRandom) -> f64 {
+    let high = r.bits(26u64) << 27u64
+    (high + r.bits(27u64)).to_f64() / 9_007_199_254_740_992.0f64
+}
+
+pub fn JavaRandom.next_gaussian(mut r: JavaRandom) -> f64 {
+    if r.has_spare {
+        r.has_spare = false
+        return r.spare
+    }
+    loop {
+        let a = 2.0f64 * r.next_f64() - 1.0f64
+        let b = 2.0f64 * r.next_f64() - 1.0f64
+        let square = a * a + b * b
+        if square >= 1.0f64 || square == 0.0f64 { continue }
+        let stretch = std.f64.sqrt(-2.0f64 * std.f64.ln(square) / square)
+        r.spare = b * stretch
+        r.has_spare = true
+        return a * stretch
+    }
+    0.0f64
+}

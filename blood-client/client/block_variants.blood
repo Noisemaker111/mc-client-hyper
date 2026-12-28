@@ -181,15 +181,51 @@ priv fn rules_for_state(file: BlockstateRules, properties: Vec<StateProperty>, o
     out
 }
 
+/// How a whole cube's picture lies on one of its sides: which corner of it the side's first corner shows (0 top left, 1 bottom
+/// left, 2 bottom right, 3 top right), plus 4 where it runs the other way round; and which side that is once turned.
+/// Nothing for a face that is not a whole side with a whole picture.
+/// @derived net/minecraft/client/renderer/block/model/FaceBakery.bakeQuad & net/minecraft/client/renderer/block/model/FaceBakery.recalculateWinding
+priv fn cube_side_turn(el: BakedElement, side: u32) -> Option<(u32, u8)> {
+    let faces: [BakedFace; 6] = [el.f_up, el.f_down, el.f_east, el.f_west, el.f_south, el.f_north]
+    let face = faces[side.to_u64()]
+    if !face.present || el.has_rot { return .None }
+    let near: [f32; 6] = [1.0f32 - el.y1, el.y0, 1.0f32 - el.x1, el.x0, 1.0f32 - el.z1, el.z0]
+    for i in 0u64..6u64 { if i != (side ^ 1u32).to_u64() && near[i].abs() > 0.00001f32 { return .None } }
+    let whole = (face.u0 == 0.0f32 && face.u1 == 1.0f32 || face.u0 == 1.0f32 && face.u1 == 0.0f32)
+        && (face.v0 == 0.0f32 && face.v1 == 1.0f32 || face.v0 == 1.0f32 && face.v1 == 0.0f32)
+    if !whole { return .None }
+    let shows = rotate_face_dir(side, el.bs_rot_x, el.bs_rot_y)
+    let turn = (face.tint_mode >> 6u8).to_u64()
+    let locked = (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0)
+    if locked {
+        // `uvlock` keeps an upright picture upright; vanilla's cubes lock no other.
+        return if turn == 0u64 && face.u0 == 0.0f32 && face.v0 == 0.0f32 { .Some((shows, 0u8)) } else { .None }
+    }
+    let uvs: [(f32, f32); 4] = [(face.u0, face.v0), (face.u0, face.v1), (face.u1, face.v1), (face.u1, face.v0)]
+    let from = side_corners(side, (0.0f32, 0.0f32, 0.0f32), (1.0f32, 1.0f32, 1.0f32))
+    let to = side_corners(shows, (0.0f32, 0.0f32, 0.0f32), (1.0f32, 1.0f32, 1.0f32))
+    let corner: [u8; 2] = [0u8; 2]
+    for i in 0u64..2u64 {
+        for k in 0u64..4u64 {
+            let q = rotate_local_point(el, from[k].0, from[k].1, from[k].2)
+            if (q.0 - to[i].0).abs() + (q.1 - to[i].1).abs() + (q.2 - to[i].2).abs() > 0.001f32 { continue }
+            let (u, v) = uvs[(k + turn) % 4u64]
+            corner[i] = if u < 0.5f32 { if v < 0.5f32 { 0u8 } else { 1u8 } } else if v > 0.5f32 { 2u8 } else { 3u8 }
+        }
+    }
+    .Some((shows, if corner[1u64] == (corner[0u64] + 1u8) % 4u8 { corner[0u64] } else { corner[0u64] + 4u8 }))
+}
+
 /// Re-bakes every element-modelled state from its blockstate file, keeping what its block's model already says about
 /// drawing and collision. States that pick the same models share one. Blocks whose files hold no elements (drawn by
-/// their block entity, or built in code) keep what they had.
+/// their block entity, or built in code) keep what they had. Whole cubes stay cubes, and take the pictures of their sides and
+/// how those lie from the same file: six numbers in `cube_turns` for each model the file weighs.
 /// @derived net/minecraft/client/resources/model/ModelBakery & net/minecraft/client/renderer/block/model/multipart/MultiPart
 pub fn bake_states_from_blockstates(
     archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch,
     mut raw_buf: Vec<u8>, mut png_buf: Vec<u8>, mut model_cache: Map<str, RawModel>,
     mut packer: DynamicAtlasPacker, mut elements: Vec<BakedElement>,
-    mut models: Vec<BakedBlockModel>, mut state_to_model: Vec<u16>,
+    mut models: Vec<BakedBlockModel>, mut state_to_model: Vec<u16>, mut cube_turns: Vec<u8>,
 ) {
     let blocks = BLOCK_STATE_PROPERTIES.split("|")
     for bi in 0u64..blocks.len() {
@@ -206,19 +242,31 @@ pub fn bake_states_from_blockstates(
             count = count * values.len()
             properties.push(StateProperty { name: pair[0u64].clone(), values })
         }
-        let elemental = false
+        let modelled = false
         for offset in 0u64..count {
-            if models[state_to_model[first + offset].to_u64()].shape_kind == SHAPE_ELEMENTS { elemental = true }
+            let kind = models[state_to_model[first + offset].to_u64()].shape_kind
+            if kind == SHAPE_ELEMENTS || kind == SHAPE_CROSS || kind == SHAPE_FULL_CUBE { modelled = true }
         }
-        if !elemental { continue }
+        if !modelled { continue }
         raw_buf.clear()
         let .Ok(_) = try archive.bytes_into("assets/minecraft/blockstates/${name}.json", opts, mut scratch, mut raw_buf) else { continue }
         let file = blockstate_rules(raw_buf.view_of())
         let tint = vanilla_block_tint_mode(name)
+        let holds_elements = false
+        for ri in 0u64..file.rules.len() {
+            for k in 0u64..file.rules[ri].picks.len() {
+                if resolve_model_chain(
+                    archive, opts, mut scratch, mut raw_buf, mut model_cache, file.rules[ri].picks[k].pick.model_ref,
+                ) is .Some((_, listed, _)) && listed.len() > 0u64 { holds_elements = true; break }
+            }
+            if holds_elements { break }
+        }
+        if !holds_elements { continue }
         let baked: Map<str, u16> = Map.new()
         for offset in 0u64..count {
             let old = state_to_model[first + offset]
-            if models[old.to_u64()].shape_kind != SHAPE_ELEMENTS { continue }
+            let kind = models[old.to_u64()].shape_kind
+            if kind != SHAPE_ELEMENTS && kind != SHAPE_CROSS && kind != SHAPE_FULL_CUBE { continue }
             let chosen = rules_for_state(file, properties, offset)
             let key: str = "${old}"
             for i in 0u64..chosen.len() { key = "${key},${chosen[i]}" }
@@ -229,20 +277,27 @@ pub fn bake_states_from_blockstates(
             let start = elements.len().to_u32()
             for i in 0u64..chosen.len() {
                 let picks = file.rules[chosen[i]].picks
+                // Whether smooth light shades it is said once: by a multipart's first part, drawn here or not, or by the
+                // first model weighed.
+                // @derived net/minecraft/client/resources/model/MultiPartBakedModel.<init> & net/minecraft/client/resources/model/WeightedBakedModel.<init>
+                let says = file.rules[if file.multipart { 0u64 } else { chosen[i] }].picks[0u64].pick
+                let smooth = if resolve_model_chain(
+                    archive, opts, mut scratch, mut raw_buf, mut model_cache, says.model_ref,
+                ) is .Some((_, _, ao)) { ao } else { true }
                 let total: u8 = 0u8
                 for k in 0u64..picks.len() { total += picks[k].weight }
                 let from: u8 = 0u8
                 for k in 0u64..picks.len() {
                     let p = picks[k].pick
                     let to = from + picks[k].weight
-                    let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
+                    let .Some((tex_map, raw_elems, _)) = resolve_model_chain(
                         archive, opts, mut scratch, mut raw_buf, mut model_cache, p.model_ref,
                     ) else { continue }
                     let ordered = core_before_shell(name, raw_elems)
                     let before = elements.len()
                     let _ = append_baked_elements(
                         archive, opts, mut scratch, mut png_buf, mut packer, mut elements,
-                        tex_map, ordered.view_of(), tint, p.rot_x, p.rot_y, p.uvlock, use_ao,
+                        tex_map, ordered.view_of(), tint, p.rot_x, p.rot_y, p.uvlock, smooth,
                     )
                     if picks.len() > 1u64 {
                         for e in before..elements.len() {
@@ -257,6 +312,28 @@ pub fn bake_states_from_blockstates(
                     from = to
                 }
             }
+            if kind == SHAPE_FULL_CUBE {
+                let mid = old
+                if elements.len() == start.to_u64() {
+                    // A model without a single element, such as a young pitcher crop's upper half, draws nothing.
+                    let bare = models[old.to_u64()].clone()
+                    bare.shape_kind = SHAPE_ELEMENTS
+                    bare.elem_start = start
+                    bare.elem_count = 0u32
+                    bare.is_opaque_occluder = false
+                    models.push(bare)
+                    mid = (models.len() - 1u64).to_u16()
+                } else if cube_from_elements(models[old.to_u64()], elements.view_of()[start.to_u64()..elements.len()], mut cube_turns) is .Some(cube) {
+                    if cube != models[old.to_u64()] {
+                        models.push(cube)
+                        mid = (models.len() - 1u64).to_u16()
+                    }
+                }
+                while elements.len() > start.to_u64() { let _ = try elements.pop() }
+                state_to_model[first + offset] = mid
+                baked.insert(move key, mid)
+                continue
+            }
             let added = elements.len().to_u32() - start
             if added > 0u32 {
                 let kept = models[old.to_u64()]
@@ -268,6 +345,7 @@ pub fn bake_states_from_blockstates(
                 old
             } else {
                 let model = models[old.to_u64()].clone()
+                model.shape_kind = SHAPE_ELEMENTS
                 model.elem_start = start
                 model.elem_count = elements.len().to_u32() - start
                 models.push(model)
@@ -277,4 +355,40 @@ pub fn bake_states_from_blockstates(
             baked.insert(move key, mid)
         }
     }
+}
+
+/// `cube` with the pictures its file's elements put on its sides. Nothing if they leave a side bare.
+priv fn cube_from_elements(cube: BakedBlockModel, elements: [BakedElement], mut cube_turns: Vec<u8>) -> Option<BakedBlockModel> {
+    let total: u8 = 1u8
+    for e in 0u64..elements.len() { if elements[e].pick_total > total { total = elements[e].pick_total } }
+    let turns: Vec<u8> = Vec.filled<u8>(6u64 * total.to_u64(), 0u8)
+    let tiles: [u32; 6] = [0u32; 6]
+    let turned = false
+    for pick in 0u8..total {
+        let seen: [bool; 6] = [false; 6]
+        for e in 0u64..elements.len() {
+            let el = elements[e]
+            if el.pick_total > 1u8 && (pick < el.pick_from || pick >= el.pick_to) { continue }
+            for side in 0u32..6u32 {
+                let .Some((shows, turn)) = cube_side_turn(el, side) else { continue }
+                let at = shows.to_u64()
+                if seen[at] { continue }
+                seen[at] = true
+                turns[pick.to_u64() * 6u64 + at] = turn
+                if turn != 0u8 { turned = true }
+                let faces: [BakedFace; 6] = [el.f_up, el.f_down, el.f_east, el.f_west, el.f_south, el.f_north]
+                if pick == 0u8 { tiles[at] = faces[side.to_u64()].tile_id }
+            }
+        }
+        for i in 0u64..6u64 { if !seen[i] { return .None } }
+    }
+    let out = cube
+    out.tile_up = tiles[0u64]; out.tile_down = tiles[1u64]; out.tile_east = tiles[2u64]
+    out.tile_west = tiles[3u64]; out.tile_south = tiles[4u64]; out.tile_north = tiles[5u64]
+    if turned {
+        out.turns_start = cube_turns.len().to_u32()
+        out.turns_total = total
+        for i in 0u64..turns.len() { cube_turns.push(turns[i]) }
+    }
+    .Some(out)
 }

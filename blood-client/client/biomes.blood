@@ -70,7 +70,10 @@ pub struct BiomeColors {
 pub struct BiomeColorTable {
     pub entries: Vec<BiomeColors>
     /// The shuffled numbers of `Biome.BIOME_INFO_NOISE`, which mottles swamp grass.
-    pub swamp_noise: Vec<u8>
+    /// `Biome.BIOME_INFO_NOISE`, `TEMPERATURE_NOISE` and the three octaves of `FROZEN_TEMPERATURE_NOISE`, 256 bytes each.
+    pub info_noise: Vec<u8>
+    pub temperature_noise: Vec<u8>
+    pub frozen_noise: Vec<u8>
 }
 
 /// Maps any Vanilla 1.21.1 biome resource ID (with or without `minecraft:`) to its `BiomeKind`.
@@ -287,7 +290,7 @@ pub fn BiomeColorTable.from_colormaps(
             water_r: wr, water_g: wg, water_b: wb,
         })
     }
-    BiomeColorTable { entries, swamp_noise: biome_info_noise_table() }
+    BiomeColorTable { entries, info_noise: simplex_tables(2_345u64, 1u64), temperature_noise: simplex_tables(1_234u64, 1u64), frozen_noise: simplex_tables(3_456u64, 3u64) }
 }
 
 /// Returns precomputed grass/foliage/water RGB tints for `kind`.
@@ -404,30 +407,47 @@ pub fn zoom_section_biomes(quarts: [u8], qx: i64, qy: i64, qz: i64, zoom_seed: i
     out
 }
 
-/// `new SimplexNoise(new LegacyRandomSource(2345))`: three offsets drawn and unused, then 0..255 shuffled.
-/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.<init> & net/minecraft/world/level/biome/Biome.BIOME_INFO_NOISE
-priv fn biome_info_noise_table() -> Vec<u8> {
-    let mult: u64 = 25_214_903_917u64
-    let mask: u64 = 281_474_976_710_655u64
-    let seed: u64 = 2_345u64 ^ mult
-    for _ in 0u64..6u64 { seed = seed.wrapping_mul(mult).wrapping_add(11u64) & mask }
-    let p: Vec<u8> = Vec.with_capacity(256u64)
-    for i in 0u64..256u64 { p.push(i.to_u8()) }
-    for i in 0u64..256u64 {
-        let bound = 256u64 - i
-        let pick: u64 = 0u64
-        loop {
-            seed = seed.wrapping_mul(mult).wrapping_add(11u64) & mask
-            let r = seed >> 17u64
-            if bound & (bound - 1u64) == 0u64 { pick = (bound * r) >> 31u64; break }
-            pick = r % bound
-            if r - pick + (bound - 1u64) < 2_147_483_648u64 { break }
+/// The tables of `count` `SimplexNoise`s drawn one after another from one `LegacyRandomSource`: for each, three offsets
+/// drawn and unused, then 0..255 shuffled.
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.<init> & net/minecraft/world/level/levelgen/synth/PerlinSimplexNoise.<init>
+priv fn simplex_tables(from: u64, count: u64) -> Vec<u8> {
+    let dice = JavaRandom.seeded(from)
+    let out: Vec<u8> = Vec.with_capacity(256u64 * count)
+    for _ in 0u64..count {
+        for _ in 0u64..6u64 { let _ = dice.bits(26u64) }
+        let first = out.len()
+        for i in 0u64..256u64 { out.push(i.to_u8()) }
+        for i in 0u64..256u64 {
+            let pick = dice.below(256u64 - i)
+            let held = out[first + i]
+            out[first + i] = out[first + i + pick]
+            out[first + i + pick] = held
         }
-        let held = p[i]
-        p[i] = p[i + pick]
-        p[i + pick] = held
     }
-    p
+    out
+}
+
+/// How warm a place is: colder with height above 80, and mild in patches of the frozen oceans.
+/// @derived net/minecraft/world/level/biome/Biome.getHeightAdjustedTemperature & net/minecraft/world/level/biome/Biome$TemperatureModifier.FROZEN
+pub fn BiomeColorTable.temperature_at(table: BiomeColorTable, kind: u8, x: i32, y: i32, z: i32) -> f32 {
+    let warm = biome_temperature(kind)
+    let (fx, fz) = (x.to_f64(), z.to_f64())
+    let info = table.info_noise.view_of()
+    if kind == BIOME_FROZEN_OCEAN || kind == BIOME_DEEP_FROZEN_OCEAN {
+        let octaves = table.frozen_noise.view_of()
+        let sum: f64 = 0.0f64
+        let (scale, weight): (f64, f64) = (0.05f64, 1.0f64 / 7.0f64)
+        for i in 0u64..3u64 {
+            sum += simplex_value(octaves[i * 256u64..(i + 1u64) * 256u64], fx * scale, fz * scale) * weight
+            scale /= 2.0f64; weight *= 2.0f64
+        }
+        if sum * 7.0f64 + simplex_value(info, fx * 0.2f64, fz * 0.2f64) < 0.3f64 && simplex_value(info, fx * 0.09f64, fz * 0.09f64) < 0.8f64 {
+            warm = 0.2f32
+        }
+    }
+    if y <= 80i32 { return warm }
+    let sway = (simplex_value(table.temperature_noise.view_of(), fx / 8.0f64, fz / 8.0f64) * 8.0f64).to_f32()
+    warm - (sway + y.to_f32() - 80.0f32) * 0.05f32 / 40.0f32
 }
 
 priv fn simplex_corner(gradient: u8, x: f64, y: f64) -> f64 {
@@ -466,7 +486,7 @@ priv fn simplex_value(p: [u8], x: f64, y: f64) -> f64 {
 /// @derived net/minecraft/world/level/biome/BiomeSpecialEffects$GrassColorModifier.SWAMP
 priv fn BiomeColorTable.tint_at(table: BiomeColorTable, kind: u8, tint_mode: u8, wx: i64, wz: i64) -> (u8, u8, u8) {
     if tint_mode == TINT_GRASS && (kind == BIOME_SWAMP || kind == BIOME_MANGROVE_SWAMP)
-        && simplex_value(table.swamp_noise.view_of(), wx.to_f64() * 0.0225f64, wz.to_f64() * 0.0225f64) < -0.1f64
+        && simplex_value(table.info_noise.view_of(), wx.to_f64() * 0.0225f64, wz.to_f64() * 0.0225f64) < -0.1f64
     {
         return (0x4cu8, 0x76u8, 0x3cu8)
     }

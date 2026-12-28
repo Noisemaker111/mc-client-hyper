@@ -74,7 +74,15 @@ pub struct SectionMeshes {
 @inline
 pub fn pack_vertex_color(r: u8, g: u8, b: u8, shade_ao: f32) -> u32 {
     let clamped = if shade_ao < 0.0f32 { 0.0f32 } else if shade_ao > 1.0f32 { 1.0f32 } else { shade_ao }
-    let s8 = (clamped * 255.0f32 + 0.5f32).to_u32() & 255u32
+    pack_wrapped_color(r, g, b, clamped)
+}
+
+/// As above, but a shade past full keeps its low byte: a corner of a block's quad that reaches out of its cell can be
+/// blended past white, and vanilla draws it near black.
+/// @derived com/mojang/blaze3d/vertex/VertexConsumer.putBulkData
+@inline
+priv fn pack_wrapped_color(r: u8, g: u8, b: u8, shade_ao: f32) -> u32 {
+    let s8 = ((shade_ao * 255.0f32 + 0.5f32).to_i32() & 255i32).to_u32()
     r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (s8 << 24u32)
 }
 
@@ -135,11 +143,14 @@ pub fn vanilla_light_to_u8(level_f: f32) -> u8 {
     if v < 0i64 { 0u8 } else if v > 255i64 { 255u8 } else { v.to_u8() }
 }
 
+/// Beside a side's `cube_side_turn` (0..7): it merges with no other.
+priv const CELL_ALONE: u8 = 8u8
+
 @derive(Copy, Eq)
 priv struct CellMask {
     filled: bool
     render_pass: u8
-    rot_y: u8
+    turn: u8
     tile_id: u32
     tint_rgb: u32
     ao0: u8
@@ -160,7 +171,7 @@ priv fn empty_mask() -> CellMask {
     CellMask {
         filled: false,
         render_pass: PASS_AIR,
-        rot_y: 0u8,
+        turn: 0u8,
         tile_id: 0u32,
         tint_rgb: 0xff_ffffu32,
         ao0: 0u8, ao1: 0u8, ao2: 0u8, ao3: 0u8,
@@ -169,14 +180,7 @@ priv fn empty_mask() -> CellMask {
     }
 }
 
-/// Exact Vanilla 1.21.1 `Mth.getSeed(x, y, z)` + `SingleThreadedRandomSource.nextLong` +
-/// `WeightedBakedModel.getQuads` (`Math.abs((int)random.nextLong()) % total_weight`).
-/// @derived net/minecraft/util/Mth.getSeed & net/minecraft/world/level/levelgen/SingleThreadedRandomSource & net/minecraft/client/resources/model/WeightedBakedModel.getQuads
-priv fn vanilla_weighted_variant_index(wx: i32, wy: i32, wz: i32, total_weight: i32) -> u8 {
-    weighted_pick(wx, wy, wz, total_weight, false)
-}
-
-/// As above; a multipart first draws one long from the position and reseeds each part with it (`MultiPartBakedModel`).
+/// Which of `total_weight` a block's random seed picks, at its place; a multipart first draws one long from the position and reseeds each part with it (`MultiPartBakedModel`).
 /// @derived net/minecraft/client/resources/model/MultiPartBakedModel.getQuads
 priv fn weighted_pick(wx: i32, wy: i32, wz: i32, total_weight: i32, nested: bool) -> u8 {
     let x_term: i64 = (wx.wrapping_mul(3_129_871)).to_i64()
@@ -220,46 +224,6 @@ priv fn vanilla_block_offset(kind: u16, wx: i32, wz: i32) -> (f32, f32, f32) {
     let max_v: f32 = if kind == 2u16 { 0.2f32 } else if kind == 4u16 { 0.1f32 } else { 0.0f32 }
     let dy: f32 = ((((seed >> 4i64) & 15i64).to_f32() / 15.0f32) - 1.0f32) * max_v
     (dx, dy, dz)
-}
-
-/// Computes the exact Vanilla 1.21.1 per-block UV transform (`0=id, 1=90CW, 2=180, 3=270CW, 4=mirrorU, 5=mirrorV`)
-/// for multi-variant full-cube blockstates:
-/// - 4-way `[0, 90, 180, 270]` Y-rotation (`grass_block`, `dirt`, `sand`, `red_sand`, `podzol`, `mycelium`, `rooted_dirt`, `*_concrete_powder`)
-/// - 4-way mirrored+180 (`stone`, `deepslate`, `sculk`, `bedrock`, `infested_stone`, `infested_deepslate`)
-/// - 16-way X*Y rotation (`netherrack`)
-/// @derived assets/minecraft/blockstates/grass_block.json & stone.json & sculk.json & deepslate.json & netherrack.json
-priv fn vanilla_cube_face_uv_xform(st: u16, face_dir: u32, wx: i32, wy: i32, wz: i32) -> u8 {
-    // 1. 4-way Y-rotation (`0, 90, 180, 270`): rotates top (+Y) and bottom (-Y) faces.
-    if st == 9u16 || st == 10u16 || st == 13u16 || st == 112u16 || st == 117u16
-        || st == 7_270u16 || (st >= 12_744u16 && st <= 12_759u16) || st == 24_902u16
-    {
-        if face_dir != 0u32 && face_dir != 1u32 { return 0u8 }
-        return vanilla_weighted_variant_index(wx, wy, wz, 4)
-    }
-    // 2. 4-way `[normal, mirrored, y=180, mirrored+y=180]`: `stone`, `bedrock`, `infested_stone`, `sculk`, `deepslate (axis=y)`, `infested_deepslate (axis=y)`.
-    if st == 1u16 || st == 79u16 || st == 6_543u16 || st == 22_799u16 || st == 24_905u16 || st == 26_555u16 {
-        let idx = vanilla_weighted_variant_index(wx, wy, wz, 4)
-        if idx == 0u8 { return 0u8 }
-        if idx == 1u8 { return 4u8 }
-        if idx == 2u8 { return if face_dir == 0u32 || face_dir == 1u32 { 2u8 } else { 0u8 } }
-        return if face_dir == 0u32 || face_dir == 1u32 { 5u8 } else { 4u8 }
-    }
-    // 3. 16-way `x={0,90,180,270} x y={0,90,180,270}` (`netherrack`, `cube_all`).
-    if st == 5_849u16 {
-        let idx = vanilla_weighted_variant_index(wx, wy, wz, 16)
-        let rx = idx & 3u8
-        let ry = idx >> 2u8
-        if face_dir == 0u32 || face_dir == 1u32 {
-            // Top/bottom: X-rot 0/180 flips by 180; 90/270 brings vertical side face onto top/bottom, then Y rotates.
-            let base_r: u8 = if rx == 2u8 { 2u8 } else { 0u8 }
-            return (base_r + ry) & 3u8
-        }
-        // Side faces: rotated around X by `rx*90` on E/W, flipped by `180` when `rx == 2`.
-        if face_dir == 2u32 { return (4u8 - rx) & 3u8 }
-        if face_dir == 3u32 { return rx }
-        return if rx == 2u8 { 2u8 } else { 0u8 }
-    }
-    0u8
 }
 
 /// Exact Vanilla 1.21.1 `BlockBehaviour.getShadeBrightness` (`0.2f` for full-collision blocks
@@ -314,10 +278,10 @@ priv fn push_lit_quad_uv4_ao(
 ) {
     let base: u32 = verts.len().to_u32()
     let shade = if shade_on { face_directional_shade(face_dir) } else { 1.00f32 }
-    let c0 = pack_vertex_color(tr, tg, tb, shade * ao0)
-    let c1 = pack_vertex_color(tr, tg, tb, shade * ao1)
-    let c2 = pack_vertex_color(tr, tg, tb, shade * ao2)
-    let c3 = pack_vertex_color(tr, tg, tb, shade * ao3)
+    let c0 = pack_wrapped_color(tr, tg, tb, shade * ao0)
+    let c1 = pack_wrapped_color(tr, tg, tb, shade * ao1)
+    let c2 = pack_wrapped_color(tr, tg, tb, shade * ao2)
+    let c3 = pack_wrapped_color(tr, tg, tb, shade * ao3)
     verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: uv0.0, v: uv0.1, tile_id, packed_color: c0, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s0, b0) })
     verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: uv1.0, v: uv1.1, tile_id, packed_color: c1, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s1, b1) })
     verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: uv2.0, v: uv2.1, tile_id, packed_color: c2, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s2, b2) })
@@ -414,7 +378,7 @@ priv fn push_lit_quad(
 priv fn mask_same_cell(a: CellMask, b: CellMask) -> bool {
     a.filled && b.filled
         && a.render_pass == b.render_pass
-        && a.rot_y == b.rot_y
+        && a.turn == b.turn
         && a.tile_id == b.tile_id && a.tint_rgb == b.tint_rgb
         && a.ao0 == b.ao0 && a.ao1 == b.ao1 && a.ao2 == b.ao2 && a.ao3 == b.ao3
         && a.sky0 == b.sky0 && a.sky1 == b.sky1 && a.sky2 == b.sky2 && a.sky3 == b.sky3
@@ -424,7 +388,7 @@ priv fn mask_same_cell(a: CellMask, b: CellMask) -> bool {
 /// True when vertex AO/light is constant along the horizontal `u` axis (`p0==p3` and `p1==p2`),
 /// allowing exact horizontal greedy strip merging with bit-identical smooth shading.
 priv fn mask_is_u_const(a: CellMask) -> bool {
-    a.rot_y == 0u8
+    a.turn == 0u8
         && a.ao0 == a.ao3 && a.ao1 == a.ao2
         && a.sky0 == a.sky3 && a.sky1 == a.sky2
         && a.blk0 == a.blk3 && a.blk1 == a.blk2
@@ -433,7 +397,7 @@ priv fn mask_is_u_const(a: CellMask) -> bool {
 /// True when vertex AO/light is constant along the vertical `v` axis (`p0==p1` and `p3==p2`),
 /// allowing exact vertical greedy strip merging with bit-identical smooth shading.
 priv fn mask_is_v_const(a: CellMask) -> bool {
-    a.rot_y == 0u8
+    a.turn == 0u8
         && a.ao0 == a.ao1 && a.ao3 == a.ao2
         && a.sky0 == a.sky1 && a.sky3 == a.sky2
         && a.blk0 == a.blk1 && a.blk3 == a.blk2
@@ -1043,35 +1007,6 @@ pub fn light_as_entities(mut mesh: ChunkMesh) {
     }
 }
 
-/// Quads from `first` on, shaded as blocks, take an entity's two diffuse lights by their normal instead.
-/// @derived assets/minecraft/shaders/core/rendertype_entity_cutout.vsh
-priv fn light_quads_as_entity(mut verts: Vec<Vertex>, first: u64) {
-    let i = first
-    while i + 3u64 < verts.len() {
-        let (a, b, c) = (verts[i], verts[i + 1u64], verts[i + 2u64])
-        // A whole cube carries its shade in the fourth byte, any other box in its colour.
-        let apart = (a.packed_color >> 24u32) != 255u32
-        let was = if apart { 1.0f32 } else { face_directional_shade(a.packed_meta & 7u32) }
-        let lit = vanilla_entity_mix_light_f32((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z))
-        for k in i..i + 4u64 {
-            let v = verts[k]
-            let r = scale_channel(v.packed_color & 255u32, was, lit)
-            let g = scale_channel((v.packed_color >> 8u32) & 255u32, was, lit)
-            let bl = scale_channel((v.packed_color >> 16u32) & 255u32, was, lit)
-            v.packed_color = 0xff00_0000u32 | r | (g << 8u32) | (bl << 16u32)
-            verts[k] = v
-        }
-        i += 4u64
-    }
-}
-
-/// A colour channel with its block shade taken off (a face drawn without shade is already whole) and `lit` put on.
-priv fn scale_channel(c: u32, was: f32, lit: f32) -> u32 {
-    let whole = c.to_f32() / was
-    let v = (if whole > 255.0f32 { 255.0f32 } else { whole }) * lit + 0.5f32
-    if v > 255.0f32 { 255u32 } else { v.to_u32() }
-}
-
 /// Appends the baked model of `state_id` as part of an entity: meshed alone, then carried from the unit
 /// block at the origin through `pose` and lit with the entity's own light (`BlockRenderDispatcher.renderSingleBlock`).
 /// @derived net/minecraft/client/renderer/block/BlockRenderDispatcher.renderSingleBlock
@@ -1113,7 +1048,6 @@ priv fn append_single_block(
             v.packed_meta = (v.packed_meta & 255u32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
             verts.push(v)
         }
-        light_quads_as_entity(mut verts, base.to_u64())
         for ii in 0u64..parts[pi].indices.len() { inds.push(parts[pi].indices[ii] + base) }
         // A block drawn as part of an entity takes the two diffuse lights by its normal, not a block's face shades.
         let q0 = base.to_u64()
@@ -1250,18 +1184,9 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         let wx = ox + bx.to_f32()
                         let wy = oy + by.to_f32()
                         let wz = oz + bz.to_f32()
-                        let eps: f32 = 0.0015f32
-                        let (op0, op1, op2, op3) = if face_dir == 2u32 {
-                            ((wx + 1.0f32 + eps, wy + 1.0f32, wz + 1.0f32), (wx + 1.0f32 + eps, wy, wz + 1.0f32), (wx + 1.0f32 + eps, wy, wz), (wx + 1.0f32 + eps, wy + 1.0f32, wz))
-                        } else if face_dir == 3u32 {
-                            ((wx - eps, wy + 1.0f32, wz), (wx - eps, wy, wz), (wx - eps, wy, wz + 1.0f32), (wx - eps, wy + 1.0f32, wz + 1.0f32))
-                        } else if face_dir == 4u32 {
-                            ((wx, wy + 1.0f32, wz + 1.0f32 + eps), (wx, wy, wz + 1.0f32 + eps), (wx + 1.0f32, wy, wz + 1.0f32 + eps), (wx + 1.0f32, wy + 1.0f32, wz + 1.0f32 + eps))
-                        } else {
-                            ((wx + 1.0f32, wy + 1.0f32, wz - eps), (wx + 1.0f32, wy, wz - eps), (wx, wy, wz - eps), (wx, wy + 1.0f32, wz - eps))
-                        }
+                        let sides = side_corners(face_dir, (wx, wy, wz), (wx + 1.0f32, wy + 1.0f32, wz + 1.0f32))
                         push_lit_quad(
-                            mut cut_verts, mut cut_inds, op0, op1, op2, op3,
+                            mut cut_verts, mut cut_inds, sides[0u64], sides[1u64], sides[2u64], sides[3u64],
                             0.0f32, 0.0f32, 1.0f32, 1.0f32,
                             m.overlay_side_tile, face_dir, PASS_CUTOUT, false, true,
                             otr, otg, otb,
@@ -1271,17 +1196,20 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         cut_quads += 1u64
                     }
 
-                    let rot_y: u8 = vanilla_cube_face_uv_xform(
-                        raw_st,
-                        face_dir,
-                        job.key.cx * 16 + bx.to_i32(),
-                        job.key.sy * 16 + by.to_i32(),
-                        job.key.cz * 16 + bz.to_i32(),
-                    )
+                    let turn: u8 = if m.turns_total > 0u8 {
+                        let pick = weighted_pick(
+                            job.key.cx * 16 + bx.to_i32(), job.key.sy * 16 + by.to_i32(), job.key.cz * 16 + bz.to_i32(), m.turns_total.to_i32(), false,
+                        )
+                        reg.cube_turns[m.turns_start.to_u64() + pick.to_u64() * 6u64 + face_dir.to_u64()]
+                    } else {
+                        0u8
+                    }
+                    // A side under a grass edge stays a quad of its own: the two must lie exactly as deep.
+                    if m.overlay_side_tile != 0u32 && face_dir >= 2u32 { turn = turn | CELL_ALONE }
                     mask[idx] = CellMask {
                         filled: true,
                         render_pass: m.render_pass,
-                        rot_y,
+                        turn,
                         tile_id: tile,
                         tint_rgb: pack_rgb_u32(tr, tg, tb),
                         ao0, ao1, ao2, ao3,
@@ -1426,22 +1354,14 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                             cell.blk0, cell.blk1, cell.blk2, cell.blk3,
                         )
                         tr_quads += 1u64
-                    } else if cell.rot_y != 0u8 {
-                        let (uv0, uv1, uv2, uv3) = if cell.rot_y == 4u8 {
-                            // Mirror U (`cube_mirrored.json`: `uv: [16, 0, 0, 16]`)
-                            ((1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32), (0.0f32, 0.0f32))
-                        } else if cell.rot_y == 5u8 {
-                            // Mirror U + 180° = Mirror V
-                            ((0.0f32, 1.0f32), (0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32))
-                        } else if face_dir == 1u32 {
-                            if cell.rot_y == 1u8 { ((1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32)) }
-                            else if cell.rot_y == 2u8 { ((1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32)) }
-                            else { ((0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32)) }
-                        } else {
-                            if cell.rot_y == 1u8 { ((0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32)) }
-                            else if cell.rot_y == 2u8 { ((1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32)) }
-                            else { ((1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32)) }
-                        }
+                    } else if cell.turn != 0u8 {
+                        let shown: [(f32, f32); 4] = [(0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32)]
+                        let from = (cell.turn & 3u8).to_u64()
+                        let step: u64 = if (cell.turn & 4u8) != 0u8 { 3u64 } else { 1u64 }
+                        let uv0 = shown[from]
+                        let uv1 = shown[(from + step) % 4u64]
+                        let uv2 = shown[(from + 2u64 * step) % 4u64]
+                        let uv3 = shown[(from + 3u64 * step) % 4u64]
                         let mid = (0.5f32, 0.5f32)
                         push_lit_quad_uv4_ao(
                             mut op_verts, mut op_inds,
@@ -1702,7 +1622,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
     op_raw += fluid_op_raw; op_quads += fluid_op_quads
     tr_raw += fluid_tr_raw; tr_quads += fluid_tr_quads
 
-    // 3. Non-cube pass: Cross vegetation, Mojang JSON rotated multi-element models
+    // 3. Non-cube pass: Mojang JSON rotated multi-element models
     //    (stairs, slabs, doors, wall torches, snow layers, rails), and Mojang JSON multipart models
     //    (fences, cobblestone walls, glass panes, iron bars)!
     for by in 0i64..16i64 {
@@ -1725,37 +1645,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 let wy_o = wy + off_y
                 let wz_o = wz + off_z
 
-                if m.shape_kind == SHAPE_CROSS {
-                    let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
-                    let eff_blk = if m.light_emission > loc_blk { m.light_emission } else { loc_blk }
-                    let s8 = vanilla_light_to_u8(loc_sky.to_f32())
-                    let b8 = vanilla_light_to_u8(eff_blk.to_f32())
-                    let (tr, tg, tb) = section_job_tint(job, reg, bx, by, bz, m.tint_mode)
-                    // `block/cross`: 0.8..15.2 px, turned 45 degrees and rescaled by 1/cos(45).
-                    let lo = 0.05f32
-                    let hi = 0.95f32
-                    // Each plane has a north and a south face, each reading the texture from its own left.
-                    let planes: [(f32, f32); 2] = [(lo, hi), (hi, lo)]
-                    for k in 0u64..2u64 {
-                        let (za, zb) = planes[k]
-                        let a_top = (wx + lo, wy_o + 1.0f32, wz_o + za); let a_low = (wx + lo, wy_o, wz_o + za)
-                        let b_low = (wx + hi, wy_o, wz_o + zb); let b_top = (wx + hi, wy_o + 1.0f32, wz_o + zb)
-                        push_lit_quad(
-                            mut cut_verts, mut cut_inds, a_top, a_low, b_low, b_top,
-                            0.0f32, 0.0f32, 1.0f32, 1.0f32, m.tile_up, FACE_ONE_SIDED, PASS_CUTOUT, true, false,
-                            tr, tg, tb,
-                            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                        )
-                        push_lit_quad(
-                            mut cut_verts, mut cut_inds, b_top, b_low, a_low, a_top,
-                            0.0f32, 0.0f32, 1.0f32, 1.0f32, m.tile_up, FACE_ONE_SIDED, PASS_CUTOUT, true, false,
-                            tr, tg, tb,
-                            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                        )
-                    }
-                    cut_raw += 4u64
-                    cut_quads += 4u64
-                } else if m.shape_kind == SHAPE_ELEMENTS {
+                if m.shape_kind == SHAPE_ELEMENTS {
                     if reg.lectern_base > 0u16 && raw_st >= reg.lectern_base && raw_st < reg.lectern_base + 16u16 && (raw_st - reg.lectern_base) % 4u16 < 2u16 {
                         let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
                         // `facing` order north, south, west, east; `yRot` of `facing.getClockWise()`.

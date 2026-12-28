@@ -1,7 +1,5 @@
-/// Real Vanilla Minecraft 1.21.1 GPU-instanced weather curtain builder (`rain.png` & `snow.png`),
-/// driven live by Protocol 767 `GameEvent (0x22)` (`EndRaining`, `BeginRaining`, `RainLevelChange`,
-/// `ThunderLevelChange`), biome precipitation rules, and per-column world roof heightmaps so
-/// rain & snow never fall indoors or inside Nether/End dimensions!
+/// Falling rain and snow: which columns around the eye have it, how high, how lit and how fast, driven by the server's
+/// `GameEvent (0x22)`. `wgsl_weather_shader` draws them.
 namespace voxel_client
 
 pub const WEATHER_PRECIP_NONE: u8 = 0u8
@@ -23,60 +21,53 @@ pub fn vanilla_celestial_angle_rad(time_of_day: i64) -> f32 {
     tod * 6.2831853f32
 }
 
-/// Returns Vanilla 1.21.1 precipitation kind (`NONE`, `RAIN`, `SNOW`) for `(dimension, biome_kind)`.
-/// Nether (`DIM-1`), The End (`DIM1`), deserts, badlands, and savannas never precipitate;
-/// frozen/snowy biomes precipitate snow (`snow.png`), temperate/wet biomes precipitate rain (`rain.png`).
-/// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain
-pub fn biome_precipitation_kind(dim: u8, biome_kind: u8) -> u8 {
-    if dim != DIM_OVERWORLD {
+/// What falls at a place: nothing in dry biomes and other dimensions, snow where it is colder than 0.15, else rain.
+/// @derived net/minecraft/world/level/biome/Biome.getPrecipitationAt
+pub fn precipitation_at(table: BiomeColorTable, dim: u8, biome_kind: u8, x: i32, y: i32, z: i32) -> u8 {
+    if dim != DIM_OVERWORLD || biome_kind == BIOME_DESERT || biome_kind == BIOME_SAVANNA || biome_kind == BIOME_BADLANDS || biome_kind == BIOME_THE_VOID {
         return WEATHER_PRECIP_NONE
     }
-    if biome_kind == BIOME_DESERT || biome_kind == BIOME_SAVANNA || biome_kind == BIOME_BADLANDS {
-        return WEATHER_PRECIP_NONE
-    }
-    if biome_kind == BIOME_SNOWY_PLAINS
-        || biome_kind == BIOME_SNOWY_TAIGA
-        || biome_kind == BIOME_FROZEN_RIVER
-        || biome_kind == BIOME_FROZEN_OCEAN
-        || biome_kind == BIOME_SNOWY_BEACH
-        || biome_kind == BIOME_GROVE
-        || biome_kind == BIOME_SNOWY_SLOPES
-        || biome_kind == BIOME_JAGGED_PEAKS
-    {
-        return WEATHER_PRECIP_SNOW
-    }
-    WEATHER_PRECIP_RAIN
+    if table.temperature_at(biome_kind, x, y, z) >= 0.15f32 { WEATHER_PRECIP_RAIN } else { WEATHER_PRECIP_SNOW }
 }
 
-/// Scans downward in `world` at column `(wx, wz)` from `max_y` to `min_y` to find the highest
-/// rain-blocking solid/liquid roof Y so weather curtains clip cleanly at roofs, trees, and ground!
-/// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain
-priv fn column_weather_floor_y(world: VoxelWorld, reg: BakedRegistry, wx: i32, wz: i32, min_y: i32, max_y: i32) -> f32 {
-    let y = max_y
-    while y >= min_y {
-        let st = world.get_block(wx, y, wz)
-        if !is_air_state(st) {
-            if reg.is_solid_collider(st) || is_water_state(st) || is_lava_state(st) {
-                return (y + 1).to_f32()
-            }
+/// The height rain stops at in a column: over its highest solid or liquid block, or the floor of the world.
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types.MOTION_BLOCKING
+priv fn rain_height(world: VoxelWorld, reg: BakedRegistry, wx: i32, wz: i32) -> i32 {
+    let lowest = dim_min_section_y(world.dimension)
+    let (cx, cz) = (floor_div_16(wx), floor_div_16(wz))
+    let top = lowest - 1i32
+    if world.column_ys.get_view(ChunkColKey { cx, cz }) is .Some(ys) {
+        for i in 0u64..ys.len() { if ys[i] > top { top = ys[i] } }
+    }
+    let (lx, lz) = (floor_mod_16(wx).to_u64(), floor_mod_16(wz).to_u64())
+    for down in 0i32..=top - lowest {
+        let sy = top - down
+        let .Some(section) = world.sections.get_view(SectionKey { cx, sy, cz }) else { continue }
+        for under in 0u64..16u64 {
+            let ly = 15u64 - under
+            let st = section.get_idx(chunk_index(lx, ly, lz))
+            if !is_air_state(st) && (reg.is_solid_collider(st) || is_water_state(st) || is_lava_state(st)) { return sy * 16i32 + ly.to_i32() + 1i32 }
         }
-        y -= 1
     }
-    min_y.to_f32()
+    lowest * 16i32
 }
 
-/// Deterministic column hash `0..65535` for Mojang rain/snow strip selection and phase stagger.
-/// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain
+/// `RandomSource.create(x * x * 3121 + x * 45238971 ^ z * z * 418711 + z * 13761)` in `int`s.
 @overflow(wrap)
-priv fn weather_col_hash(wx: i32, wz: i32) -> u32 {
-    let h = (wx * 312_103) ^ (wz * 45_238_971) ^ (wx * wz * 17)
-    let u = h.to_u32()
-    ((u ^ (u >> 13u32)) * 2_654_435_761u32) >> 16u32
+priv fn column_seed(x: i32, z: i32) -> u64 {
+    ((x * x * 3_121i32 + x * 45_238_971i32) ^ (z * z * 418_711i32 + z * 13_761i32)).to_i64().to_u64()
 }
 
-/// Packs up to `(2*R+1)^2` (625) GPU-instanced weather curtain descriptors (32 bytes each:
-/// `vec4(wx+0.5, y_bot, wz+0.5, y_top)` + `vec4(is_snow, stripe_0_3, phase_0_1, alpha)`)
-/// around camera `(cam_x, cam_y, cam_z)`. Returns `(packed_bytes, instance_count, snow_count)`.
+/// How many ticks ahead of its neighbours a column of rain falls.
+@overflow(wrap)
+priv fn column_lead(x: i32, z: i32) -> i32 {
+    (x * x * 3_121i32 + x * 45_238_971i32 + z * z * 418_711i32 + z * 13_761i32) & 255i32
+}
+
+/// One curtain of 32 bytes for each column within ten blocks of the eye where something falls, eight floats each:
+/// the column's middle `x`, its foot plus its light as a fraction (sky and block level, four bits each), the middle `z`, and
+/// its top plus a half where it is snow; then rain's speed and lead, or snow's sway: where across its picture it starts and
+/// how fast it moves, and the same along it. Returns the bytes, how many curtains, and how many of them are snow.
 /// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain & assets/minecraft/textures/environment/rain.png & assets/minecraft/textures/environment/snow.png
 pub fn build_weather_instances(
     world: VoxelWorld,
@@ -87,56 +78,43 @@ pub fn build_weather_instances(
     rain_level: f32,
     force_snow: bool,
 ) -> (Vec<u8>, u32, u32) {
-    let has_weather = world.dimension == DIM_OVERWORLD && rain_level > 0.01f32
-    if !has_weather {
-        return ([], 0u32, 0u32)
-    }
+    if world.dimension != DIM_OVERWORLD || rain_level <= 0.0f32 { return ([], 0u32, 0u32) }
     let r = WEATHER_RADIUS_BLOCKS
-    let max_cols = ((2 * r + 1) * (2 * r + 1)).to_u64()
-    let out = std.bytes.Bytes.with_capacity(max_cols * WEATHER_INSTANCE_BYTES)
+    let out = std.bytes.Bytes.with_capacity(((2 * r + 1) * (2 * r + 1)).to_u64() * WEATHER_INSTANCE_BYTES)
     let count: u32 = 0u32
     let snow_count: u32 = 0u32
-
-    if has_weather {
-        let cx = floor_f32_to_i32(cam_x)
-        let cy = floor_f32_to_i32(cam_y)
-        let cz = floor_f32_to_i32(cam_z)
-        let y_lo = cy - r
-        let y_hi = cy + r
-        let scan_hi = cy + 36
-        for dz in -r..=r {
-            for dx in -r..=r {
-                if dx == 0 && dz == 0 { continue }
-                let wx = cx + dx
-                let wz = cz + dz
-                let bi = world.get_biome_at(wx, cy, wz)
-                let precip = if force_snow { WEATHER_PRECIP_SNOW } else { biome_precipitation_kind(world.dimension, bi) }
-                if precip == WEATHER_PRECIP_NONE { continue }
-
-                let floor_y = column_weather_floor_y(world, reg, wx, wz, y_lo, scan_hi)
-                let top_y = y_hi.to_f32()
-                if floor_y >= top_y - 0.5f32 { continue }
-                let bot_y = if floor_y < y_lo.to_f32() { y_lo.to_f32() } else { floor_y }
-
-                let h = weather_col_hash(wx, wz)
-                let stripe = (h & 3u32).to_f32()
-                let phase = ((h >> 2u32) & 1023u32).to_f32() / 1024.0f32
-                let is_snow = if precip == WEATHER_PRECIP_SNOW { 1.0f32 } else { 0.0f32 }
-                if precip == WEATHER_PRECIP_SNOW { snow_count += 1u32 }
-                let alpha = if rain_level > 1.0f32 { 1.0f32 } else { rain_level }
-
-                out.push_u32_le((wx.to_f32() + 0.5f32).to_bits())
-                out.push_u32_le(bot_y.to_bits())
-                out.push_u32_le((wz.to_f32() + 0.5f32).to_bits())
-                out.push_u32_le(top_y.to_bits())
-                out.push_u32_le(is_snow.to_bits())
-                out.push_u32_le(stripe.to_bits())
-                out.push_u32_le(phase.to_bits())
-                out.push_u32_le(alpha.to_bits())
-                count += 1u32
+    let (cx, cy, cz) = (floor_f32_to_i32(cam_x), floor_f32_to_i32(cam_y), floor_f32_to_i32(cam_z))
+    for wz in cz - r..=cz + r {
+        for wx in cx - r..=cx + r {
+            // The eye's own column has no direction to stand across, and vanilla's is never seen.
+            if wx == cx && wz == cz { continue }
+            let kind = world.get_biome_at(wx, cy, wz)
+            if precipitation_at(reg.biomes, world.dimension, kind, wx, cy, wz) == WEATHER_PRECIP_NONE { continue }
+            let ground = rain_height(world, reg, wx, wz)
+            let foot = if cy - r < ground { ground } else { cy - r }
+            let top = if cy + r < ground { ground } else { cy + r }
+            if foot == top { continue }
+            let snow = force_snow || precipitation_at(reg.biomes, world.dimension, kind, wx, foot, wz) == WEATHER_PRECIP_SNOW
+            let (sky, block) = world.get_light(wx, if ground < cy { cy } else { ground }, wz)
+            let dice = JavaRandom.seeded(column_seed(wx, wz))
+            let fall: [f32; 4] = [0.0f32; 4]
+            if snow {
+                snow_count += 1u32
+                fall[0u64] = dice.next_f64().to_f32()
+                fall[1u64] = 0.01f32 * dice.next_gaussian().to_f32()
+                fall[2u64] = dice.next_f64().to_f32()
+                fall[3u64] = 0.001f32 * dice.next_gaussian().to_f32()
+            } else {
+                fall[0u64] = 3.0f32 + dice.next_f32()
+                fall[1u64] = column_lead(wx, wz).to_f32()
             }
+            out.push_u32_le((wx.to_f32() + 0.5f32).to_bits())
+            out.push_u32_le((foot.to_f32() + (sky.to_u32() * 16u32 + block.to_u32()).to_f32() / 256.0f32).to_bits())
+            out.push_u32_le((wz.to_f32() + 0.5f32).to_bits())
+            out.push_u32_le((top.to_f32() + if snow { 0.5f32 } else { 0.0f32 }).to_bits())
+            for i in 0u64..4u64 { out.push_u32_le(fall[i].to_bits()) }
+            count += 1u32
         }
     }
-
     (std.bytes.Bytes.into_vec(move out), count, snow_count)
 }

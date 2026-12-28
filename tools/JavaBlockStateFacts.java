@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import net.minecraft.SharedConstants;
+import net.minecraft.client.renderer.ItemBlockRenderTypes;
+import net.minecraft.client.renderer.RenderType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -82,7 +84,7 @@ public class JavaBlockStateFacts {
 
     /**
      * What the state does to the light around it: 1 stands in the way of a diagonal cell, 2 lets no light through its cell,
-     * 4 collides as a whole block, 8 darkens the corners it touches.
+     * 4 collides as a whole block, 8 darkens the corners it touches. Then 16 times its layer: 0 solid, 1 cutout, 2 translucent.
      */
     static int shading(BlockState state) {
         EmptyBlockGetter none = EmptyBlockGetter.INSTANCE;
@@ -91,7 +93,17 @@ public class JavaBlockStateFacts {
         return (state.isViewBlocking(none, BlockPos.ZERO) && state.getLightBlock(none, BlockPos.ZERO) != 0 ? 1 : 0)
             + (state.isSolidRender(none, BlockPos.ZERO) ? 2 : 0)
             + (state.isCollisionShapeFullBlock(none, BlockPos.ZERO) ? 4 : 0)
-            + (brightness == 1f ? 0 : 8);
+            + (brightness == 1f ? 0 : 8) + 16 * layer(state);
+    }
+
+    /** The layer the block's model is drawn in, with fancy leaves. */
+    static int layer(BlockState state) {
+        ItemBlockRenderTypes.setFancy(true);
+        RenderType type = ItemBlockRenderTypes.getChunkRenderType(state);
+        if (type == RenderType.solid()) return 0;
+        if (type == RenderType.cutout() || type == RenderType.cutoutMipped()) return 1;
+        if (type == RenderType.translucent() || type == RenderType.tripwire()) return 2;
+        throw new IllegalStateException(state + " is drawn in " + type);
     }
 
     /**
@@ -155,7 +167,7 @@ public class JavaBlockStateFacts {
         String text = """
             // Each block state's light, face occlusion shapes and properties, as vanilla 1.21.1's `BlockState` answers.
             // Written by `tools/JavaBlockStateFacts.java`; regenerate rather than edit.
-            // @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getLightEmission & getFaceOcclusionShape & canOcclude & getShadeBrightness & isViewBlocking & isSolidRender & isCollisionShapeFullBlock & skipRendering
+            // @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getLightEmission & getFaceOcclusionShape & canOcclude & getShadeBrightness & isViewBlocking & isSolidRender & isCollisionShapeFullBlock & skipRendering & net/minecraft/client/renderer/ItemBlockRenderTypes.getChunkRenderType
 
             namespace voxel_client
 
@@ -169,7 +181,7 @@ public class JavaBlockStateFacts {
             pub const STATE_PLACEMENT_RUNS: str = "%s"
 
             /// `count shading` runs over the states in order: 1 hides a diagonal cell, 2 solid to light, 4 a whole block to walk
-            /// on, 8 darkens the corners it touches.
+            /// on, 8 darkens the corners it touches, and 16 times the layer its model is drawn in: solid, cutout, translucent.
             pub const STATE_SHADING_RUNS: str = "%s"
 
             /// `count join` runs over the states in order: 0, or for a block that leaves out faces against its own kind its number
