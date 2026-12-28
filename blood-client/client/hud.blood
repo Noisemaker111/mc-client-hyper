@@ -532,12 +532,15 @@ pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
             } else if code == 114u8 || chat_formatting_rgb(code) is .Some(_) {
                 bold = false
             }
-            i += 3u64
+            // The whole letter after the sign is the code, however many bytes it is.
+            let (_, past) = letter_at(raw, i + 2u64)
+            i = past
             continue
         }
-        let adv = reg.char_advance(raw[i])
+        let (letter, next) = letter_at(raw, i)
+        let adv = reg.letter_advance(letter)
         total_px += if bold { adv + 1u32 } else { adv }
-        i += 1u64
+        i = next
     }
     total_px.to_f32() * scale
 }
@@ -578,62 +581,81 @@ pub fn push_mc_text(
     let cy = if scale >= 1.0f32 { (y / scale).to_i32().to_f32() * scale } else { y }
     let cr = r; let cg = g; let cb = b
     let bold = false
+    let italic = false
+    let underlined = false
+    let struck = false
     let i: u64 = 0u64
     while i < raw.len() {
         if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
             let code = raw[i + 2u64]
-            if code == 114u8 { // 'r' reset
-                cr = r; cg = g; cb = b; bold = false
-            } else if code == 108u8 { // 'l' bold
+            if code == 108u8 { // 'l' bold
                 bold = true
+            } else if code == 109u8 { // 'm' strikethrough
+                struck = true
+            } else if code == 110u8 { // 'n' underline
+                underlined = true
+            } else if code == 111u8 { // 'o' italic
+                italic = true
+            } else if code == 114u8 { // 'r' reset
+                cr = r; cg = g; cb = b; bold = false; italic = false; underlined = false; struck = false
             } else if chat_formatting_rgb(code) is .Some((nr, ng, nb)) {
-                cr = nr; cg = ng; cb = nb; bold = false
+                cr = nr; cg = ng; cb = nb; bold = false; italic = false; underlined = false; struck = false
             }
-            i += 3u64
+            // The whole letter after the sign is the code, however many bytes it is.
+            let (_, past) = letter_at(raw, i + 2u64)
+            i = past
             continue
         }
-        let ch = raw[i]
-        let adv = reg.char_advance(ch)
-        if ch > 32u8 && ch < 128u8 {
-            let cell_x = SPRITE_FONT_ASCII_X + (ch.to_u32() & 15u32) * 8u32
-            let cell_y = SPRITE_FONT_ASCII_Y + (ch.to_u32() >> 4u32) * 8u32
+        let (letter, next) = letter_at(raw, i)
+        i = next
+        let adv = reg.letter_advance(letter)
+        let wide = if bold { adv + 1u32 } else { adv }
+        // Where the letter's cell is, how big it is drawn, and how far above the baseline it starts.
+        let (cell_x, cell_y, cell_w, cell_h, up) = if letter > 32u32 && letter < 128u32 {
             let raw_w = if adv > 1u32 { adv - 1u32 } else { 1u32 }
-            let draw_w = if raw_w > 8u32 { 8u32 } else { raw_w }
-            let dw = draw_w.to_f32() * scale
-            let dh = 8.0f32 * scale
-            if shadow {
-                push_sprite_rect_tinted(
-                    mut verts, mut inds, sw, sh,
-                    cx + scale, cy + scale, dw, dh,
-                    cell_x, cell_y, draw_w, 8u32,
-                    cr * 0.25f32, cg * 0.25f32, cb * 0.25f32, a,
-                )
-                if bold {
-                    push_sprite_rect_tinted(
-                        mut verts, mut inds, sw, sh,
-                        cx + scale * 2.0f32, cy + scale, dw, dh,
-                        cell_x, cell_y, draw_w, 8u32,
-                        cr * 0.25f32, cg * 0.25f32, cb * 0.25f32, a,
-                    )
-                }
-            }
-            push_sprite_rect_tinted(
-                mut verts, mut inds, sw, sh,
-                cx, cy, dw, dh,
-                cell_x, cell_y, draw_w, 8u32,
-                cr, cg, cb, a,
-            )
-            if bold {
-                push_sprite_rect_tinted(
-                    mut verts, mut inds, sw, sh,
-                    cx + scale, cy, dw, dh,
-                    cell_x, cell_y, draw_w, 8u32,
-                    cr, cg, cb, a,
-                )
-            }
+            (SPRITE_FONT_ASCII_X + (letter & 15u32) * 8u32, SPRITE_FONT_ASCII_Y + (letter >> 4u32) * 8u32, if raw_w > 8u32 { 8u32 } else { raw_w }, 8u32, 7i32)
+        } else if letter >= 128u32 && find_glyph(reg.font_glyphs.view_of(), letter) is .Some(glyph) {
+            (glyph.x, glyph.y, glyph.w, glyph.h, glyph.ascent)
+        } else {
+            (0u32, 0u32, 0u32, 0u32, 7i32)
         }
-        cx += (if bold { adv + 1u32 } else { adv }).to_f32() * scale
-        i += 1u64
+        // Where the letter's top stands, and for an italic one how far its ends lean: a quarter of a pixel
+        // for each it is above the line's fourth.
+        let top = cy + (7 - up).to_f32() * scale
+        let lean_top = if italic { (1.0f32 - 0.25f32 * (7 - up).to_f32()) * scale } else { 0.0f32 }
+        let lean_foot = if italic { lean_top - 0.25f32 * cell_h.to_f32() * scale } else { 0.0f32 }
+        // Everything of the shadow is behind everything of the letter, the lines through and under it too.
+        for layer in (if shadow { 0u64 } else { 1u64 })..2u64 {
+            let (off, shade) = if layer == 0u64 { (scale, 0.25f32) } else { (0.0f32, 1.0f32) }
+            // Bold is each letter drawn again a pixel along.
+            let passes: u64 = if cell_w == 0u32 { 0u64 } else if bold { 2u64 } else { 1u64 }
+            for p in 0u64..passes {
+                let from = verts.len()
+                push_sprite_rect_tinted(
+                    mut verts, mut inds, sw, sh,
+                    cx + off + p.to_u32().to_f32() * scale, top + off, cell_w.to_f32() * scale, cell_h.to_f32() * scale,
+                    cell_x, cell_y, cell_w, cell_h,
+                    cr * shade, cg * shade, cb * shade, a,
+                )
+                if italic { lean_quad(mut verts, from, lean_top * 2.0f32 / sw, lean_foot * 2.0f32 / sw) }
+            }
+            let left = cx + off - scale
+            let across = wide.to_f32() * scale + scale
+            if struck { push_solid_rect(mut verts, mut inds, sw, sh, left, cy + off + 3.5f32 * scale, across, scale, cr * shade, cg * shade, cb * shade, a) }
+            if underlined { push_solid_rect(mut verts, mut inds, sw, sh, left, cy + off + 8.0f32 * scale, across, scale, cr * shade, cg * shade, cb * shade, a) }
+        }
+        cx += wide.to_f32() * scale
+    }
+}
+
+/// Shifts the top edge of the sprite quad added at `from` by `top` and its foot by `foot`.
+priv fn lean_quad(mut verts: Vec<HudVertex>, from: u64, top: f32, foot: f32) {
+    // Upper left, lower left, lower right, upper right.
+    let shifts: [f32; 4] = [top, foot, foot, top]
+    for k in 0u64..4u64 {
+        let v = verts[from + k]
+        v.x = v.x + shifts[k]
+        verts[from + k] = v
     }
 }
 
@@ -1037,8 +1059,12 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let aged = state.chat_ages.len()
         let alpha = if !state.chat_input_open && aged + ci >= lines && aged + ci - lines < aged { chat_line_alpha(state.chat_ages[aged + ci - lines]) } else { 1.0f32 }
         if alpha <= 0.0f32 { continue }
-        visible_alpha.push(alpha)
-        visible_chat.push(raw_txt.clone())
+        // `ChatComponent.addMessageToDisplayQueue`: a message takes as many lines of 320 pixels as it needs.
+        let wrapped = wrap_chat(raw_txt, 320, reg)
+        for k in 0u64..wrapped.len() {
+            visible_alpha.push(alpha)
+            visible_chat.push(wrapped[k].clone())
+        }
     }
     if visible_chat.len() > 0u64 {
         // Ten unfocused lines; each backdrop spans the whole 320px chat width plus its margins, not its text.
@@ -1048,7 +1074,9 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let start_idx: u64 = if total_lines > max_show { total_lines - max_show } else { 0u64 }
         let shown = total_lines - start_idx
         let line_h = 9.0f32 * gui_scale
-        for ci in 0u64..shown {
+        // Newest first, as vanilla goes: a line's backdrop lies over what hangs out of the line below it.
+        for back in 0u64..shown {
+            let ci = shown - 1u64 - back
             let raw_txt = visible_chat[start_idx + ci]
             let alpha = visible_alpha[start_idx + ci]
             let row_from_bottom = (shown - 1u64 - ci).to_f32()
