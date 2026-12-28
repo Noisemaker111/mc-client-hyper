@@ -34,7 +34,11 @@ final class AskSky {
     static List<Holder<MobEffect>> EFFECTS;
 
     /** One moment: which dimension and biome, when, what weather, how deep, looking where, through what. */
-    record Moment(String about, int dimension, int biome, int time, float rain, float thunder, float y, float yaw, float pitch, int chunks, BlockState in, int effect, boolean bossFog, boolean bossDarkens) {}
+    record Moment(String about, int dimension, int biome, int time, float rain, float thunder, float y, float yaw, float pitch, int chunks, BlockState in, int effect, boolean bossFog, boolean bossDarkens, More more) {}
+    /** Another biome near: beyond a border `amount` quarts along an axis (how 1 to 3; the eye is in the third), or the one the water turns from,
+     * `amount` ms ago (4), or turned to and back from (5). And a lightning flash, its ticks left and how far into this one. */
+    record More(int how, int other, int amount, int flash, float partial) {}
+    static final More NOTHING = new More(0, 0, 0, 0, 1);
     static final List<Moment> moments = new ArrayList<>();
     static int PLAINS;
 
@@ -42,7 +46,10 @@ final class AskSky {
     static final float WEST = 90, EAST = -90;
 
     static void ask(String about, int dimension, int biome, int time, float rain, float thunder, float y, float yaw, float pitch, int chunks, BlockState in, int effect, boolean fog, boolean dark) {
-        moments.add(new Moment(about, dimension, biome, time, rain, thunder, y, yaw, pitch, chunks, in, effect, fog, dark));
+        moments.add(new Moment(about, dimension, biome, time, rain, thunder, y, yaw, pitch, chunks, in, effect, fog, dark, NOTHING));
+    }
+    static void near(String about, int dimension, int biome, int time, float weather, BlockState in, More more) {
+        moments.add(new Moment(about, dimension, biome, time, weather, weather, 100, WEST, 0, 12, in, -1, false, false, more));
     }
 
     static void questions() {
@@ -76,6 +83,17 @@ final class AskSky {
             if (e >= 0 || k > 0) ask("eye in " + in[k] + (e < 0 ? "" : ", " + new String[] { "night vision", "blindness", "darkness", "fire resistance" }[e]), d, home[d], t, 0, 0, 100, WEST, 0, 12, eyes[k], e, false, false);
         for (int d = 0; d < 3; d++) for (int c : new int[] { 2, 4, 8, 10, 16, 24, 32 }) for (int k = 0; k < 2; k++) ask("render distance", d, home[d], 6000, 0, 0, 100, WEST, 0, c, eyes[k], -1, false, false);
         for (int d = 0; d < 3; d++) for (int t : new int[] { 6000, 18000 }) { ask("boss fog", d, home[d], t, 0, 0, 100, WEST, 0, 12, AIR, -1, true, false); ask("boss darkens", d, home[d], t, 0, 0, 100, WEST, 0, 12, AIR, -1, false, true); }
+        String[] axes = { "x", "y", "z" };
+        for (String other : new String[] { "desert", "snowy_plains", "jungle", "swamp", "soul_sand_valley", "crimson_forest", "warped_forest", "basalt_deltas" }) {
+            int b = World.biomeId(other), d = List.of("desert", "snowy_plains", "jungle", "swamp").contains(other) ? 0 : 1;
+            for (int axis = 0; axis < 3; axis++) for (int edge : new int[] { -1, 0, 1, 3, 4 }) near("border with " + other + " | from quart " + edge + " along " + axes[axis] + ", the eye in 2", d, home[d], 6000, 0, AIR, new More(axis + 1, b, edge, 0, 1));
+            for (int t : new int[] { 12500, 18000 }) near("border with " + other + " | from quart 3 along x, the eye in 2", d, home[d], t, 0, AIR, new More(1, b, 3, 0, 1));
+        }
+        for (int t : new int[] { 6000, 13000, 18000 }) for (float w : new float[] { 0, 1 }) for (float[] f : new float[][] { { 2, 1 }, { 1, 0.25f }, { 1, 0.5f }, { 1, 0.9f } })
+            near("lightning flash | " + (int) f[0] + " ticks left, " + f[1] + " into this one", 0, PLAINS, t, w, AIR, new More(0, 0, 0, (int) f[0], f[1]));
+        for (String[] two : new String[][] { { "plains", "swamp" }, { "swamp", "plains" }, { "warm_ocean", "plains" }, { "frozen_ocean", "warm_ocean" }, { "lukewarm_ocean", "cold_ocean" } })
+            for (int how = 4; how < 6; how++) for (int ms : new int[] { 0, 500, 1250, 2500, 4000, 5000, 9000 })
+                near("eye in water, " + (how == 4 ? two[0] + " turning to " + two[1] : two[1] + " again after 2 s of " + two[0]) + " | " + ms + " ms ago", 0, World.biomeId(two[1]), 6000, 0, Blocks.WATER.defaultBlockState(), new More(how, World.biomeId(two[0]), ms, 0, 1));
     }
 
     static float fog(String channel) { return Vanilla.UNSAFE.getFloat(Vanilla.UNSAFE.staticFieldBase(Vanilla.field(FogRenderer.class, channel)), Vanilla.UNSAFE.staticFieldOffset(Vanilla.field(FogRenderer.class, channel))); }
@@ -132,9 +150,17 @@ final class AskSky {
         for (Moment m : moments) {
             Stage level = stages[m.dimension];
             Holder<Biome> biome = biomes.getHolderOrThrow(World.biomes.get(m.biome).key());
-            Vanilla.set(level, net.minecraft.world.level.Level.class, "biomeManager", new BiomeManager((x, y, z) -> biome, 0));
+            More more = m.more;
+            Holder<Biome> other = biomes.getHolderOrThrow(World.biomes.get(more.other).key());
+            BiomeManager here = new BiomeManager((x, y, z) -> {
+                if (more.how < 1 || more.how > 3) return biome;
+                int along = more.how == 1 ? x : more.how == 2 ? y - 23 : z; // the eye at 8.5, 100, 8.5 is in quart 2, 25, 2
+                return (more.amount > 2 ? along >= more.amount : along <= more.amount) ? other : biome;
+            }, 0), there = new BiomeManager((x, y, z) -> other, 0);
+            Vanilla.set(level, net.minecraft.world.level.Level.class, "biomeManager", here);
             level.setDayTime(m.time); level.getLevelData().setGameTime(m.time);
             level.setRainLevel(m.rain); level.setThunderLevel(m.thunder);
+            level.setSkyFlashTime(more.flash);
             level.everywhere = m.in;
             Vanilla.set(mc, game, "level", level);
             Vanilla.set(me, Entity.class, "level", level);
@@ -160,13 +186,28 @@ final class AskSky {
             q.writeByte(m.dimension); q.writeByte(m.biome); q.writeInt(m.time); q.writeInt(Float.floatToIntBits(m.rain)); q.writeInt(Float.floatToIntBits(m.thunder));
             q.writeInt(Float.floatToIntBits(m.y)); q.writeInt(Float.floatToIntBits(m.yaw)); q.writeInt(Float.floatToIntBits(m.pitch)); q.writeByte(m.chunks);
             q.writeShort(net.minecraft.world.level.block.Block.getId(m.in)); q.writeByte(m.effect + 1); q.writeByte((m.bossFog ? 1 : 0) | (m.bossDarkens ? 2 : 0));
+            q.writeByte(more.how); q.writeByte(more.other); q.writeInt(more.amount); q.writeInt(Float.floatToIntBits(net.minecraft.util.Mth.clamp(more.flash - more.partial, 0, 1)));
 
             o.writeUTF(m.about); o.writeUTF(DIMENSIONS[m.dimension]); o.writeUTF(World.biomes.get(m.biome).key().location().getPath());
             o.writeInt(m.time); o.writeFloat(m.rain); o.writeFloat(m.thunder); o.writeFloat(m.y); o.writeFloat(m.yaw); o.writeFloat(m.pitch); o.writeByte(m.chunks);
-            Vec3 sky = level.getSkyColor(eye, 1f), clouds = level.getCloudColor(1f);
+            Vec3 sky = level.getSkyColor(eye, more.partial), clouds = level.getCloudColor(1f);
             colour(o, sky.x, sky.y, sky.z); colour(o, clouds.x, clouds.y, clouds.z);
             Vanilla.set(null, FogRenderer.class, "biomeChangedTime", -1L);
-            FogRenderer.setupColor(camera, 1f, level, m.chunks, dark);
+            var clock = net.minecraft.Util.timeSource;
+            if (more.how > 3) {
+                // Into the water, a second later over the border, and for one that turns back two seconds later over it again.
+                int[] at = more.how == 4 ? new int[] { 1000, 2000 } : new int[] { 1000, 2000, 4000 };
+                for (int i = 0; i < at.length; i++) {
+                    long ns = at[i] * 1_000_000L;
+                    net.minecraft.Util.timeSource = () -> ns;
+                    Vanilla.set(level, net.minecraft.world.level.Level.class, "biomeManager", (at.length - i) % 2 == 0 ? there : here);
+                    FogRenderer.setupColor(camera, more.partial, level, m.chunks, dark);
+                }
+                long now = (at[at.length - 1] + more.amount) * 1_000_000L;
+                net.minecraft.Util.timeSource = () -> now;
+            }
+            FogRenderer.setupColor(camera, more.partial, level, m.chunks, dark);
+            net.minecraft.Util.timeSource = clock;
             colour(o, fog("fogRed"), fog("fogGreen"), fog("fogBlue"));
             o.writeBoolean(level.effects().isFoggyAt(8, 8) || m.bossFog);
             float far = m.chunks * 16;
@@ -179,11 +220,12 @@ final class AskSky {
             for (int i = 0; i < 4; i++) o.writeFloat(sunrise == null ? 0 : sunrise[i]);
             o.writeFloat(level.getSunAngle(1f)); o.writeFloat(level.getStarBrightness(1f)); o.writeByte(level.getMoonPhase());
             Vanilla.set(light, LightTexture.class, "updateLightTexture", true);
-            light.updateLightTexture(1f);
+            light.updateLightTexture(more.partial);
             for (int s = 0; s < 16; s++) for (int b = 0; b < 16; b++) { int c = pixels.getPixelRGBA(b, s); o.writeByte(c); o.writeByte(c >> 8); o.writeByte(c >> 16); }
         }
         Path to = Path.of(args[0]);
-        // The last moment's boss and effects are over.
+        // The last moment's boss, effects and flash are over.
+        for (Stage level : stages) level.setSkyFlashTime(0);
         for (String f : new String[] { "darkenWorldAmount", "darkenWorldAmountO" }) Vanilla.set(renderer, GameRenderer.class, f, 0f);
         me.getActiveEffectsMap().clear();
         Vanilla.set(me, Entity.class, "fluidOnEyes", Set.of());
