@@ -1,0 +1,135 @@
+/// Painting variants: their art from `client.jar`, and `PaintingRenderer`.
+namespace voxel_client
+
+/// The atlas rows the painting textures pack into, 64 by 8 blocks of 16px.
+pub const PAINTING_ATLAS_Y: u32 = 2_944u32
+priv const PAINTING_ATLAS_COLS: u64 = 64u64
+priv const PAINTING_ATLAS_ROWS: u64 = 8u64
+priv const PAINTING_TEXTURE_DIR: str = "assets/minecraft/textures/painting/"
+
+/// One variant: `asset_id`, size in blocks and the atlas position of its texture.
+pub struct PaintingArt {
+    pub name: str
+    pub w: u32
+    pub h: u32
+    pub x: u32
+    pub y: u32
+}
+
+/// Packs every `textures/painting/*.png` but the shared back into the painting rows, largest first.
+pub fn blit_painting_art(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut dst: [u8],
+    mut arts: Vec<PaintingArt>,
+) {
+    let names: Vec<str> = Vec.new()
+    let images: Vec<image.Image> = Vec.new()
+    let entries = archive.entries()
+    for i in 0u64..entries.len() {
+        let p = entries[i].path
+        if !p.starts_with(PAINTING_TEXTURE_DIR) || !p.ends_with(".png") || p.ends_with("/back.png") { continue }
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, p.clone()) is .Some(img) {
+            names.push(p[PAINTING_TEXTURE_DIR.len()..(p.len() - 4u64)].clone())
+            images.push(move img)
+        }
+    }
+    let used: Vec<bool> = Vec.filled<bool>(PAINTING_ATLAS_COLS * PAINTING_ATLAS_ROWS, false)
+    for rank in 0u32..16u32 {
+        let want_h = 4u32 - rank / 4u32
+        let want_w = 4u32 - rank % 4u32
+        for i in 0u64..names.len() {
+            if images[i].w != want_w * 16u32 || images[i].h != want_h * 16u32 { continue }
+            if claim_painting_cells(mut used, want_w.to_u64(), want_h.to_u64()) is .Some((cx, cy)) {
+                let x = cx.to_u32() * 16u32
+                let y = PAINTING_ATLAS_Y + cy.to_u32() * 16u32
+                blit_sprite_exact(mut dst, x, y, images[i].w, images[i].h, images[i])
+                arts.push(PaintingArt { name: names[i].clone(), w: want_w, h: want_h, x, y })
+            }
+        }
+    }
+}
+
+priv fn claim_painting_cells(mut used: Vec<bool>, w: u64, h: u64) -> Option<(u64, u64)> {
+    for cy in 0u64..(PAINTING_ATLAS_ROWS - h + 1u64) {
+        for cx in 0u64..(PAINTING_ATLAS_COLS - w + 1u64) {
+            let free = true
+            for y in cy..(cy + h) {
+                for x in cx..(cx + w) {
+                    if used[y * PAINTING_ATLAS_COLS + x] { free = false }
+                }
+            }
+            if !free { continue }
+            for y in cy..(cy + h) {
+                for x in cx..(cx + w) { used[y * PAINTING_ATLAS_COLS + x] = true }
+            }
+            return .Some((cx, cy))
+        }
+    }
+    .None
+}
+
+/// Every painting as a 1/16 thick slab facing its hanging direction: the variant's art in front,
+/// `painting/back.png` behind and along the edges, one block per tile.
+/// @derived net/minecraft/client/renderer/entity/PaintingRenderer.renderPainting
+pub fn append_paintings_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_PAINTING { continue }
+        // `villager_prof` carries the variant's id in the server's `painting_variant` registry.
+        let variant = ent.villager_prof.to_u64()
+        if variant >= world.painting_registry.len() { continue }
+        let found: u64 = reg.paintings.len()
+        for a in 0u64..reg.paintings.len() {
+            if world.painting_registry[variant] == "minecraft:${reg.paintings[a].name}" { found = a }
+        }
+        if found == reg.paintings.len() { continue }
+        let art_x = reg.paintings[found].x
+        let art_y = reg.paintings[found].y
+        let w = reg.paintings[found].w
+        let h = reg.paintings[found].h
+        let (sky8, blk8) = sample_entity_eye_light(world, ent)
+        let p = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+            .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
+        let rx = w.to_f32() * 0.5f32
+        let ry = h.to_f32() * 0.5f32
+        let t: f32 = 0.03125f32
+        let q = push_extra_quad(mut mesh.vertices, mut mesh.indices,
+            p.transform_pt(-rx, ry, -t), p.transform_pt(rx, ry, -t), p.transform_pt(rx, -ry, -t), p.transform_pt(-rx, -ry, -t),
+            art_x, art_y, 0, 0, (w * 16u32).to_i32(), (h * 16u32).to_i32(), 0.8f32, sky8, blk8, true)
+        let bx = SPRITE_PAINTING_BACK_X
+        let by = SPRITE_PAINTING_BACK_Y
+        for col in 0u32..w {
+            let x0 = col.to_f32() - rx
+            let x1 = x0 + 1.0f32
+            for row in 0u32..h {
+                let y0 = row.to_f32() - ry
+                let y1 = y0 + 1.0f32
+                q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
+                    p.transform_pt(x1, y1, t), p.transform_pt(x0, y1, t), p.transform_pt(x0, y0, t), p.transform_pt(x1, y0, t),
+                    bx, by, 0, 0, 16, 16, 0.8f32, sky8, blk8, true)
+            }
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
+                p.transform_pt(x0, ry, t), p.transform_pt(x1, ry, t), p.transform_pt(x1, ry, -t), p.transform_pt(x0, ry, -t),
+                bx, by, 0, 0, 16, 1, 1.0f32, sky8, blk8, true)
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
+                p.transform_pt(x0, -ry, -t), p.transform_pt(x1, -ry, -t), p.transform_pt(x1, -ry, t), p.transform_pt(x0, -ry, t),
+                bx, by, 0, 0, 16, 1, 0.5f32, sky8, blk8, true)
+        }
+        for row in 0u32..h {
+            let y0 = row.to_f32() - ry
+            let y1 = y0 + 1.0f32
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
+                p.transform_pt(-rx, y1, t), p.transform_pt(-rx, y1, -t), p.transform_pt(-rx, y0, -t), p.transform_pt(-rx, y0, t),
+                bx, by, 0, 0, 1, 16, 0.6f32, sky8, blk8, true)
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
+                p.transform_pt(rx, y1, -t), p.transform_pt(rx, y1, t), p.transform_pt(rx, y0, t), p.transform_pt(rx, y0, -t),
+                bx, by, 0, 0, 1, 16, 0.6f32, sky8, blk8, true)
+        }
+        mesh.raw_exposed_faces += q
+        mesh.greedy_quads += q
+    }
+}
