@@ -1,0 +1,138 @@
+/// The player moved among blocks as vanilla's own was: every tick's place, speed, look and all it gives off go into one number for each place.
+namespace voxel_client
+
+/// A few blocks in the air: the place vanilla's player was moved about in.
+priv struct AskedYard {
+    at: [i32; 3]
+    size: [i32; 3]
+    blocks: Vec<u16>
+    /// A chunk that has not come.
+    lacks: Option<[i32; 2]>
+}
+
+impl MovePlace for AskedYard {
+    fn state_at(p: AskedYard, x: i32, y: i32, z: i32) -> u16 {
+        if !p.loaded(x, z) { return STATE_AIR }
+        let i = x - p.at[0u64]
+        let j = y - p.at[1u64]
+        let k = z - p.at[2u64]
+        if i < 0 || j < 0 || k < 0 || i >= p.size[0u64] || j >= p.size[1u64] || k >= p.size[2u64] { return STATE_AIR }
+        p.blocks[((j * p.size[2u64] + k) * p.size[0u64] + i).to_u64()]
+    }
+    fn loaded(p: AskedYard, x: i32, z: i32) -> bool {
+        if p.lacks is .Some(c) { return (x >> 4i32) != c[0u64] || (z >> 4i32) != c[1u64] }
+        true
+    }
+}
+
+priv fn Question.wide(mut q: Question) -> u64 { let high = q.int().to_u32().to_u64(); (high << 32u64) | q.int().to_u32().to_u64() }
+priv fn Question.small(mut q: Question) -> i32 { let v = q.byte().to_i32(); if v > 127 { v - 256 } else { v } }
+
+priv fn asked_below(mut seed: u64, below: u64) -> u64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1_442_695_040_888_963_407u64)
+    (seed >> 33u64) % below
+}
+
+/// What a tick gave off, written as the recorder writes it, and done to the yard where it changes a block.
+priv fn asked_told(m: Mover, mut yard: AskedYard) -> str {
+    let out = ""
+    for i in 0u64..m.gave.len() {
+        match m.gave[i] {
+            .Sound { name, source, at, volume, pitch } => { out.push("sound $name $source ${asked_bits(at)} ${(volume + 0.0f32).to_bits()} ${(pitch + 0.0f32).to_bits()}\n") }
+            .Starts { name, volume, pitch } => { out.push("start $name ${(volume + 0.0f32).to_bits()} ${(pitch + 0.0f32).to_bits()}\n") }
+            .Particle { name, state, at, v } => { out.push("particle $name $state ${asked_bits(at)} ${asked_bits(v)}\n") }
+            .Block { at, state } => {
+                out.push("block ${at[0u64]} ${at[1u64]} ${at[2u64]} $state\n")
+                let x = at[0u64] - yard.at[0u64]
+                let y = at[1u64] - yard.at[1u64]
+                let z = at[2u64] - yard.at[2u64]
+                yard.blocks[((y * yard.size[2u64] + z) * yard.size[0u64] + x).to_u64()] = state
+            }
+            .Packet { bytes } => {
+                out.push("packet")
+                for k in 0u64..bytes.len() { out.push(" ${bytes[k]}") }
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn asked_bits(v: [f64; 3]) -> str { "${(v[0u64] + 0.0).to_bits()} ${(v[1u64] + 0.0).to_bits()} ${(v[2u64] + 0.0).to_bits()}" }
+
+priv fn asked_two(a: f32, b: f32) -> u64 { ((a + 0.0f32).to_bits().to_u64() << 32u64) | (b + 0.0f32).to_bits().to_u64() }
+
+priv fn asked_flags<P: MovePlace>(m: Mover, place: P, room: MoveRoom) -> u64 {
+    let on: [bool; 10] = [m.on_ground, m.hit_side, m.sprinting, m.swims(), m.crouching, m.flying, m.gliding, m.in_water, m.under_water, on_climbable(m, place, room)]
+    let v = m.pose.to_u64() << 10u64
+    for i in 0u64..10u64 { if on[i] { v = v | (1u64 << i) } }
+    v
+}
+
+pub fn answer_movement(mut q: Question, mut out: std.bytes.Bytes) {
+    let room = MoveRoom.load()
+    let places = q.int().to_u64()
+    for _ in 0u64..places {
+        let seed = q.wide()
+        let from = seed
+        let size: [i32; 3] = [q.small(), q.small(), q.small()]
+        let full: Vec<u64> = []
+        for _ in 0..size[1u64] { full.push(q.byte().to_u64()) }
+        let palette: Vec<u16> = []
+        for _ in 0u64..q.byte().to_u64() { palette.push(q.short().to_u64().to_u16()) }
+        let at: [i32; 3] = [q.int(), q.int(), q.int()]
+        let blocks: Vec<u16> = []
+        for y in 0u64..full.len() {
+            for _ in 0..size[0u64] * size[2u64] {
+                blocks.push(if asked_below(mut seed, 100u64) < full[y] { palette[asked_below(mut seed, palette.len())] } else { STATE_AIR })
+            }
+        }
+        let yard = AskedYard { at, size, blocks, lacks: .None }
+        let f = q.int()
+        let air = q.short().to_u64().to_i32()
+        let jump = q.small()
+        let lift = q.small()
+        let a: [f64; 12] = [0.0; 12]
+        for i in 0u64..12u64 { a[i] = q.double() }
+        let wing = f32.from_bits(q.int().to_u32())
+        let m = Mover.new([q.double(), q.double(), q.double()])
+        m.v = [q.double(), q.double(), q.double()]
+        m.fall = f32.from_bits(q.int().to_u32())
+        m.traits = MoveTraits {
+            speed: a[0u64], sneaking_speed: a[1u64], step_height: a[2u64], gravity: a[3u64], jump_strength: a[4u64], movement_efficiency: a[5u64], water_efficiency: a[6u64], scale: a[7u64],
+            safe_fall: a[8u64], fall_damage: a[9u64], oxygen_bonus: a[10u64], burning_time: a[11u64], invulnerable: f & 2_097_152 != 0,
+            wing_speed: wing, may_fly: f & 1 != 0, always_flies: f & 8192 != 0, elytra: f & 4 != 0, leather_boots: f & 16 != 0, fed: f & 2048 == 0, using_item: f & 1024 != 0,
+            jump_boost: jump, levitation: lift, slow_falling: f & 64 != 0, dolphins_grace: f & 128 != 0, weaving: f & 256 != 0, blind: f & 32 != 0, ultrawarm: f & 512 != 0, auto_jump: f & 16384 != 0,
+            burning: f & 131_072 != 0, rained_on: f & 262_144 != 0, queasy: f & 524_288 != 0, breathes_water: f & 1_048_576 != 0,
+        }
+        room.floor = if m.traits.ultrawarm { 0 } else { -64 }
+        room.ceiling = if m.traits.ultrawarm { 256 } else { 320 }
+        m.flying = f & 2 != 0
+        m.gliding = f & 8 != 0
+        m.sprint(f & 4096 != 0)
+        m.gave.clear()
+        m.id = 7
+        m.air = if air > 32_767 { air - 65_536 } else { air }
+        m.dice = JavaRandom.seeded(from)
+        m.world_dice = JavaRandom.seeded(from.wrapping_add(1u64))
+        room.set_border(if f & 32768 != 0 { [q.double(), q.double(), q.double(), q.double()] } else { [-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0] })
+        if f & 65536 != 0 { yard.lacks = .Some([q.int(), q.int()]) }
+        let ticks = q.short().to_u64()
+        let hash = 0xcbf29ce484222325u64
+        for _ in 0u64..ticks {
+            let k = q.byte().to_u64()
+            if k & 128u64 != 0u64 {
+                m.yaw = f32.from_bits(q.int().to_u32())
+                m.pitch = f32.from_bits(q.int().to_u32())
+            }
+            tick_mover(mut m, yard, room, MoveKeys { up: k & 1u64 != 0u64, down: k & 2u64 != 0u64, left: k & 4u64 != 0u64, right: k & 8u64 != 0u64, jump: k & 16u64 != 0u64, sneak: k & 32u64 != 0u64, sprint: k & 64u64 != 0u64 })
+            let ours = asked_told(m, mut yard)
+            m.gave.clear()
+            for i in 0u64..ours.len() { hash = (hash ^ ours.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
+            let words: [u64; 13] = [(m.at[0u64] + 0.0).to_bits(), (m.at[1u64] + 0.0).to_bits(), (m.at[2u64] + 0.0).to_bits(), (m.v[0u64] + 0.0).to_bits(), (m.v[1u64] + 0.0).to_bits(), (m.v[2u64] + 0.0).to_bits(), asked_flags(m, yard, room), m.fall.to_bits().to_u64(), asked_two(m.bob, m.walked), asked_two(m.arm_pitch, m.arm_yaw), asked_two(m.spin, m.swim_was + 1.0f32 * (m.swim - m.swim_was)), asked_two(m.water_vision(), m.air.to_f32()), (m.burned + 1000).to_u64()]
+            for w in 0u64..13u64 { hash = (hash ^ words[w]).wrapping_mul(0x100000001b3u64) }
+        }
+        out.push_u32_le((hash & 4_294_967_295u64).to_u32())
+        out.push_u32_le((hash >> 32u64).to_u32())
+    }
+}
