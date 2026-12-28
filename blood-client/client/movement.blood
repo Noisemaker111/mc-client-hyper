@@ -13,12 +13,9 @@ priv const TURN: f32 = 0.017453292f32
 pub const HEARD_AMBIENT: u8 = 8u8
 pub const HEARD_PLAYERS: u8 = 7u8
 
-priv const C2S_MOVED: u8 = 26u8
-priv const C2S_MOVED_AND_TURNED: u8 = 27u8
-priv const C2S_TURNED: u8 = 28u8
-priv const C2S_LANDED: u8 = 29u8
-priv const C2S_FLIES: u8 = 35u8
-priv const C2S_COMMAND: u8 = 37u8
+pub const C2S_MOVE_PLAYER_POS: i32 = 0x1a
+pub const C2S_MOVE_PLAYER_ROT: i32 = 0x1c
+pub const C2S_MOVE_PLAYER_STATUS_ONLY: i32 = 0x1d
 
 /// What moving gives off, for the rest of the game to play, draw, change and send.
 pub enum MoverGave {
@@ -35,13 +32,13 @@ pub enum MoverGave {
 /// @derived net/minecraft/client/player/Input
 @derive(Copy)
 pub struct MoveKeys {
-    pub up: bool
-    pub down: bool
-    pub left: bool
-    pub right: bool
-    pub jump: bool
-    pub sneak: bool
-    pub sprint: bool
+    pub up: bool = false
+    pub down: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    pub jump: bool = false
+    pub sneak: bool = false
+    pub sprint: bool = false
 }
 
 /// What the server and what is worn say of how this player moves. An effect's level is one less than its name's; -1 is not having it.
@@ -304,6 +301,15 @@ priv fn Mover.sound(mut m: Mover, name: str, volume: f32, pitch: f32) {
 /// @derived net/minecraft/client/multiplayer/ClientLevel.addParticle
 priv fn Mover.particle(mut m: Mover, name: str, state: u16, at: [f64; 3], v: [f64; 3]) {
     m.gave.push(.Particle { name: name.clone(), state, at, v })
+}
+
+/// The server's own word on what this player is doing.
+/// @derived net/minecraft/network/syncher/SynchedEntityData.assignValues
+pub fn Mover.told_flags(mut m: Mover, flags: u8) {
+    m.sprinting = flags & 8u8 != 0u8
+    m.swimming = flags & 16u8 != 0u8
+    m.gliding = flags & 128u8 != 0u8
+    m.flags_changed()
 }
 
 /// Starts or ends a sprint.
@@ -652,7 +658,7 @@ pub fn tick_mover<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: Mo
 /// @derived net/minecraft/network/protocol/game/ServerboundPlayerCommandPacket
 priv fn Mover.command(mut m: Mover, what: u8) {
     let b = std.bytes.Bytes.with_capacity(8u64)
-    b.push_byte(C2S_COMMAND)
+    b.push_byte(C2S_PLAYER_COMMAND.to_u8())
     mc_write_varint(mut b, m.id)
     b.push_byte(what)
     b.push_byte(0u8)
@@ -662,8 +668,22 @@ priv fn Mover.command(mut m: Mover, what: u8) {
 /// @derived net/minecraft/client/player/LocalPlayer.onUpdateAbilities
 priv fn Mover.tell_flying(mut m: Mover) {
     let on = m.flying
-    m.gave.push(.Packet { bytes: [C2S_FLIES, if on { 2u8 } else { 0u8 }] })
+    m.gave.push(.Packet { bytes: [C2S_PLAYER_ABILITIES.to_u8(), if on { 2u8 } else { 0u8 }] })
 }
+
+/// Only which way this player looks, which is all a rider says of itself.
+/// @derived net/minecraft/network/protocol/game/ServerboundMovePlayerPacket$Rot.write
+pub fn Mover.turned_packet(m: Mover) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(10u64)
+    b.push_byte(C2S_MOVE_PLAYER_ROT.to_u8())
+    mc_write_f32_be(mut b, m.yaw)
+    mc_write_f32_be(mut b, m.pitch)
+    b.push_byte(if m.on_ground { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Whether the last move touched a Nether portal.
+pub fn Mover.near_portal(m: Mover) -> bool { m.portal == 1u8 && m.in_portal }
 
 /// Where this player is now, in as few packets as say what changed.
 /// @derived net/minecraft/client/player/LocalPlayer.sendPosition
@@ -686,7 +706,8 @@ priv fn tell_server(mut m: Mover) {
     let turned = (m.yaw - m.sent.yaw).to_f64() != 0.0 || (m.pitch - m.sent.pitch).to_f64() != 0.0
     if moved || turned || m.sent.on_ground != m.on_ground {
         let b = std.bytes.Bytes.with_capacity(34u64)
-        b.push_byte(if moved && turned { C2S_MOVED_AND_TURNED } else if moved { C2S_MOVED } else if turned { C2S_TURNED } else { C2S_LANDED })
+        let what = if moved && turned { C2S_MOVE_PLAYER_POS_ROT } else if moved { C2S_MOVE_PLAYER_POS } else if turned { C2S_MOVE_PLAYER_ROT } else { C2S_MOVE_PLAYER_STATUS_ONLY }
+        b.push_byte(what.to_u8())
         if moved { for a in 0u64..3u64 { mc_write_f64_be(mut b, m.at[a]) } }
         if turned {
             mc_write_f32_be(mut b, m.yaw)
@@ -1353,10 +1374,7 @@ priv fn hurt_by_fall<P: MovePlace>(mut m: Mover, place: P, fell: f32, share: f32
     if hurts <= 0 { return false }
     m.sound(if hurts > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }, 1.0f32, 1.0f32)
     let state = place.state_at(floor_int(m.at[0u64]), floor_int(m.at[1u64] - (0.2f32).to_f64()), floor_int(m.at[2u64]))
-    if !is_air_state(state) {
-        let s = block_sounds(state)
-        m.sound(SOUND_EVENT_NAMES[s.fall.to_u64()], s.volume * 0.5f32, s.pitch * 0.75f32)
-    }
+    if fall_sound(state) is .Some(s) { m.sound(s.0, s.1, s.2) }
     true
 }
 
@@ -1378,8 +1396,7 @@ priv fn land_on<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, k: MoveKin
     } else if k.does == DOES_HONEY {
         m.sound("block.honey_block.slide", 1.0f32, 1.0f32)
         if hurt_by_fall(mut m, place, fell, 0.2f32) {
-            let s = block_sounds(place.state_at(under[0u64], under[1u64], under[2u64]))
-            m.sound(SOUND_EVENT_NAMES[s.fall.to_u64()], s.volume * 0.5f32, s.pitch * 0.75f32)
+            if fall_sound(place.state_at(under[0u64], under[1u64], under[2u64])) is .Some(s) { m.sound(s.0, s.1, s.2) }
         }
     } else if k.does == DOES_SPIKE {
         let _ = hurt_by_fall(mut m, place, fell + 2.0f32, 2.0f32)
@@ -1421,7 +1438,7 @@ priv fn pace_on<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, want: [f64
     m.paced = m.paced + std.f64.sqrt(got[0u64] * got[0u64] + up * up + got[2u64] * got[2u64]).to_f32() * 0.6f32
     if !(m.paced > m.next_pace) || feet.flags & MOVES_AIR != 0u32 { return }
     let stepped = steps_on(m, k, want)
-    if stepped { step_sound(mut m, place, room, under, k) }
+    if stepped { sound_step(mut m, place, room, under, k) }
     if on != under && steps_on(m, feet, want) { stepped = true }
     if stepped || m.in_water { m.next_pace = (m.paced.to_i32() + 1).to_f32() }
     if !stepped && m.in_water { swim_sound(mut m) }
@@ -1435,19 +1452,15 @@ priv fn steps_on(m: Mover, k: MoveKind, want: [f64; 3]) -> bool {
 /// @derived net/minecraft/world/entity/player/Player.playStepSound
 /// @derived net/minecraft/world/entity/Entity.playStepSound
 /// @derived net/minecraft/world/entity/Entity.playAmethystStepSound
-priv fn step_sound<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, under: [i32; 3], k: MoveKind) {
-    let own = block_sounds(place.state_at(under[0u64], under[1u64], under[2u64]))
-    let above = place.state_at(under[0u64], under[1u64] + 1, under[2u64])
-    let flags = room.kind(above).flags
+priv fn sound_step<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, under: [i32; 3], k: MoveKind) {
+    let own = place.state_at(under[0u64], under[1u64], under[2u64])
     if m.in_water {
         swim_sound(mut m)
-        m.sound(SOUND_EVENT_NAMES[own.step.to_u64()], own.volume * 0.05f32, own.pitch * 0.8f32)
-    } else if flags & (MOVES_STEP_INSIDE | MOVES_STEP_BOTH) != 0u32 {
-        let s = block_sounds(above)
-        m.sound(SOUND_EVENT_NAMES[s.step.to_u64()], s.volume * 0.15f32, s.pitch)
-        if flags & MOVES_STEP_BOTH != 0u32 { m.sound(SOUND_EVENT_NAMES[own.step.to_u64()], own.volume * 0.05f32, own.pitch * 0.8f32) }
+        let s = muffled_step(own)
+        m.sound(s.0, s.1, s.2)
     } else {
-        m.sound(SOUND_EVENT_NAMES[own.step.to_u64()], own.volume * 0.15f32, own.pitch)
+        let all = step_sounds(own, place.state_at(under[0u64], under[1u64] + 1, under[2u64]))
+        for i in 0u64..all.len() { m.sound(all[i].0, all[i].1, all[i].2) }
     }
     if k.flags & MOVES_CHIMES != 0u32 && m.age >= m.chimed + 20 {
         m.chime = m.chime * std.f64.pow(0.997, (m.age - m.chimed).to_f64()).to_f32()

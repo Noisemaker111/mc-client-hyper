@@ -7,6 +7,22 @@ namespace voxel_client
 const ATTRIBUTE_MAX_HEALTH: i32 = 18
 const ATTRIBUTE_MOVEMENT_SPEED: i32 = 21
 
+/// What a player has before the server says otherwise.
+/// @derived net/minecraft/world/entity/player/Player.createAttributes
+priv fn player_attributes() -> [f64; 32] {
+    let a: [f64; 32] = [0.0; 32]
+    a[7u64] = 1.0
+    a[10u64] = 1.0
+    a[13u64] = 0.08
+    a[14u64] = (0.42f32).to_f64()
+    a[21u64] = (0.1f32).to_f64()
+    a[23u64] = 3.0
+    a[24u64] = 1.0
+    a[25u64] = 0.3
+    a[27u64] = 0.6
+    a
+}
+
 pub const S2C_ANIMATE: i32 = 0x03
 pub const S2C_BLOCK_EVENT: i32 = 0x08
 pub const S2C_BLOCK_ENTITY_DATA: i32 = 0x07
@@ -17,10 +33,6 @@ pub const C2S_PLAYER_ABILITIES: i32 = 0x23
 pub const C2S_PLAYER_COMMAND: i32 = 0x25
 pub const C2S_PLAYER_INPUT: i32 = 0x26
 pub const C2S_USE_ITEM: i32 = 0x39
-pub const PLAYER_CMD_PRESS_SHIFT: i32 = 0
-pub const PLAYER_CMD_RELEASE_SHIFT: i32 = 1
-pub const PLAYER_CMD_START_SPRINTING: i32 = 3
-pub const PLAYER_CMD_STOP_SPRINTING: i32 = 4
 pub const S2C_COOLDOWN: i32 = 0x17
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
 pub const S2C_EXPLODE: i32 = 0x20
@@ -128,6 +140,12 @@ pub struct CombatSyncState {
     pub light_updates: u64
     pub attr_updates: u64
     pub attr_speed_scale: f32
+    /// Each attribute of this player by its id, without sprinting's share of the speed.
+    pub own_attributes: [f64; 32]
+    /// Whether the server's last word on speed had sprinting's share in it.
+    pub sprint_share: Option<bool>
+    /// What explosions have thrown this player by since it was last looked at, in blocks a tick.
+    pub blast: [f64; 3]
     pub max_health: f32
     pub simulation_distance: u8
     pub difficulty: u8
@@ -251,7 +269,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         has_forced_hotbar: false, forced_hotbar_slot: 0u32,
         pickup_events: 0u64, last_pickup_amount: 0,
         explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
-        attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32,
+        attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32, own_attributes: player_attributes(), sprint_share: .None, blast: [0.0; 3],
         simulation_distance: 10u8, difficulty: 2u8, difficulty_locked: false, block_events: 0u64,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
@@ -259,40 +277,6 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         player_dead: false,
         equipment_updates: 0u64,
     }
-}
-
-/// Builds Play C2S `PlayerAbilities` (`0x23`, protocol 767) payload (`flags = 0x02` if flying).
-/// @derived net/minecraft/network/protocol/game/ServerboundPlayerAbilitiesPacket
-pub fn build_player_abilities_payload(flying: bool) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(2u64)
-    b.push_byte(if flying { 2u8 } else { 0u8 })
-    std.bytes.Bytes.into_vec(move b)
-}
-
-/// Sends Play C2S `PlayerAbilities (0x23)` to notify the server on flight state changes.
-/// @derived net/minecraft/client/player/LocalPlayer.onUpdateAbilities
-pub fn McClientConn.send_player_abilities(mut conn: McClientConn, flying: bool) -> bool needs { std.sys.Net } {
-    if conn.phase != ClientPhase.Play { return false }
-    let p = build_player_abilities_payload(flying)
-    queue_packet(mut conn.tx, C2S_PLAYER_ABILITIES, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
-}
-
-/// Builds Play C2S `PlayerCommand` (`0x25`, protocol 767) payload for sprint/sneak transitions.
-/// @derived net/minecraft/network/protocol/game/ServerboundPlayerCommandPacket
-pub fn build_player_command_payload(entity_id: i32, action_id: i32, data: i32) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(12u64)
-    mc_write_varint(mut b, entity_id); mc_write_varint(mut b, action_id); mc_write_varint(mut b, data)
-    std.bytes.Bytes.into_vec(move b)
-}
-
-/// Sends Play C2S `PlayerCommand (0x25)` for Start/Stop Sprinting and Press/Release Shift.
-/// @derived net/minecraft/client/player/LocalPlayer.sendIsSprintingIfNeeded
-pub fn McClientConn.send_player_command(mut conn: McClientConn, action_id: i32) -> bool needs { std.sys.Net } {
-    if conn.phase != ClientPhase.Play { return false }
-    let p = build_player_command_payload(conn.entity_id, action_id, 0)
-    queue_packet(mut conn.tx, C2S_PLAYER_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
 /// Horses, donkeys, mules, their undead and camels: the mounts with a jump bar.
@@ -331,7 +315,6 @@ pub fn riding_jump_scale(ticks: i32) -> f32 {
 /// Play C2S `PlayerCommand(START_RIDING_JUMP)` with the bar's charge in percent.
 pub fn McClientConn.send_riding_jump(mut conn: McClientConn, scale: f32) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
-    let p = build_player_command_payload(conn.entity_id, 5, (scale * 100.0f32).to_i64().to_i32())
     queue_packet(mut conn.tx, C2S_PLAYER_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
@@ -355,15 +338,11 @@ pub fn McClientConn.send_use_item(mut conn: McClientConn, hand: i32, yaw_deg: f3
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
-/// Clamps horizontal player position `(x, z)` inside the active server WorldBorder.
-/// @derived net/minecraft/world/level/border/WorldBorder.clampToBounds
-pub fn CombatSyncState.clamp_to_world_border(combat: CombatSyncState, pos: math.Vec3) -> math.Vec3 {
-    let half = (combat.border_half_size - 0.5).to_f32()
-    if half <= 1.0f32 { return pos }
-    let cx = combat.border_cx.to_f32(); let cz = combat.border_cz.to_f32()
-    let nx = if pos.x < cx - half { cx - half } else if pos.x > cx + half { cx + half } else { pos.x }
-    let nz = if pos.z < cz - half { cz - half } else if pos.z > cz + half { cz + half } else { pos.z }
-    math.Vec3.new(nx, pos.y, nz)
+/// The world border's four sides: least x and z, then most.
+/// @derived net/minecraft/world/level/border/WorldBorder.getMinX
+pub fn CombatSyncState.border_sides(combat: CombatSyncState) -> [f64; 4] {
+    let far = combat.border_half_size
+    [combat.border_cx - far, combat.border_cz - far, combat.border_cx + far, combat.border_cz + far]
 }
 
 /// Builds Play C2S `PlayerInput` (`0x26`, protocol 767) payload for vehicle steering and Sneak dismount.
@@ -398,19 +377,6 @@ pub fn CombatSyncState.mining_speed_mult(combat: CombatSyncState) -> f32 {
         m *= f
     }
     m
-}
-
-/// Computes Vanilla 1.21.1 `(speed_mult, jump_boost)` from active Speed, Slowness, and Jump Boost effects.
-/// @derived net/minecraft/world/entity/LivingEntity.getJumpBoostPower & net/minecraft/world/effect/MobEffects
-pub fn CombatSyncState.movement_effect_mods(combat: CombatSyncState) -> (f32, f32) {
-    let sm: f32 = if combat.attr_speed_scale > 0.05f32 { combat.attr_speed_scale } else { 1.0f32 }
-    if combat.speed_amp >= 0i8 { sm *= 1.0f32 + 0.20f32 * (combat.speed_amp.to_i32() + 1).to_f32() }
-    if combat.slowness_amp >= 0i8 {
-        let slow = 1.0f32 - 0.15f32 * (combat.slowness_amp.to_i32() + 1).to_f32()
-        sm *= if slow < 0.15f32 { 0.15f32 } else { slow }
-    }
-    let jb: f32 = if combat.jump_amp >= 0i8 { 1.5f32 * (combat.jump_amp.to_i32() + 1).to_f32() } else { 0.0f32 }
-    (sm, jb)
 }
 
 /// Records `S2C_SET_EXPERIENCE` level-up feedback when `new_level > prev_level`.
@@ -1030,8 +996,7 @@ priv fn apply_world_sync_play_packet(
                                 if (try mc_read_f32_be(raw, k1)) is .Ok((ky, k2)) {
                                     if (try mc_read_f32_be(raw, k2)) is .Ok((kz, _k3)) {
                                         if kx != 0.0f32 || ky != 0.0f32 || kz != 0.0f32 {
-                                            combat.pending_vel = math.Vec3.new(kx * 20.0f32, ky * 20.0f32, kz * 20.0f32)
-                                            combat.has_pending_vel = true
+                                            combat.blast = [combat.blast[0u64] + kx.to_f64(), combat.blast[1u64] + ky.to_f64(), combat.blast[2u64] + kz.to_f64()]
                                         }
                                     }
                                 }
@@ -1094,21 +1059,25 @@ priv fn apply_world_sync_play_packet(
                     let .Ok((aid, a1)) = try mc_read_varint(raw, cur) else { break }
                     let .Ok((base_v, a2)) = try mc_read_f64_be(raw, a1) else { break }
                     let .Ok((mcnt, mcur)) = try mc_read_varint(raw, a2) else { break }
-                    let add_sum = 0.0; let mul_base = 0.0; let mul_tot = 1.0
+                    let add_sum = 0.0; let mul_base = 0.0; let mul_tot = 1.0; let sprints = false
                     let mlim = if mcnt < 0 { 0u64 } else if mcnt > 64 { 64u64 } else { mcnt.to_u64() }
                     cur = mcur
                     for _ in 0u64..mlim {
-                        let .Ok((_mid, r1)) = try mc_read_string(raw, cur) else { break }
+                        let .Ok((mid, r1)) = try mc_read_string(raw, cur) else { break }
                         let .Ok((amt, r2)) = try mc_read_f64_be(raw, r1) else { break }
                         let .Ok((op, r3)) = try mc_read_u8(raw, r2) else { break }
-                        if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
+                        if mid == "minecraft:sprinting" { sprints = true }
+                        else if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
                         cur = r3
                     }
                     if aid == ATTRIBUTE_MAX_HEALTH && eid != local_eid {
                         world.entity_max_health.insert(eid, ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32())
                     }
                     if eid == local_eid {
-                        let val = ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32()
+                        let whole = (base_v + add_sum) * (1.0 + mul_base) * mul_tot
+                        if aid >= 0 && aid < 32 { combat.own_attributes[aid.to_u64()] = whole }
+                        if aid == ATTRIBUTE_MOVEMENT_SPEED { combat.sprint_share = .Some(sprints) }
+                        let val = (if sprints { whole * 1.3 } else { whole }).to_f32()
                         if aid == ATTRIBUTE_MOVEMENT_SPEED {
                             let sc = val / 0.1f32
                             combat.attr_speed_scale = if sc < 0.1f32 { 0.1f32 } else if sc > 4.0f32 { 4.0f32 } else { sc }
@@ -1622,15 +1591,9 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
         yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
         item_state: 0u16, villager_prof: 0u8,
     })
-    let phys = PlayerPhysics.new(math.Vec3.new(0.0f32, 64.0f32, 0.0f32), false)
-    phys.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
-        forward: true, backward: false, left: false, right: false,
-        jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
-    })
-    assert phys.on_ground && phys.feet_pos.z < 0.0f32
-    let hit = raycast_entities(w, phys.eye_pos(), math.Vec3.new(0.0f32, -0.15f32, -1.0f32), ENTITY_REACH_BLOCKS, 1)
+    let hit = raycast_entities(w, math.Vec3.new(0.0f32, 65.62f32, 0.0f32), math.Vec3.new(0.0f32, -0.15f32, -1.0f32), ENTITY_REACH_BLOCKS, 1)
     assert hit is .Some(h) && h.entity_id == 10 && h.entity_type == ENTITY_TYPE_COW
-    let miss = raycast_entities(w, phys.eye_pos(), math.Vec3.new(0.0f32, 0.0f32, 1.0f32), ENTITY_REACH_BLOCKS, 1)
+    let miss = raycast_entities(w, math.Vec3.new(0.0f32, 65.62f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 1.0f32), ENTITY_REACH_BLOCKS, 1)
     assert miss.is_none()
 
     // S2C_FORGET_LEVEL_CHUNK (0x21) ChunkPos.asLong(cx=-3, cz=5) decoding & chunk/GPU-slot reclamation
@@ -1818,14 +1781,9 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     let jb_b = std.bytes.Bytes.with_capacity(12u64)
     mc_write_varint(mut jb_b, 1); mc_write_varint(mut jb_b, MOB_EFFECT_JUMP_BOOST); mc_write_varint(mut jb_b, 0); mc_write_varint(mut jb_b, 200); jb_b.push_byte(0u8)
     assert apply_combat_play_packet(S2C_UPDATE_MOB_EFFECT, jb_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    let (sm1, jb1) = cs.movement_effect_mods()
-    assert sm1 > 1.39f32 && jb1 > 1.4f32
     let rem_b = std.bytes.Bytes.with_capacity(8u64)
     mc_write_varint(mut rem_b, 1); mc_write_varint(mut rem_b, MOB_EFFECT_SPEED)
     assert apply_combat_play_packet(S2C_REMOVE_MOB_EFFECT, rem_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    let (sm2, _jb2) = cs.movement_effect_mods()
-    assert sm2 < 1.01f32 && sm2 > 0.99f32
-
     // A hurt entity is marked for the red overlay.
     let hm_b = std.bytes.Bytes.with_capacity(8u64)
     mc_write_varint(mut hm_b, 10); mc_write_f32_be(mut hm_b, 0.0f32)
@@ -1871,12 +1829,9 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     let bd_b = std.bytes.Bytes.with_capacity(16u64)
     mc_write_f64_be(mut bd_b, 100.0)
     assert apply_combat_play_packet(S2C_SET_BORDER_SIZE, bd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    let clamped = cs.clamp_to_world_border(math.Vec3.new(200.0f32, 64.0f32, -200.0f32))
-    assert clamped.x < 50.0f32 && clamped.z > -50.0f32
+    assert cs.border_sides()[0u64] == -50.0
 
     // Wave 14: PlayerAbilities (0x38/0x23), Cooldown (0x17), and SetHeldItem (0x53)
-    let pa_c2s = build_player_abilities_payload(true)
-    assert pa_c2s.len() == 1u64 && pa_c2s[0u64] == 2u8
     let pa_s2c = std.bytes.Bytes.with_capacity(12u64)
     pa_s2c.push_byte(0x0fu8); mc_write_f32_be(mut pa_s2c, 0.05f32); mc_write_f32_be(mut pa_s2c, 0.1f32)
     assert apply_combat_play_packet(S2C_PLAYER_ABILITIES, pa_s2c.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
@@ -1893,8 +1848,6 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     // Wave 15: UseItem (0x39), PlayerCommand (0x25) sprint/sneak, and TakeItemEntity (0x6F) pickup
     let ui_p = build_use_item_payload(0, 7, 90.0f32, -15.0f32)
     assert ui_p.len() == 10u64 && ui_p[0u64] == 0u8 && ui_p[1u64] == 7u8
-    let pc_p = build_player_command_payload(1, PLAYER_CMD_START_SPRINTING, 0)
-    assert pc_p.len() == 3u64 && pc_p[0u64] == 1u8 && pc_p[1u64] == 3u8
     w.upsert_entity(RemoteEntity {
         entity_id: 99, entity_type: ENTITY_TYPE_ITEM, x: 1.0, y: 64.0, z: 1.0,
         yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
@@ -1913,20 +1866,13 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     exp_b.push_byte(0u8); exp_b.push_byte(0u8); exp_b.push_byte(0u8)
     mc_write_f32_be(mut exp_b, 0.5f32); mc_write_f32_be(mut exp_b, 0.4f32); mc_write_f32_be(mut exp_b, 0.0f32)
     assert apply_combat_play_packet(S2C_EXPLODE, exp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.explosion_events == 1u64 && w.get_block(2, 63, 2) == STATE_AIR && cs.pending_vel.x > 9.9f32
+    assert cs.explosion_events == 1u64 && w.get_block(2, 63, 2) == STATE_AIR && cs.blast[0u64] == 0.5
     let lp_b = std.bytes.Bytes.with_capacity(48u64)
     lp_b.push_byte(0u8); mc_write_f64_be(mut lp_b, 5.5); mc_write_f64_be(mut lp_b, 65.0); mc_write_f64_be(mut lp_b, -3.5)
     for _ in 0u64..20u64 { lp_b.push_byte(0u8) }
     assert apply_combat_play_packet(S2C_LEVEL_PARTICLES, lp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.particle_events == 1u64
-    // Ladder climb & lava drag
-    let _ = w.set_block(0, 64, 0, 4_655u16) // minecraft:ladder
-    let lphys = PlayerPhysics.new(math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
-    lphys.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
-        forward: true, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
-    })
-    assert lphys.feet_pos.y > 64.15f32 && is_lava_state(STATE_LAVA)
-
+    let _ = w.set_block(0, 64, 0, 4_655u16)
     // Wave 17: S2C_LIGHT_UPDATE (0x2A) live block/sky light updates & Slime/SoulSand/Cobweb physics
     let lu_b = std.bytes.Bytes.with_capacity(2100u64)
     mc_write_varint(mut lu_b, 0); mc_write_varint(mut lu_b, 0) // cx=0, cz=0
@@ -1939,15 +1885,6 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert apply_combat_play_packet(S2C_LIGHT_UPDATE, lu_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     let (_sl, bl) = w.get_light(0, 64, 0)
     assert cs.light_updates == 1u64 && bl == 14u8
-    // Slime block bounce on fall landing
-    let _ = w.set_block(1, 63, 1, STATE_SLIME_BLOCK)
-    let sphys = PlayerPhysics.new(math.Vec3.new(1.5f32, 64.1f32, 1.5f32), false)
-    sphys.vel.y = -10.0f32
-    sphys.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
-        forward: false, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
-    })
-    assert sphys.vel.y > 7.0f32
-
     // Wave 18: UpdateAttributes (0x75), SetSimulationDistance (0x62), ChangeDifficulty (0x0B), Sprint FOV & Ice slide
     let attr_b = std.bytes.Bytes.with_capacity(48u64)
     mc_write_varint(mut attr_b, 1); mc_write_varint(mut attr_b, 1) // local_eid=1, 1 attr
