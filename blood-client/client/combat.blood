@@ -413,6 +413,8 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
 /// Runs as many whole client ticks of every entity as `dt_sec` completes.
 /// @derived net/minecraft/client/multiplayer/ClientLevel.tickNonPassenger
 pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
+    world.anim_ticks += dt_sec * 20.0f32
+    if world.block_events.len() > 0u64 { world.entities_dirty = true }
     if world.entities.len() == 0u64 { return }
     world.entity_tick_accum += dt_sec
     while world.entity_tick_accum >= 0.0499f32 {
@@ -877,7 +879,6 @@ priv fn apply_world_sync_play_packet(
         if raw.len() >= 2u64 { combat.difficulty = raw[0u64]; combat.difficulty_locked = raw[1u64] != 0u8 }
         return true
     }
-    if pid == S2C_BLOCK_EVENT { if raw.len() >= 10u64 { combat.block_events += 1u64 }; return true }
     if apply_screen_sync_packet(pid, raw, mut combat, mut chat_messages) { return true }
     if pid == S2C_STOP_SOUND { combat.stop_sound_events += 1u64; return true }
     if pid == S2C_PLAYER_INFO_UPDATE {
@@ -1004,6 +1005,23 @@ pub fn apply_combat_play_packet(
     mut chat_messages: Vec<str>,
     mut world: VoxelWorld,
 ) -> bool {
+    if pid == S2C_BLOCK_EVENT {
+        if raw.len() >= 10u64 { combat.block_events += 1u64 }
+        if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, p1)) {
+            if (try mc_read_u8(raw, p1)) is .Ok((action, p2)) {
+                if (try mc_read_u8(raw, p2)) is .Ok((param, _p3)) {
+                    // Action 1 is how many look into a chest or shulker box, or which way a bell was struck.
+                    if action == 1u8 {
+                        let pos = packed.to_u64()
+                        let from = world.lid_openness(pos)
+                        world.block_events.insert(pos, BlockEventState { param, at: world.anim_ticks, from })
+                        world.entities_dirty = true
+                    }
+                }
+            }
+        }
+        return true
+    }
     if pid == S2C_ANIMATE {
         if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
             if (try mc_read_u8(raw, p1)) is .Ok((action, _p2)) {

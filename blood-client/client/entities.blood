@@ -166,6 +166,8 @@ pub fn entity_id_str_to_type(raw_id: str) -> Option<i32> {
 /// Returns `true` if `entity_type` has an authentic Mojang `LayerDefinition` mob, boss, crystal, player, or 3D dropped item model.
 pub fn is_supported_mob_type(entity_type: i32) -> bool {
     entity_type == ENTITY_TYPE_CHICKEN
+        || entity_type == ENTITY_TYPE_ITEM_FRAME
+        || entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME
         || entity_type == ENTITY_TYPE_COW
         || entity_type == ENTITY_TYPE_MOOSHROOM
         || entity_type == ENTITY_TYPE_END_CRYSTAL
@@ -370,6 +372,30 @@ pub fn compile_model_part_cube(
     // Model SOUTH = World Back
     q += push_model_part_polygon(mut verts, mut inds, v23, v24, v25, v26, sheet_x, sheet_y, u4, v1, u5, v2, c.mirror, false, model_face_light(v23, v24, v25, c.mirror, emissive), sky8, blk8, emissive)
     q
+}
+
+/// The one face a `ModelPart.Cube` of no depth draws when only its north side is kept.
+/// @derived net/minecraft/client/model/geom/ModelPart$Cube.compile
+pub fn emit_model_north_face(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, tex_u: f32, tex_v: f32, dx: f32, dy: f32, sheet_x: u32, sheet_y: u32, sky8: u8, blk8: u8) -> u64 {
+    let v19 = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let v20 = pose.transform_pt(dx / 16.0f32, 0.0f32, 0.0f32)
+    let v21 = pose.transform_pt(dx / 16.0f32, dy / 16.0f32, 0.0f32)
+    let v22 = pose.transform_pt(0.0f32, dy / 16.0f32, 0.0f32)
+    push_model_part_polygon(mut verts, mut inds, v20, v19, v22, v21, sheet_x, sheet_y, tex_u, tex_v, tex_u + dx, tex_v + dy, false, false, model_face_light(v20, v19, v22, false, false), sky8, blk8, false)
+}
+
+/// A `ModelPart.Cube` of no height: its down and up faces lie on each other, each with its own texels.
+/// @derived net/minecraft/client/model/geom/ModelPart$Cube.compile
+pub fn emit_model_flat_box(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, tex_u: f32, tex_v: f32, dx: f32, dz: f32, sheet_x: u32, sheet_y: u32, sky8: u8, blk8: u8) -> u64 {
+    let v19 = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let v20 = pose.transform_pt(dx / 16.0f32, 0.0f32, 0.0f32)
+    let v23 = pose.transform_pt(0.0f32, 0.0f32, dz / 16.0f32)
+    let v24 = pose.transform_pt(dx / 16.0f32, 0.0f32, dz / 16.0f32)
+    let u1 = tex_u + dz
+    let u2 = u1 + dx
+    let v1 = tex_v + dz
+    let q = push_model_part_polygon(mut verts, mut inds, v24, v23, v19, v20, sheet_x, sheet_y, u1, tex_v, u2, v1, false, false, model_face_light(v24, v23, v19, false, false), sky8, blk8, false)
+    q + push_model_part_polygon(mut verts, mut inds, v20, v19, v23, v24, sheet_x, sheet_y, u2, v1, u2 + dx, tex_v, false, false, model_face_light(v20, v19, v23, false, false), sky8, blk8, false)
 }
 
 /// Exact Mojang `LivingEntityRenderer.render` + `setupRotations` root pose:
@@ -822,7 +848,7 @@ priv fn dye_diffuse_rgb(bname: str) -> (u8, u8, u8) {
 /// How many states back the first state of the block named `bname` lies.
 priv fn block_state_offset(state: u16, bname: str) -> u16 {
     let off = 0u16
-    while off < 31u16 && state > off {
+    while off < 63u16 && state > off {
         let (other, _) = vanilla_state_to_name_and_variant(state - off - 1u16)
         if other != bname { break }
         off += 1u16
@@ -959,17 +985,18 @@ priv fn emit_skull(
     render_layer_definition(mut verts, mut inds, skull_layer_definition(ground), posed, MobAnimPose {}, sx, sy, sky8, blk8, false)
 }
 
-/// Draws the block entity of `state`. `root` maps the block's own space (0..1 a side) into the mesh and
-/// `phase` is how far a banner is through its sway.
+/// Draws the block entity of `state`. `root` maps the block's own space (0..1 a side) into the mesh,
+/// `phase` is how far a banner is through its sway and `motion` what its events have set moving.
 pub fn emit_block_entity(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, sky8: u8, blk8: u8,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, motion: BlockMotion, sky8: u8, blk8: u8,
 ) -> u64 {
     let (bname, _) = vanilla_state_to_name_and_variant(state)
     if bname.ends_with("_banner") { return emit_banner(mut verts, mut inds, state, root, phase, sky8, blk8) }
+    if emit_renderer_block(mut verts, mut inds, bname, block_state_offset(state, bname), root, motion, sky8, blk8) is .Some(q) { return q }
     emit_skull(mut verts, mut inds, state, bname, root, sky8, blk8)
 }
 
-/// Every banner and head in the loaded sections, a banner's flag swaying with the game time and its position.
+/// Every block entity in the loaded sections, a banner's flag swaying with the game time and its position.
 /// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.render & SkullBlockRenderer.render
 pub fn append_block_entities_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
     let skeys = world.sections.keys_view()
@@ -977,13 +1004,13 @@ pub fn append_block_entities_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: B
         let sk = skeys[si]
         let .Some(sec) = world.sections.lookup(sk) else { continue }
         let has_any = if sec.pal_bits == 0u8 {
-            reg.model_for_state(sec.fill_block).shape_kind == SHAPE_BLOCK_ENTITY
+            reg.has_block_entity(sec.fill_block)
         } else if sec.pal_bits == 16u8 {
             true
         } else {
             let found = false
             for pi in 0u64..sec.palette.len() {
-                if reg.model_for_state(sec.palette[pi]).shape_kind == SHAPE_BLOCK_ENTITY { found = true; break }
+                if reg.has_block_entity(sec.palette[pi]) { found = true; break }
             }
             found
         }
@@ -992,14 +1019,15 @@ pub fn append_block_entities_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: B
             for lz in 0i64..16i64 {
                 for lx in 0i64..16i64 {
                     let st = sec.get(lx, ly, lz)
-                    if reg.model_for_state(st).shape_kind != SHAPE_BLOCK_ENTITY { continue }
+                    if !reg.has_block_entity(st) { continue }
                     let bx = sk.cx * 16 + lx.to_i32()
                     let by = sk.sy * 16 + ly.to_i32()
                     let bz = sk.cz * 16 + lz.to_i32()
                     let ticks = (bx.to_i64() * 7i64 + by.to_i64() * 9i64 + bz.to_i64() * 13i64 + world.game_time) % 100i64
                     let phase = (if ticks < 0i64 { ticks + 100i64 } else { ticks }).to_i32().to_f32() / 100.0f32
                     let (sl, bl) = world.get_light(bx, by, bz)
-                    let q = emit_block_entity(mut mesh.vertices, mut mesh.indices, st, Pose4.translation(bx.to_f32(), by.to_f32(), bz.to_f32()), phase, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+                    let motion = world.block_motion(mc_pack_block_pos_1211(bx, by, bz))
+                    let q = emit_block_entity(mut mesh.vertices, mut mesh.indices, st, Pose4.translation(bx.to_f32(), by.to_f32(), bz.to_f32()), phase, motion, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8((if reg.model_for_state(st).light_emission > bl { reg.model_for_state(st).light_emission } else { bl }).to_f32()))
                     mesh.raw_exposed_faces += q
                     mesh.greedy_quads += q
                 }
@@ -2595,6 +2623,40 @@ pub const ITEM_ID_SPYGLASS: i32 = 933
 pub const TRIDENT_SHEET_X: u32 = 256u32
 pub const TRIDENT_SHEET_Y: u32 = 3_136u32
 
+/// An item frame hung in the block the server names, turned to its side of it, with what it holds under its model's
+/// `fixed` transform. A glow frame lights itself to 5 and what it holds in full.
+/// @derived net/minecraft/client/renderer/entity/ItemFrameRenderer.render
+priv fn emit_item_frame(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    if reg.frame_models.len() < 4u64 { return 0u64 }
+    let glow = ent.entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME
+    let d2r: f32 = 0.0174532925f32
+    let at = Pose4.translation(
+        floor_f32_to_i32(ent.x.to_f32()).to_f32() + 0.5f32,
+        floor_f32_to_i32(ent.y.to_f32()).to_f32() + 0.5f32,
+        floor_f32_to_i32(ent.z.to_f32()).to_f32() + 0.5f32,
+    )
+        .mul(Pose4.rot_x(ent.pitch_deg * d2r))
+        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * d2r))
+    let model: u64 = if glow { 2u64 } else { 0u64 }
+    let five = vanilla_light_to_u8(5.0f32)
+    let q = emit_posed_elements(mut verts, mut inds, reg, reg.frame_models[model], reg.frame_models[model + 1u64],
+        at.mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32)), sky8, if glow && five > blk8 { five } else { blk8 })
+    if ent.item_state == 0u16 { return q }
+    let (tile, block) = reg.item_visual(ent.item_state.to_i32())
+    if tile == 0u32 && block == 0u16 { return q }
+    let held = at.mul(Pose4.translation(0.0f32, 0.0f32, 0.4375f32))
+        .mul(Pose4.rot_z((ent.villager_prof & 7u8).to_f32() * 45.0f32 * d2r))
+        .mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32))
+    let sky = if glow { 255u8 } else { sky8 }
+    let lit = if glow { 255u8 } else { blk8 }
+    if tile > 0u32 {
+        let pose = held.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        return q + emit_item_model_generator_mesh(pose, tile, sky, lit, reg, mut verts, mut inds)
+    }
+    let pose = held.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    q + append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
+}
+
 // -----------------------------------------------------------------------------
 // Exact Vanilla 1.21.1 `EnderDragonRenderer` & `EndCrystalRenderer` `LayerDefinition` models
 // -----------------------------------------------------------------------------
@@ -3024,6 +3086,8 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
         quads += emit_dropped_item(mut vertices, mut indices, world, ent, reg, anim_time_sec)
     } else if thrown_item(ent.entity_type) is .Some(_) {
         quads += emit_thrown_item(mut vertices, mut indices, world, ent, reg)
+    } else if ent.entity_type == ENTITY_TYPE_ITEM_FRAME || ent.entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME {
+        quads += emit_item_frame(mut vertices, mut indices, ent, reg, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON {
         quads += emit_ender_dragon_entity(mut vertices, mut indices, ent, anim_time_sec, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_END_CRYSTAL {

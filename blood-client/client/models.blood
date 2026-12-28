@@ -208,6 +208,8 @@ pub fn ItemDisplayTransform.identity() -> ItemDisplayTransform {
 /// Provides O(1) array indexing from any Vanilla 1.21.1 `state_id: u16` (`0..26683`)
 /// to its `BakedBlockModel`, Mojang JSON `BakedElement`s, `MultipartModel`s, and `BiomeColorTable`.
 pub struct BakedRegistry {
+    /// States whose block entity renderer draws beside the block model.
+    pub beside_states: Set<u16>
     pub state_to_model: Vec<u16>
     pub models: Vec<BakedBlockModel>
     pub elements: Vec<BakedElement>
@@ -239,6 +241,8 @@ pub struct BakedRegistry {
     pub gui_shield_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
     /// Third-person (right, left) display transforms by `HELD_*` kind.
     pub held_transforms: Vec<ItemDisplayTransform> = []
+    /// `(start, count)` into `elements` of the item frame's model, then the glow item frame's.
+    pub frame_models: Vec<u32> = []
     /// Item ids whose model descends from `item/handheld`.
     pub handheld_items: Vec<bool> = []
     pub tile_entity_shadow: u32 = 0u32
@@ -4497,41 +4501,6 @@ pub fn build_vanilla_registry_with_packer(
                 }
             }
         }
-        // `EnchantmentTableBlock` (`7389`): append floating `BookModel` (`EnchantTableRenderer.render` `y = 0.75 + 0.1`).
-        // @derived net/minecraft/client/renderer/blockentity/EnchantTableRenderer & net/minecraft/client/model/BookModel
-        if bname == "enchanting_table" {
-            let bs_path = "assets/minecraft/blockstates/enchanting_table.json"
-            raw_buf.clear()
-            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
-                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
-                let .Some(pk) = vmap.lookup("") else { continue }
-                let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
-                if ok {
-                    let cov_tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", 0u32, 0u32, 6u32, 10u32)
-                    let pg_tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", 1u32, 11u32, 5u32, 8u32)
-                    let cf = BakedFace { present: true, tile_id: cov_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                    let pf = BakedFace { present: true, tile_id: pg_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                    // `EnchantTableRenderer.render` (`translate(0.5, 0.75 + 0.1, 0.5)`):
-                    // `BookModel` hovering at `y = 14..17` (`0.875..1.0625`), `6x3x8` px with real `entity/enchanting_table_book.png`.
-                    elements.push(BakedElement {
-                        x0: 5.0f32 / 16.0f32, y0: 14.0f32 / 16.0f32, z0: 4.0f32 / 16.0f32,
-                        x1: 11.0f32 / 16.0f32, y1: 17.0f32 / 16.0f32, z1: 12.0f32 / 16.0f32,
-                        shade: true, has_rot: true, rot_ox: 0.5f32, rot_oy: 15.5f32 / 16.0f32, rot_oz: 0.5f32,
-                        rot_axis: 2u8, rot_angle: 22.5f32, bs_rot_x: 0, bs_rot_y: 0,
-                        f_up: pf, f_down: cf, f_east: cf, f_west: cf, f_south: pf, f_north: pf,
-                    })
-                    let bm_et = bm
-                    bm_et.elem_count = bm.elem_count + 1u32
-                    let mid = models.len().to_u16()
-                    models.push(bm_et)
-                    if sid.to_u64() < VANILLA_BLOCK_STATE_COUNT { state_to_model[sid.to_u64()] = mid }
-                    blockstates_parsed += 1u64
-                    block_name_to_mid.insert(bname.clone(), mid)
-                    continue
-                }
-            }
-        }
-
         // `EnderChestBlock` (`7513..7520`: `facing[north, south, west, east] x waterlogged[true, false]`, default `north, false` = `sid`).
         // Exact `ChestRenderer.createSingleBodyLayer` 14x14x14 chest (body y=0..10, lid y=9..14, latch 2x4x1) from `entity/chest/ender.png`.
         // @derived net/minecraft/client/renderer/blockentity/ChestRenderer & assets/minecraft/textures/entity/chest/ender.png
@@ -4617,32 +4586,8 @@ pub fn build_vanilla_registry_with_packer(
                         let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
                         if ok {
                             any_ok = true
-                            // Append Vanilla `BellRenderer.createBodyLayer` (bc 20..90) golden bell body & rim
-                            // (`[5..11, 6..13, 5..11]` + `[4..12, 4..6, 4..12]`) from real `entity/bell/bell_body.png` (`32x32`).
-                            let b_top = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 6u32, 0u32, 6u32, 6u32)
-                            let b_side = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 6u32, 6u32, 6u32, 7u32)
-                            let b_rim = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 8u32, 21u32, 8u32, 2u32)
-                            let ft = BakedFace { present: true, tile_id: b_top, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                            let fs = BakedFace { present: true, tile_id: b_side, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                            let fr = BakedFace { present: true, tile_id: b_rim, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                            elements.push(BakedElement {
-                                x0: 5.0f32 / 16.0f32, y0: 6.0f32 / 16.0f32, z0: 5.0f32 / 16.0f32,
-                                x1: 11.0f32 / 16.0f32, y1: 13.0f32 / 16.0f32, z1: 11.0f32 / 16.0f32,
-                                shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
-                                rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: 0,
-                                f_up: ft, f_down: ft, f_east: fs, f_west: fs, f_south: fs, f_north: fs,
-                            })
-                            elements.push(BakedElement {
-                                x0: 4.0f32 / 16.0f32, y0: 4.0f32 / 16.0f32, z0: 4.0f32 / 16.0f32,
-                                x1: 12.0f32 / 16.0f32, y1: 6.0f32 / 16.0f32, z1: 12.0f32 / 16.0f32,
-                                shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
-                                rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: 0,
-                                f_up: ft, f_down: ft, f_east: fr, f_west: fr, f_south: fr, f_north: fr,
-                            })
-                            let bm_bell = bm
-                            bm_bell.elem_count = bm.elem_count + 2u32
                             let mid = models.len().to_u16()
-                            models.push(bm_bell)
+                            models.push(bm)
                             let s0 = (base + (ai * 8u64 + fi * 2u64).to_u16()).to_u64()
                             let s1 = s0 + 1u64
                             if s0 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s0] = mid }
@@ -4905,7 +4850,21 @@ pub fn build_vanilla_registry_with_packer(
         lectern_book_tiles.push(packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", u0.to_u32(), v0.to_u32(), 16u32, 16u32))
     }
 
-    BakedRegistry {
+    // The models no block state names, which entity renderers draw.
+    let frame_models: Vec<u32> = []
+    let frame_names: [str; 2] = ["block/item_frame", "block/glow_item_frame"]
+    for i in 0u64..2u64 {
+        let start = elements.len().to_u32()
+        if resolve_model_chain(archive, opts, mut scratch, mut raw_buf, mut model_cache, frame_names[i].clone()) is .Some((tex_map, raw_elems, use_ao)) {
+            let _ = append_baked_elements(archive, opts, mut scratch, mut png_buf, mut packer, mut elements, tex_map, raw_elems.view_of(), TINT_NONE, 0, 0, false, use_ao)
+        }
+        frame_models.push(start)
+        frame_models.push(elements.len().to_u32() - start)
+    }
+
+    let reg = BakedRegistry {
+        beside_states: Set.new(),
+        frame_models,
         lectern_base,
         lectern_book,
         lectern_book_tiles,
@@ -4933,6 +4892,8 @@ pub fn build_vanilla_registry_with_packer(
         held_transforms,
         handheld_items,
     }
+    reg.mark_renderer_blocks()
+    reg
 }
 
 /// Which items hold like tools: their model's parent is `item/handheld` or a child of it.
