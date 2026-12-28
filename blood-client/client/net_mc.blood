@@ -1244,6 +1244,15 @@ pub fn apply_set_entity_data_packet(
             cur = p2
             continue
         }
+        if etype == ENTITY_TYPE_PAINTING && idx == 8u8 && ser == 26 {
+            // `Painting.DATA_PAINTING_VARIANT_ID`: a registry holder, id + 1 (0 is an inline variant).
+            let .Ok((holder, p2)) = try mc_read_varint(payload, p1) else { break }
+            if holder <= 0 { break }
+            if holder <= 256 { world.set_entity_variant(eid, (holder - 1).to_u8()) }
+            applied = true
+            cur = p2
+            continue
+        }
         if etype == ENTITY_TYPE_BLOCK_DISPLAY && idx == 23u8 && ser == 14 {
             let .Ok((state, p2)) = try mc_read_varint(payload, p1) else { break }
             if state > 0 && state <= 65_535 { world.set_entity_item_state(eid, state.to_u16()) }
@@ -1754,6 +1763,28 @@ priv fn push_chat_message(mut msgs: Vec<str>, text: str) {
     } else {
         msgs.push(trimmed)
     }
+}
+
+/// Keeps the entry names of a `minecraft:painting_variant` `RegistryData`, whose order is the wire id.
+/// @derived net/minecraft/network/protocol/configuration/ClientboundRegistryDataPacket
+pub fn parse_painting_registry_packet(payload: [u8], mut names: Vec<str>) -> bool {
+    let .Ok((reg_id, p1)) = try mc_read_string(payload, 0u64) else { return false }
+    if reg_id != "minecraft:painting_variant" { return false }
+    let .Ok((cnt, cur)) = try mc_read_varint(payload, p1) else { return false }
+    if cnt <= 0 || cnt > 256 { return false }
+    names.clear()
+    for _ in 0u64..cnt.to_u64() {
+        let .Ok((entry_id, p2)) = try mc_read_string(payload, cur) else { break }
+        names.push(entry_id)
+        let .Ok((has_nbt, p3)) = try mc_read_u8(payload, p2) else { break }
+        if has_nbt != 0u8 {
+            let .Ok(p4) = try skip_network_nbt(payload, p3) else { break }
+            cur = p4
+        } else {
+            cur = p3
+        }
+    }
+    true
 }
 
 /// Parses a Config S2C `RegistryData (0x07)` packet and, when `registry_id == "minecraft:worldgen/biome"`,
@@ -3142,6 +3173,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                 } else if frame.packet_id == 0x07 {
                     conn.registries_received += 1u64
                     let _ = parse_biome_registry_packet(raw, mut conn.biome_registry)
+                    let _ = parse_painting_registry_packet(raw, mut world.painting_registry)
                 } else if frame.packet_id == 0x04 || frame.packet_id == 0x05 {
                     queue_packet(mut conn.tx, frame.packet_id, raw, conn.threshold, mut conn.packets_out)
                 } else if frame.packet_id == 0x03 {
