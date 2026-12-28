@@ -689,8 +689,71 @@ priv fn bake_redstone_lamp_states(
     (off_mid, 2u64)
 }
 
-/// Bakes standing skull blocks (`SkullBlockRenderer`: 8x8x8 head cube).
-/// @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer & net/minecraft/world/level/block/SkullBlock
+/// One box of an entity model as a block element, built facing south: model `+x` is `+X`, model `+y` (down) is `-Y`
+/// and the model's front (`-z`) is `+Z`. `(bx, by, bz)` includes the part's pivot, `s` is the renderer's scale and `oy`
+/// its height offset in pixels. Each face takes its own `texOffs(u, v)` rectangle, texel for texel.
+/// @derived net/minecraft/client/model/geom/ModelPart.Cube
+priv fn model_box(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    tex: str,
+    u: u32, v: u32, w: u32, h: u32, d: u32,
+    bx: f32, by: f32, bz: f32,
+    s: f32, oy: f32,
+    ry: i32,
+) -> BakedElement {
+    let front = texel_face(archive, opts, mut scratch, mut png_buf, mut packer, tex, u + d, v + d, w, h)
+    let back = texel_face(archive, opts, mut scratch, mut png_buf, mut packer, tex, u + d + d + w, v + d, w, h)
+    let low_x = texel_face(archive, opts, mut scratch, mut png_buf, mut packer, tex, u, v + d, d, h)
+    let high_x = texel_face(archive, opts, mut scratch, mut png_buf, mut packer, tex, u + d + w, v + d, d, h)
+    let top = texel_face(archive, opts, mut scratch, mut png_buf, mut packer, tex, u + d, v, w, d)
+    let bottom = texel_face(archive, opts, mut scratch, mut png_buf, mut packer, tex, u + d + w, v, w, d)
+    let el = be_elem_f(
+        8.0f32 + s * bx, oy - s * (by + h.to_f32()), 8.0f32 - s * (bz + d.to_f32()),
+        8.0f32 + s * (bx + w.to_f32()), oy - s * by, 8.0f32 - s * bz,
+        ry, top, bottom, high_x, low_x, front, back,
+    )
+    el.rot_axis = 0x30u8 // lit as an entity model, with no block ambient occlusion
+    el
+}
+
+/// The `w x h` texels of `tex` at `(x, y)`, each at most 16, as a face: a 16x16 tile cut there, its corner sampled.
+/// @derived net/minecraft/client/model/geom/ModelPart.Polygon
+priv fn texel_face(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    tex: str,
+    x: u32, y: u32, w: u32, h: u32,
+) -> BakedFace {
+    let tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, tex, x, y, 16u32, 16u32)
+    BakedFace {
+        present: true, tile_id: tile,
+        u0: 0.0f32, v0: 0.0f32, u1: w.to_f32() / 16.0f32, v1: h.to_f32() / 16.0f32,
+        cull_dir: -1i8, tint_mode: TINT_NONE,
+    }
+}
+
+/// Turns a `model_box` element about its part's pivot (block pixels) by `angle` degrees round `axis` (0 = x, 2 = z).
+/// @derived net/minecraft/client/model/geom/ModelPart.translateAndRotate
+priv fn turned(mut el: BakedElement, axis: u8, angle: f32, px: f32, py: f32, pz: f32) -> BakedElement {
+    el.has_rot = true
+    el.rot_axis |= axis
+    el.rot_angle = angle
+    el.rot_ox = px / 16.0f32
+    el.rot_oy = py / 16.0f32
+    el.rot_oz = pz / 16.0f32
+    el
+}
+
+/// Bakes standing skull blocks: `SkullModel`, `PiglinHeadModel` and `DragonHeadModel`, with the ears and jaw as
+/// `setupAnim(0)` leaves them.
+/// @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer & net/minecraft/client/model/dragon/DragonHeadModel
 priv fn bake_skull_block_states(
     archive: zip.Archive,
     opts: zip.Options,
@@ -703,64 +766,66 @@ priv fn bake_skull_block_states(
     bname: str,
     sid: u16,
 ) -> (u16, u64) {
-    let (tex, fx, fy, fw, fh, tx, ty, sx, sy) = if bname.starts_with("wither_") {
-        ("entity/skeleton/wither_skeleton", 8u32, 8u32, 8u32, 8u32, 8u32, 0u32, 0u32, 8u32)
+    let tex = if bname.starts_with("wither_") {
+        "entity/skeleton/wither_skeleton"
     } else if bname == "zombie_head" {
-        ("entity/zombie/zombie", 8u32, 8u32, 8u32, 8u32, 8u32, 0u32, 0u32, 8u32)
+        "entity/zombie/zombie"
     } else if bname == "creeper_head" {
-        ("entity/creeper/creeper", 8u32, 8u32, 8u32, 8u32, 8u32, 0u32, 0u32, 8u32)
+        "entity/creeper/creeper"
     } else if bname == "dragon_head" {
-        ("entity/enderdragon/dragon", 128u32, 46u32, 16u32, 16u32, 128u32, 30u32, 112u32, 46u32)
+        "entity/enderdragon/dragon"
     } else if bname == "piglin_head" {
-        ("entity/piglin/piglin", 8u32, 8u32, 10u32, 8u32, 8u32, 0u32, 0u32, 8u32)
+        "entity/piglin/piglin"
     } else if bname == "player_head" {
-        ("entity/player/wide/steve", 8u32, 8u32, 8u32, 8u32, 8u32, 0u32, 0u32, 8u32)
+        "entity/player/wide/steve"
     } else {
-        ("entity/skeleton/skeleton", 8u32, 8u32, 8u32, 8u32, 8u32, 0u32, 0u32, 8u32)
+        "entity/skeleton/skeleton"
     }
-    let tile_face = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, tex, fx, fy, fw, fh)
-    let tile_top = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, tex, tx, ty, fw, fh)
-    let tile_side = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, tex, sx, sy, 8u32, 8u32)
-    let ff = be_face(tile_face)
-    let ft = be_face(tile_top)
-    let fs = be_face(tile_side)
-    // Exact Vanilla `SkullBlock.ROTATION` (0..15, `powered=true/false` -> 32 states; `base = sid - 16`, `rotation = off % 16`):
-    // `SkullModel` / `DragonHeadModel` / `PiglinHeadModel` face `-Z` at `rotation=0` (`upper_lip` at `z=-24..-8`),
-    // so `ff`/snout built on `+Z` rotates by `[180, 270, 0, 90]` for `rot = 0(N), 4(E), 8(S), 12(W)`.
-    // @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer.renderSkull & net/minecraft/client/model/dragon/DragonHeadModel.createHeadLayer
+    // The tile shown when the head is an item or breaks into particles: the model's front.
+    let face = if bname == "dragon_head" {
+        texel_face(archive, opts, mut scratch, mut png_buf, mut packer, tex, 128u32, 46u32, 16u32, 16u32)
+    } else {
+        texel_face(archive, opts, mut scratch, mut png_buf, mut packer, tex, 8u32, 8u32, 8u32, 8u32)
+    }
+    // `SkullBlock.ROTATION` 0..15 turns the head from facing north; built facing south, so half a turn is added.
     let rot_ys: [i32; 4] = [180, 270, 0, 90]
     let rot_mids: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
     for ri in 0u64..4u64 {
         let ry = rot_ys[ri]
         let es = elements.len().to_u32()
-        let ec: u32 = if bname == "dragon_head" {
-            // Exact `DragonHeadModel.createHeadLayer` + `renderToBuffer` (`scale 0.75`, `translate -0.374375`):
-            // `upper_head` (-8,-8,-10, 16x16x16), `upper_lip` (-6,-1,-24, 12x5x16), `jaw` (-6,0,-16 @ 0,4,-8, 12x4x16),
-            // `scale` ears (-5/+3,-12,-4, 2x4x6), `nostril` (-5/+3,-3,-22, 2x2x4).
-            elements.push(be_elem_f(2.0f32, 0.0f32, 3.5f32, 14.0f32, 12.0f32, 15.5f32, ry, ft, ft, fs, fs, ff, fs))
-            elements.push(be_elem_f(3.5f32, 3.0f32, 14.0f32, 12.5f32, 6.75f32, 26.0f32, ry, ft, ft, fs, fs, ff, fs))
-            elements.push(be_elem_f(3.5f32, 0.0f32, 14.0f32, 12.5f32, 3.0f32, 26.0f32, ry, ft, ft, fs, fs, ff, fs))
-            elements.push(be_elem_f(4.25f32, 12.0f32, 6.5f32, 5.75f32, 15.0f32, 11.0f32, ry, ft, ft, fs, fs, fs, fs))
-            elements.push(be_elem_f(10.25f32, 12.0f32, 6.5f32, 11.75f32, 15.0f32, 11.0f32, ry, ft, ft, fs, fs, fs, fs))
-            elements.push(be_elem_f(4.25f32, 6.75f32, 21.5f32, 5.75f32, 8.25f32, 24.5f32, ry, ft, ft, fs, fs, fs, fs))
-            elements.push(be_elem_f(10.25f32, 6.75f32, 21.5f32, 11.75f32, 8.25f32, 24.5f32, ry, ft, ft, fs, fs, fs, fs))
-            7u32
+        if bname == "dragon_head" {
+            let s = 0.75f32
+            let oy = 6.0f32
+            elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 112u32, 30u32, 16u32, 16u32, 16u32, -8.0f32, -8.0f32, -10.0f32, s, oy, ry))
+            elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 176u32, 44u32, 12u32, 5u32, 16u32, -6.0f32, -1.0f32, -24.0f32, s, oy, ry))
+            let jaw = model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 176u32, 65u32, 12u32, 4u32, 16u32, -6.0f32, 4.0f32, -24.0f32, s, oy, ry)
+            elements.push(turned(mut jaw, 0u8, 11.459156f32, 8.0f32, 3.0f32, 14.0f32))
+            for x in [-5.0f32, 3.0f32] {
+                elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 0u32, 0u32, 2u32, 4u32, 6u32, x, -12.0f32, -4.0f32, s, oy, ry))
+                elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 112u32, 0u32, 2u32, 2u32, 4u32, x, -3.0f32, -22.0f32, s, oy, ry))
+            }
         } else if bname == "piglin_head" {
-            // `PiglinHeadModel`: 10x8x8 head + 4x4x1 snout.
-            elements.push(be_elem_px(3u32, 0u32, 4u32, 13u32, 8u32, 12u32, ry, ft, ft, fs, fs, ff, fs))
-            elements.push(be_elem_px(6u32, 0u32, 12u32, 10u32, 4u32, 13u32, ry, ff, ff, fs, fs, ff, fs))
-            2u32
+            let s = 1.0f32
+            let oy = 0.0f32
+            elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 0u32, 0u32, 10u32, 8u32, 8u32, -5.0f32, -8.0f32, -4.0f32, s, oy, ry))
+            elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 31u32, 1u32, 4u32, 4u32, 1u32, -2.0f32, -4.0f32, -5.0f32, s, oy, ry))
+            elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 2u32, 4u32, 1u32, 2u32, 1u32, 2.0f32, -2.0f32, -5.0f32, s, oy, ry))
+            elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 2u32, 0u32, 1u32, 2u32, 1u32, -3.0f32, -2.0f32, -5.0f32, s, oy, ry))
+            let left = model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 51u32, 6u32, 1u32, 5u32, 4u32, 4.5f32, -6.0f32, -2.0f32, s, oy, ry)
+            elements.push(turned(mut left, 2u8, 40.107044f32, 12.5f32, 6.0f32, 8.0f32))
+            let right = model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 39u32, 6u32, 1u32, 5u32, 4u32, -5.5f32, -6.0f32, -2.0f32, s, oy, ry)
+            elements.push(turned(mut right, 2u8, -40.107044f32, 3.5f32, 6.0f32, 8.0f32))
         } else {
-            elements.push(be_elem_px(4u32, 0u32, 4u32, 12u32, 8u32, 12u32, ry, ft, ft, fs, fs, ff, fs))
-            1u32
+            elements.push(model_box(archive, opts, mut scratch, mut png_buf, mut packer, tex, 0u32, 0u32, 8u32, 8u32, 8u32, -4.0f32, -8.0f32, -4.0f32, 1.0f32, 0.0f32, ry))
         }
+        let ec = elements.len().to_u32() - es
         let mid = models.len().to_u16()
         models.push(BakedBlockModel {
             render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
             is_solid_collider: false, is_opaque_occluder: false,
             light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
             multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
-            tile_up: tile_top, tile_down: tile_top, tile_east: tile_side, tile_west: tile_side, tile_south: tile_face, tile_north: tile_side,
+            tile_up: face.tile_id, tile_down: face.tile_id, tile_east: face.tile_id, tile_west: face.tile_id, tile_south: face.tile_id, tile_north: face.tile_id,
             overlay_side_tile: 0u32, elem_start: es, elem_count: ec,
         })
         rot_mids[ri] = mid

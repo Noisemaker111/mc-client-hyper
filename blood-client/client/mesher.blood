@@ -351,6 +351,16 @@ priv fn push_lit_quad_uv4_ao(
     }
 }
 
+/// The level's two diffuse lights, `(0.2, 1, -0.7)` and `(-0.2, 1, 0.7)`, on a unit normal: how entity and block
+/// entity models are lit, where block faces take a fixed shade per side.
+/// @derived com/mojang/blaze3d/platform/Lighting.setupLevel & assets/minecraft/shaders/include/light.glsl
+priv fn level_diffuse(n: (f32, f32, f32)) -> f32 {
+    let d0 = (0.2f32 * n.0 + n.1 - 0.7f32 * n.2) * 0.80845f32
+    let d1 = (-0.2f32 * n.0 + n.1 + 0.7f32 * n.2) * 0.80845f32
+    let lit = (if d0 > 0.0f32 { d0 } else { 0.0f32 } + if d1 > 0.0f32 { d1 } else { 0.0f32 }) * 0.6f32 + 0.4f32
+    if lit > 1.0f32 { 1.0f32 } else { lit }
+}
+
 /// `LecternRenderer.render`: the book at `(0.5, 1.0625, 0.5)`, turned by `-yaw`, tipped `67.5`
 /// degrees and dropped `0.125`, under the level's two diffuse lights.
 /// @derived net/minecraft/client/renderer/blockentity/LecternRenderer.render
@@ -370,11 +380,7 @@ priv fn emit_lectern_book(
         let face = reg.lectern_book[fi]
         let n0 = face.normal
         let n = rot_y3((n0.0 * tip_c - n0.1 * tip_s, n0.0 * tip_s + n0.1 * tip_c, n0.2), -yaw_deg * d2r)
-        // Lights `(0.2, 1, -0.7)` and `(-0.2, 1, 0.7)`, normalized.
-        let d0 = (0.2f32 * n.0 + n.1 - 0.7f32 * n.2) * 0.80845f32
-        let d1 = (-0.2f32 * n.0 + n.1 + 0.7f32 * n.2) * 0.80845f32
-        let lit = (if d0 > 0.0f32 { d0 } else { 0.0f32 } + if d1 > 0.0f32 { d1 } else { 0.0f32 }) * 0.6f32 + 0.4f32
-        let l = if lit > 1.0f32 { 1.0f32 } else { lit }
+        let l = level_diffuse(n)
         let (u0, v0) = book_face_uv_origin(face)
         let p: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
         let uv: [(f32, f32); 4] = [(0.0f32, 0.0f32); 4]
@@ -1231,10 +1237,21 @@ priv fn emit_baked_element(
                 tr, tg, tb, fa0, fa1, fa2, fa3, fs0, fs1, fs2, fs3, fb0, fb1, fb2, fb3,
             )
         } else {
+            // An entity model's box (`rot_axis & 0x10`) takes the light its turned face has, not a block side's shade.
+            let entity_lit = (el.rot_axis & 0x10u8) != 0u8
+            let l = if entity_lit {
+                let a = (q1.0 - q0.0, q1.1 - q0.1, q1.2 - q0.2)
+                let b = (q2.0 - q0.0, q2.1 - q0.1, q2.2 - q0.2)
+                let n = (a.1 * b.2 - a.2 * b.1, a.2 * b.0 - a.0 * b.2, a.0 * b.1 - a.1 * b.0)
+                let len = std.f32.sqrt(n.0 * n.0 + n.1 * n.1 + n.2 * n.2)
+                if len > 0.0f32 { level_diffuse((n.0 / len, n.1 / len, n.2 / len)) } else { 1.0f32 }
+            } else {
+                1.0f32
+            }
             push_lit_quad_uv4_ao(
                 mut verts, mut inds, q0, q1, q2, q3, uv0, uv1, uv2, uv3,
-                bf.tile_id, rot_dir, render_pass, el.shade,
-                tr, tg, tb, 1.0f32, 1.0f32, 1.0f32, 1.0f32, s8, s8, s8, s8, b8, b8, b8, b8,
+                bf.tile_id, rot_dir, render_pass, el.shade && !entity_lit,
+                tr, tg, tb, l, l, l, l, s8, s8, s8, s8, b8, b8, b8, b8,
             )
         }
         raw_faces += 1u64
