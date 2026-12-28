@@ -1,0 +1,52 @@
+/**
+ * What each step is: what the world holds as it starts, what is pressed on which tick, and which lines of the
+ * comparison it is judged on. Everything else is the runner's (`step.ts`), the same for every step.
+ */
+export type Step = {
+  /** Console commands once the player stands in the world. `{u}` is the player's name. */
+  setup?: string[];
+  /** Ticks and what is pressed on them, in vanilla's key names. */
+  press?: [number, string][];
+  /** How many ticks are watched from the first press. */
+  ticks: number;
+  /** `join`: everything sent until the player first reports where they stand. Otherwise what is sent and held while the step runs. */
+  from?: "join";
+};
+
+const hold = (from: number, to: number, key: string): [number, string][] => [[from, `down:${key}`], [to, `up:${key}`]];
+
+export const STEPS: Record<string, Step> = {
+  join: { from: "join", ticks: 0 },
+  spawn: { ticks: 40 },
+  look: { press: [[1, "turn:100,0"], [3, "turn:0,200"], [5, "turn:-333,-50"]], ticks: 12 },
+  move: { press: [...hold(1, 15, "key.forward"), ...hold(20, 22, "key.jump"), ...hold(36, 46, "key.sneak"), ...hold(38, 44, "key.left")], ticks: 60 },
+  chop: {
+    // A log at eye height, one block ahead: the player faces south.
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "setblock 0 -59 2 minecraft:oak_log"],
+    press: hold(1, 80, "key.attack"), ticks: 110,
+  },
+  mine: {
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "setblock 0 -59 2 minecraft:stone", "item replace entity {u} hotbar.0 with minecraft:iron_pickaxe"],
+    press: [[1, "click:key.hotbar.1"], ...hold(3, 30, "key.attack")], ticks: 60,
+  },
+  craft: {
+    setup: ["item replace entity {u} hotbar.0 with minecraft:oak_log 4"],
+    press: [[1, "click:key.inventory"], [20, "click:key.inventory"]], ticks: 30,
+  },
+  build: {
+    setup: ["tp {u} 0.5 -60 0.5 0 45", "item replace entity {u} hotbar.0 with minecraft:cobblestone 16"],
+    press: [[1, "click:key.hotbar.1"], [4, "click:key.use"], [14, "click:key.use"]], ticks: 30,
+  },
+  containers: {
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "setblock 0 -59 2 minecraft:chest[facing=north]"],
+    press: [[2, "click:key.use"], [20, "click:key.escape"]], ticks: 35,
+  },
+  eat: {
+    setup: ["item replace entity {u} hotbar.0 with minecraft:bread 4", "effect give {u} minecraft:hunger 3 200 true"],
+    press: [[80, "click:key.hotbar.1"], ...hold(82, 125, "key.use")], ticks: 140,
+  },
+  sleep: {
+    setup: ["time set midnight", "tp {u} 0.5 -60 0.5 0 45", "setblock 0 -60 1 minecraft:red_bed[facing=south,part=foot]", "setblock 0 -60 2 minecraft:red_bed[facing=south,part=head]"],
+    press: [[2, "click:key.use"]], ticks: 140,
+  },
+};

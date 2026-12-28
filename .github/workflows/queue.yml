@@ -1,7 +1,10 @@
 name: queue
-# Merges a pull request once its own checks are green: the `merge` job, in seconds. Trunk is scored and checked after, one
-# `score` job for however many merges; a merge that lost a recorded feature or left trunk not building is found,
-# and its pull request told. Only a change of the recordings or the scorer is scored first. Draft ones are left alone.
+# Merges a pull request once its own checks are green: the `merge` job, in seconds. The recordings are
+# an alarm that a merge broke something, so the newest trunk is scored at most every 20 minutes and never per merge. A change of
+# the recordings or the scorer is scored at that turn, before it merges. Whose merge lost what is looked for at most once an hour,
+# in another third of the hour than the other games' repos: all share GitHub's 20 free machines, and a pull request's checks go
+# first. Every turn of this queue starts what has rested long enough since it was last started (the refs `clock/*`): GitHub's own
+# clock fires hours late or never here, so it only catches a quiet hour. Draft ones are left alone.
 on:
   workflow_run:
     workflows: [checks]
@@ -9,15 +12,14 @@ on:
   pull_request: # one opened, or taken out of draft, after its checks had ended; GitHub blocks pull_request_target here
     types: [opened, reopened, ready_for_review]
   workflow_dispatch:
-  # A start can be missed: a run that died, a conflicting pull request leaving draft (GitHub starts nothing for it),
-  # one the judge broke on coming up for another try. Nothing waiting is left longer than this.
+  # A start can be missed as well: a run that died, a conflicting pull request leaving draft (GitHub starts nothing for it).
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "53 * * * *"
 permissions:
   contents: write
   pull-requests: write
   statuses: write
-  actions: write # starts warm.yml after a merge
+  actions: write # starts itself again, lists.yml and warm.yml
   checks: read
 env: # a download that hangs is dropped after half a minute, and actions/checkout asks again
   GIT_HTTP_LOW_SPEED_LIMIT: 1000
@@ -37,7 +39,7 @@ jobs:
   merge:
     if: >-
       github.event_name != 'pull_request' &&
-      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository)
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
     # On the job, not the workflow: a run whose job is skipped (a fork's) must not cancel the one that is waiting.
     concurrency:
       group: queue-merge
@@ -45,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      runs: ${{ steps.merge.outputs.runs }} # what is due: a judgement of trunk or of a change scored first, a search
+      runs: ${{ steps.due.outputs.runs }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -67,8 +69,57 @@ jobs:
         run: node .queue-tools/tools/merge-queue.mjs main merge
         env:
           GH_TOKEN: ${{ github.token }}
-  # Judging the newest trunk is one play, published at once, and nothing else holds its turn. Whose merge lost what is looked for by a
-  # run of its own beside it, a few minutes at a time, each going on from what the last one wrote down.
+      - name: What this turn judges, or searches
+        id: due
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS: ${{ steps.merge.outputs.runs || '[]' }}
+        run: |
+          cat >"$RUNNER_TEMP/clock.sh" <<'EOF'
+          # rested <name> <seconds>: whether that long has passed since <name> was last started. One turn runs at a time, so none starts it twice.
+          rested() {
+            local at
+            at=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/clock/$1" --jq ".[] | select(.ref == \"refs/clock/$1\") | .object.sha") || return 1
+            [ -z "$at" ] || at=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$at" --jq '.committer.date | fromdate') || return 1
+            [ $(($(date +%s) - ${at:-0})) -ge "$2" ]
+          }
+          started() { # writes down that <name> starts now; the commit holds docs/ only, as this token may push no workflow file
+            local now
+            now=$(gh api "repos/$GITHUB_REPOSITORY/git/commits" -f message="$1 started" -f tree="$(git rev-parse HEAD:docs)" --jq .sha) || return 1
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/clock/$1" -f sha="$now" -F force=true --silent 2>/dev/null ||
+              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/clock/$1" -f sha="$now" --silent
+          }
+          EOF
+          . "$RUNNER_TEMP/clock.sh"
+          plays=$(jq -c 'map(select(.find | not))' <<<"$RUNS")
+          if [ "$plays" != '[]' ] && rested judge 1200; then started judge && echo "runs=$plays" >>"$GITHUB_OUTPUT"; exit; fi
+          # This repo's third of the hour, the last; OpenARK has the first, mc-hyper the second.
+          [ $((10#$(date +%M) / 20)) = 2 ] && rested search 3000 || exit 0
+          # One play may lose something by chance: only what the play before the newest one lost as well is looked for.
+          git fetch -q origin score
+          runs='[]'
+          while IFS= read -r job; do
+            at() { git show "$1:score.json" | jq -r --arg job "$job" '.judged[$job]'; }
+            ids() { git show "$1:score.json" | jq -r --arg job "$job" '.missing[] | select(.tracing and (.job // "") == $job) | .ids[]?' | sort; }
+            for c in $(git log --format=%h -60 origin/score); do
+              [ "$(at "$c")" != "$(at origin/score)" ] || continue
+              [ -z "$(comm -12 <(ids origin/score) <(ids "$c"))" ] || runs=$(jq -c --arg job "$job" '. + [{job: $job, find: "find"}]' <<<"$runs")
+              break
+            done
+          done < <(jq -r '.[] | select(.find) | .job // ""' <<<"$RUNS")
+          [ "$runs" != '[]' ] && started search || exit 0
+          echo "runs=$runs" >>"$GITHUB_OUTPUT"
+      - name: Mark the whole list, at most every ten minutes, and keep what trunk compiled
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch -q origin main client-list
+          . "$RUNNER_TEMP/clock.sh"
+          if rested list 600 && ! git diff --quiet "$(git show origin/client-list:score.json | jq -r .commit)" origin/main -- blood-client blood-client-runtime truth-pack tools/client-list tools/playable && started list; then gh workflow run lists.yml --ref main; fi
+          if rested warm 3600 && started warm; then gh workflow run warm.yml --ref main -f hourly=yes; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+  # Judging the newest trunk is one play, published at once. A search goes on from what the last one wrote down.
   score:
     needs: merge
     if: ${{ !cancelled() && (needs.merge.outputs.runs || '[]') != '[]' }}

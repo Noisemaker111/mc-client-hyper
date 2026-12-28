@@ -7,7 +7,7 @@
  *   bun tools/playable/playable.ts [--json <file>] [--marks <file>]
  *
  * `steps.tsv`: step, what the whole step covers, and its comparer: a script beside this one that is run with the server's
- * name and exits 0 only when nothing differs.
+ * name and the step's, and exits 0 only when nothing differs.
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -22,7 +22,7 @@ export const steps = () => readFileSync(join(import.meta.dir, "steps.tsv"), "utf
 export function run(list = steps()): Mark[] {
   return list.flatMap((s) => SERVERS.map((server) => {
     if (!s.comparer) return { step: s.step, server, passed: false, why: "nothing compares the whole step yet" };
-    const r = spawnSync("bun", [join(import.meta.dir, s.comparer), server], { encoding: "utf8", maxBuffer: 1 << 26 });
+    const r = spawnSync("bun", [join(import.meta.dir, s.comparer), server, s.step], { encoding: "utf8", maxBuffer: 1 << 26 });
     return { step: s.step, server, passed: r.status === 0, why: r.status === 0 ? "" : (r.stderr || r.stdout).trim().split("\n").at(-1)! };
   }));
 }
