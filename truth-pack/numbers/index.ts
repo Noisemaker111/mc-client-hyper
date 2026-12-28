@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { compareBlocks } from "./compare-blocks";
 import { compareClouds } from "./compare-clouds";
 import { compareRainfall } from "./compare-rainfall";
-import { compareBlockEntities, compareDrawn, compareHands, compareMaps } from "./compare-drawn";
+import { compareBlockEntities, compareDrawn, compareHands, compareMaps, compareFigures } from "./compare-drawn";
 import { compareMovement } from "./compare-movement";
 import { compareLight } from "./compare-light";
 import { compareSoundEvents } from "./compare-soundevents";
@@ -35,7 +35,7 @@ import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, movement: compareMovement, portals: comparePortals, maps: compareMaps, soundevents: compareSoundEvents, "block-sounds": compareBlockSounds, pistons: comparePistons, textures: compareTextures, ui: compareUi, options: compareOptions, uses: compareUses };
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, movement: compareMovement, portals: comparePortals, maps: compareMaps, figures: compareFigures, soundevents: compareSoundEvents, "block-sounds": compareBlockSounds, pistons: comparePistons, textures: compareTextures, ui: compareUi, options: compareOptions, uses: compareUses };
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
@@ -51,6 +51,9 @@ const NOT_YET: Record<string, string> = {
   block_step_cues: "(world: VoxelWorld, x: i32, y: i32, z: i32, feet: (f64, f64, f64), mut cues: Vec<SoundCue>)",
   // Landing (`LivingEntity.playBlockFallSound`).
   block_fall_cues: "(world: VoxelWorld, feet: (f64, f64, f64), mut cues: Vec<SoundCue>)",
+  // The line of every hook in the water, from the hook to the hand (`FishingHookRenderer.render`), point by point. `me` holds one's own
+  // rod, seen by `eye` through the `fov` of the options, `swing` through its swing, in the main hand or the other.
+  fishing_line_points: "(world: VoxelWorld, me: i32, eye: Camera, fov: f32, swing: f32, main_hand: bool, mut points: Vec<math.Vec3>)",
 };
 
 /** Puts the answering program into a copy of the client: its files, and one line at the top of `main` that calls it. */
