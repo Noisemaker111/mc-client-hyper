@@ -2415,6 +2415,41 @@ pub fn redden_hurt(mut verts: Vec<Vertex>, first: u64, ent: RemoteEntity) {
     }
 }
 
+/// `CustomHeadLayer` for a skull worn on the head: on the posed head, a little larger than the block's.
+/// @derived net/minecraft/client/renderer/entity/layers/CustomHeadLayer.render
+pub fn emit_worn_skull(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    // `Items.SKELETON_SKULL` .. `Items.PIGLIN_HEAD`, in registry order.
+    let names: [str; 7] = ["skeleton_skull", "wither_skeleton_skull", "player_head", "zombie_head", "creeper_head", "dragon_head", "piglin_head"]
+    let id = ent.head_item.to_u32()
+    if id < 1_103u32 || id > 1_109u32 { return 0u64 }
+    let name = names[(id - 1_103u32).to_u64()]
+    let et = ent.entity_type
+    let trading = et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_ZOMBIE_VILLAGER
+    let piglin = et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN
+    let humanoid = et == ENTITY_TYPE_PLAYER || et == ENTITY_TYPE_ZOMBIE || et == ENTITY_TYPE_HUSK || et == ENTITY_TYPE_DROWNED
+        || et == ENTITY_TYPE_GIANT || et == ENTITY_TYPE_SKELETON || et == ENTITY_TYPE_STRAY || et == ENTITY_TYPE_BOGGED
+        || et == ENTITY_TYPE_WITHER_SKELETON || et == ENTITY_TYPE_PILLAGER || et == ENTITY_TYPE_VINDICATOR
+        || et == ENTITY_TYPE_EVOKER || et == ENTITY_TYPE_ILLUSIONER || et == ENTITY_TYPE_ARMOR_STAND
+    if !humanoid && !trading && !piglin && et != ENTITY_TYPE_WANDERING_TRADER { return 0u64 }
+    let root = if et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_WANDERING_TRADER { living_root(ent, 0.9375f32) } else { biped_root_pose(ent) }
+    let stand = et == ENTITY_TYPE_ARMOR_STAND
+    let neck = biped_part_pose(0u8, stand)
+    let turn: f32 = if stand { 0.0f32 } else { (ent.head_yaw_deg - ent.yaw_deg) * 0.0174532925f32 }
+    let nod: f32 = if stand { 0.0f32 } else { ent.pitch_deg * 0.0174532925f32 }
+    let pose = root
+    if ent.baby && et != ENTITY_TYPE_VILLAGER && et != ENTITY_TYPE_ZOMBIE_VILLAGER {
+        pose = pose.mul(Pose4.translation(0.0f32, 0.03125f32, 0.0f32)).mul(Pose4.scaling(0.7f32, 0.7f32, 0.7f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32))
+    }
+    pose = pose.apply_model_part(neck.x, 0.0f32, neck.z, nod, turn, 0.0f32).mul(Pose4.scaling(1.1875f32, 1.1875f32, 1.1875f32))
+    if trading { pose = pose.mul(Pose4.translation(0.0f32, -0.0625f32, 0.0f32)) }
+    if name == "dragon_head" { pose = pose.mul(Pose4.translation(0.0f32, -0.374375f32, 0.0f32)).mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32)) }
+    let (sx, sy) = skull_sheet(name)
+    let first = verts.len()
+    let q = render_layer_definition(mut verts, mut inds, skull_layer_definition(name), pose, MobAnimPose {}, sx, sy, sky8, blk8, false)
+    never_redden(mut verts, first)
+    q
+}
+
 pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, anim_time_sec: f32) -> u64 {
     let first = vertices.len()
     let quads: u64 = 0u64
@@ -2456,6 +2491,7 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
             quads += emit_vanilla_entity(mut vertices, mut indices, ent, reg, sky8, blk8)
         }
     }
+    quads += emit_worn_skull(mut vertices, mut indices, ent, sky8, blk8)
     redden_hurt(mut vertices, first, ent)
     quads
 }
