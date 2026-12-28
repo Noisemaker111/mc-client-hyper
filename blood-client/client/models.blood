@@ -17,7 +17,6 @@ pub const SHAPE_FULL_CUBE: u8 = 1u8
 pub const SHAPE_FLUID: u8 = 2u8
 pub const SHAPE_CROSS: u8 = 3u8
 pub const SHAPE_ELEMENTS: u8 = 4u8
-pub const SHAPE_MULTIPART: u8 = 5u8
 /// Blocks vanilla draws with a `BlockEntityRenderer` from entity sheets (banners, heads): meshed with the
 /// entities. Their elements only shape the outline.
 pub const SHAPE_BLOCK_ENTITY: u8 = 6u8
@@ -35,16 +34,6 @@ pub const TINT_STEM_ATTACHED: u8 = 8u8
 pub const TINT_REDSTONE: u8 = 9u8
 pub const TINT_STEM_AGE: u8 = 10u8
 
-// Multipart property-decoding kinds for O(1) state-ID -> property decoding & Vanilla neighbor attachment.
-pub const MP_NONE: u8 = 0u8
-pub const MP_FENCE: u8 = 1u8         // 32 states: east[2] x north[2] x south[2] x waterlogged[2] x west[2] (FenceBlock)
-pub const MP_PANE_OR_BARS: u8 = 2u8  // 32 states: east[2] x north[2] x south[2] x waterlogged[2] x west[2] (IronBarsBlock)
-pub const MP_WALL: u8 = 3u8          // 324 states: east[3] x north[3] x south[3] x up[2] x waterlogged[2] x west[3] (WallBlock)
-pub const MP_VINE: u8 = 4u8          // 32 states: east[2] x north[2] x south[2] x up[2] x west[2] (VineBlock)
-pub const MP_MULTIFACE: u8 = 5u8     // 128 states: down[2] x east[2] x north[2] x south[2] x up[2] x waterlogged[2] x west[2] (MultifaceBlock)
-pub const MP_SIXWAY: u8 = 6u8        // 64 states: down[2] x east[2] x north[2] x south[2] x up[2] x west[2] (PipeBlock/HugeMushroomBlock)
-pub const MP_REDSTONE: u8 = 7u8      // 1296 states: east[3] x north[3] x power[16] x south[3] x west[3] (RedStoneWireBlock)
-pub const MP_FENCE_OR_PANE: u8 = 2u8 // legacy alias for tests
 
 /// One baked face of a Mojang JSON model element (`0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z`).
 @derive(Copy, Eq)
@@ -110,29 +99,6 @@ pub struct BakedElement {
     pub renderer_part: bool = false
 }
 
-/// One Mojang `multipart` `"when"` condition clause (all non-empty fields must match).
-pub struct MultipartWhenClause {
-    pub north: str
-    pub south: str
-    pub east: str
-    pub west: str
-    pub up: str
-    pub down: str
-}
-
-/// One Mojang `multipart` entry (`when` OR-list + baked `apply` element slice).
-pub struct MultipartPart {
-    pub has_when: bool
-    pub when_or: Vec<MultipartWhenClause>
-    pub elem_start: u32
-    pub elem_count: u32
-}
-
-/// Complete parsed Mojang `multipart` model (shared across all 32 or 324 state IDs of a block).
-pub struct MultipartModel {
-    pub parts: Vec<MultipartPart>
-}
-
 /// Compact O(1) baked rendering & physics definition for one Vanilla 1.21.1 block state.
 @derive(Copy, Eq)
 pub struct BakedBlockModel {
@@ -143,8 +109,6 @@ pub struct BakedBlockModel {
     pub light_emission: u8
     pub light_opacity: u8
     pub tint_mode: u8
-    pub multipart_kind: u8
-    pub multipart_idx: u16 // 0 = none, else 1-based index into `BakedRegistry.multiparts`
     pub base_state_id: u16
     pub tile_up: u32
     pub tile_down: u32
@@ -166,8 +130,6 @@ pub fn BakedBlockModel.air() -> BakedBlockModel {
         light_emission: 0u8,
         light_opacity: 0u8,
         tint_mode: TINT_NONE,
-        multipart_kind: MP_NONE,
-        multipart_idx: 0u16,
         base_state_id: 0u16,
         tile_up: 0u32,
         tile_down: 0u32,
@@ -216,18 +178,18 @@ pub fn ItemDisplayTransform.identity() -> ItemDisplayTransform {
 
 /// Complete baked block model registry built directly from `1.21.1/client.jar`.
 /// Provides O(1) array indexing from any Vanilla 1.21.1 `state_id: u16` (`0..26683`)
-/// to its `BakedBlockModel`, Mojang JSON `BakedElement`s, `MultipartModel`s, and `BiomeColorTable`.
+/// to its `BakedBlockModel`, Mojang JSON `BakedElement`s, and `BiomeColorTable`.
 pub struct BakedRegistry {
     pub state_to_model: Vec<u16>
     pub models: Vec<BakedBlockModel>
     pub elements: Vec<BakedElement>
-    pub multiparts: Vec<MultipartModel>
     pub biomes: BiomeColorTable
     /// First `lectern` state id (0 when unbaked), and the posed `BookModel` its books draw.
     /// Per state: light emission, and its row of `FACE_PROFILES`; then those profiles and the shapes they name.
     pub state_emission: Vec<u16> = []
     pub state_placement: Vec<u16> = []
     pub state_shading: Vec<u16> = []
+    pub state_join: Vec<u16> = []
     pub state_profile: Vec<u16> = []
     pub face_profiles: Vec<u16> = []
     pub face_shapes: Vec<u16> = []
@@ -237,7 +199,6 @@ pub struct BakedRegistry {
     pub blockstates_parsed: u64
     pub models_parsed: u64
     pub elements_baked: u64
-    pub multipart_models_baked: u64
     pub variant_states_baked: u64
     pub tile_outline: u32
     pub tile_player_head: u32
@@ -361,174 +322,6 @@ pub fn BakedRegistry.is_solid_collider(reg: BakedRegistry, state_id: u16) -> boo
 }
 
 // -----------------------------------------------------------------------------
-// Multipart state-ID property decoding & `when` matching
-// -----------------------------------------------------------------------------
-
-priv fn bool_prop_str(v: bool) -> str {
-    if v { "true" } else { "false" }
-}
-
-priv fn wall_side_str(v: u32) -> str {
-    if v == 0u32 { return "none" }
-    if v == 1u32 { return "low" }
-    "tall"
-}
-
-/// Decoded directional properties for a multipart blockstate (`fences`, `walls`, `panes`).
-pub struct MultipartProps {
-    pub north: str
-    pub south: str
-    pub east: str
-    pub west: str
-    pub up: str
-    pub down: str
-}
-
-/// Decodes `(north, south, east, west, up, down)` property strings for a multipart `state_id`
-/// in O(1) arithmetic using Mojang's exact Vanilla 1.21.1 Cartesian property ordering.
-/// @derived net/minecraft/world/level/block/CrossCollisionBlock & net/minecraft/world/level/block/WallBlock & net/minecraft/world/level/block/VineBlock & net/minecraft/world/level/block/MultifaceBlock & net/minecraft/world/level/block/PipeBlock
-pub fn decode_multipart_props(m: BakedBlockModel, state_id: u16) -> MultipartProps {
-    if state_id < m.base_state_id {
-        return MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true", down: "false" }
-    }
-    let off = (state_id - m.base_state_id).to_u32()
-    if m.multipart_kind == MP_FENCE || m.multipart_kind == MP_PANE_OR_BARS {
-        // east[2] x north[2] x south[2] x waterlogged[2] x west[2] (0 = true, 1 = false)
-        let west = (off & 1u32) == 0u32
-        let south = ((off >> 2u32) & 1u32) == 0u32
-        let north = ((off >> 3u32) & 1u32) == 0u32
-        let east = ((off >> 4u32) & 1u32) == 0u32
-        return MultipartProps {
-            north: bool_prop_str(north),
-            south: bool_prop_str(south),
-            east: bool_prop_str(east),
-            west: bool_prop_str(west),
-            up: "true",
-            down: "false",
-        }
-    }
-    if m.multipart_kind == MP_VINE {
-        // east[2] x north[2] x south[2] x up[2] x west[2] (0 = true, 1 = false)
-        let west = (off & 1u32) == 0u32
-        let up_v = ((off >> 1u32) & 1u32) == 0u32
-        let south = ((off >> 2u32) & 1u32) == 0u32
-        let north = ((off >> 3u32) & 1u32) == 0u32
-        let east = ((off >> 4u32) & 1u32) == 0u32
-        return MultipartProps {
-            north: bool_prop_str(north),
-            south: bool_prop_str(south),
-            east: bool_prop_str(east),
-            west: bool_prop_str(west),
-            up: bool_prop_str(up_v),
-            down: "false",
-        }
-    }
-    if m.multipart_kind == MP_MULTIFACE {
-        // down[2] x east[2] x north[2] x south[2] x up[2] x waterlogged[2] x west[2] (0 = true, 1 = false)
-        let west = (off & 1u32) == 0u32
-        let up_v = ((off >> 2u32) & 1u32) == 0u32
-        let south = ((off >> 3u32) & 1u32) == 0u32
-        let north = ((off >> 4u32) & 1u32) == 0u32
-        let east = ((off >> 5u32) & 1u32) == 0u32
-        let down_v = ((off >> 6u32) & 1u32) == 0u32
-        return MultipartProps {
-            north: bool_prop_str(north),
-            south: bool_prop_str(south),
-            east: bool_prop_str(east),
-            west: bool_prop_str(west),
-            up: bool_prop_str(up_v),
-            down: bool_prop_str(down_v),
-        }
-    }
-    if m.multipart_kind == MP_SIXWAY {
-        // down[2] x east[2] x north[2] x south[2] x up[2] x west[2] (0 = true, 1 = false)
-        let west = (off & 1u32) == 0u32
-        let up_v = ((off >> 1u32) & 1u32) == 0u32
-        let south = ((off >> 2u32) & 1u32) == 0u32
-        let north = ((off >> 3u32) & 1u32) == 0u32
-        let east = ((off >> 4u32) & 1u32) == 0u32
-        let down_v = ((off >> 5u32) & 1u32) == 0u32
-        return MultipartProps {
-            north: bool_prop_str(north),
-            south: bool_prop_str(south),
-            east: bool_prop_str(east),
-            west: bool_prop_str(west),
-            up: bool_prop_str(up_v),
-            down: bool_prop_str(down_v),
-        }
-    }
-    if m.multipart_kind == MP_WALL {
-        // east[3] x north[3] x south[3] x up[2] x waterlogged[2] x west[3]
-        let west = off % 3u32
-        let r1 = off / 3u32
-        let r2 = r1 / 2u32
-        let up_v = (r2 % 2u32) == 0u32
-        let r3 = r2 / 2u32
-        let south = r3 % 3u32
-        let r4 = r3 / 3u32
-        let north = r4 % 3u32
-        let east = (r4 / 3u32) % 3u32
-        return MultipartProps {
-            north: wall_side_str(north),
-            south: wall_side_str(south),
-            east: wall_side_str(east),
-            west: wall_side_str(west),
-            up: bool_prop_str(up_v),
-            down: "false",
-        }
-    }
-    if m.multipart_kind == MP_REDSTONE {
-        // `RedStoneWireBlock`: east[3](up,side,none) x north[3] x power[16] x south[3] x west[3]
-        let west = off % 3u32
-        let south = (off / 3u32) % 3u32
-        let r2 = off / 144u32
-        let north = r2 % 3u32
-        let east = (r2 / 3u32) % 3u32
-        return MultipartProps {
-            north: if north == 0u32 { "up" } else if north == 1u32 { "side" } else { "none" },
-            south: if south == 0u32 { "up" } else if south == 1u32 { "side" } else { "none" },
-            east: if east == 0u32 { "up" } else if east == 1u32 { "side" } else { "none" },
-            west: if west == 0u32 { "up" } else if west == 1u32 { "side" } else { "none" },
-            up: "false",
-            down: "false",
-        }
-    }
-    MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true", down: "false" }
-}
-
-priv fn match_prop_val(expected: str, actual: str) -> bool {
-    if expected.is_empty() { return true }
-    if expected == actual { return true }
-    if expected.contains("|") {
-        let parts = expected.split("|")
-        for i in 0u64..parts.len() {
-            if parts[i] == actual { return true }
-        }
-    }
-    false
-}
-
-/// Evaluates whether a Mojang `MultipartPart`'s `"when"` condition matches `props`.
-pub fn multipart_part_matches(part: MultipartPart, props: MultipartProps) -> bool {
-    if !part.has_when || part.when_or.len() == 0u64 {
-        return true
-    }
-    for i in 0u64..part.when_or.len() {
-        let cl = part.when_or[i]
-        if match_prop_val(cl.north, props.north)
-            && match_prop_val(cl.south, props.south)
-            && match_prop_val(cl.east, props.east)
-            && match_prop_val(cl.west, props.west)
-            && match_prop_val(cl.up, props.up)
-            && match_prop_val(cl.down, props.down)
-        {
-            return true
-        }
-    }
-    false
-}
-
-// -----------------------------------------------------------------------------
 // Raw JSON intermediate structures for Mojang `blockstates/*.json` & `models/block/*.json`
 // -----------------------------------------------------------------------------
 
@@ -596,12 +389,6 @@ pub struct BlockstatePick {
     pub rot_x: i32
     pub rot_y: i32
     pub uvlock: bool
-}
-
-priv struct RawMultipartEntry {
-    has_when: bool
-    when_or: Vec<MultipartWhenClause>
-    apply: BlockstatePick
 }
 
 priv fn strip_mc_namespace(s: str) -> str {
@@ -857,64 +644,6 @@ priv fn parse_variant_model_obj(c: std.json.Cursor) -> Option<BlockstatePick> {
     .None
 }
 
-priv fn parse_json_prop_value(c: std.json.Cursor) -> str {
-    if (try c.as_str()) is .Ok(s) { return s }
-    if (try c.as_bool()) is .Ok(b) { return bool_prop_str(b) }
-    if (try c.as_i64()) is .Ok(n) { return "$n" }
-    ""
-}
-
-priv fn parse_when_clause(c: std.json.Cursor) -> MultipartWhenClause {
-    let cl = MultipartWhenClause { north: "", south: "", east: "", west: "", up: "", down: "" }
-    let cur = c
-    loop {
-        let nf = try cur.next_field()
-        let .Ok(opt) = nf else { break }
-        let .Some(fld) = opt else { break }
-        let v = parse_json_prop_value(fld.value)
-        if fld.key_eq("north") { cl.north = v }
-        else if fld.key_eq("south") { cl.south = v }
-        else if fld.key_eq("east") { cl.east = v }
-        else if fld.key_eq("west") { cl.west = v }
-        else if fld.key_eq("up") { cl.up = v }
-        else if fld.key_eq("down") { cl.down = v }
-    }
-    cl
-}
-
-priv fn parse_when_block(c: std.json.Cursor) -> Vec<MultipartWhenClause> {
-    let out: Vec<MultipartWhenClause> = []
-    let single = MultipartWhenClause { north: "", south: "", east: "", west: "", up: "", down: "" }
-    let has_single = false
-    let cur = c
-    loop {
-        let nf = try cur.next_field()
-        let .Ok(opt) = nf else { break }
-        let .Some(fld) = opt else { break }
-        if fld.key_eq("OR") {
-            let ocur = fld.value
-            loop {
-                let ne = try ocur.next_elem()
-                let .Ok(eopt) = ne else { break }
-                let .Some(ec) = eopt else { break }
-                out.push(parse_when_clause(ec))
-            }
-        } else {
-            let v = parse_json_prop_value(fld.value)
-            if fld.key_eq("north") { single.north = v; has_single = true }
-            else if fld.key_eq("south") { single.south = v; has_single = true }
-            else if fld.key_eq("east") { single.east = v; has_single = true }
-            else if fld.key_eq("west") { single.west = v; has_single = true }
-            else if fld.key_eq("up") { single.up = v; has_single = true }
-            else if fld.key_eq("down") { single.down = v; has_single = true }
-        }
-    }
-    if has_single {
-        out.push(single)
-    }
-    out
-}
-
 /// Parses ALL entries of a Mojang `"variants"` blockstate JSON into a `Map<str, BlockstatePick>`.
 pub fn parse_blockstate_all_variants(raw: [u8]) -> Map<str, BlockstatePick> {
     let out: Map<str, BlockstatePick> = Map.new()
@@ -940,40 +669,22 @@ pub fn parse_blockstate_all_variants(raw: [u8]) -> Map<str, BlockstatePick> {
     out
 }
 
-/// Parses ALL entries of a Mojang `"multipart"` blockstate JSON (`when` + `apply` with rotations).
-priv fn parse_blockstate_multipart_entries(raw: [u8]) -> Vec<RawMultipartEntry> {
-    let out: Vec<RawMultipartEntry> = []
+/// Every model a Mojang `"multipart"` blockstate JSON names.
+priv fn parse_multipart_models(raw: [u8]) -> Vec<BlockstatePick> {
+    let out: Vec<BlockstatePick> = []
     let cur = std.json.Cursor.new(raw)
     loop {
-        let nf = try cur.next_field()
-        let .Ok(opt) = nf else { break }
-        let .Some(fld) = opt else { break }
-        if fld.key_eq("multipart") {
-            let mcur = fld.value
+        let .Ok(.Some(fld)) = try cur.next_field() else { break }
+        if !fld.key_eq("multipart") { continue }
+        let parts = fld.value
+        loop {
+            let .Ok(.Some(part)) = try parts.next_elem() else { break }
+            let fields = part
             loop {
-                let mne = try mcur.next_elem()
-                let .Ok(mopt) = mne else { break }
-                let .Some(part_c) = mopt else { break }
-                let has_when = false
-                let when_or: Vec<MultipartWhenClause> = []
-                let apply_opt: Option<BlockstatePick> = .None
-                let pcur = part_c
-                loop {
-                    let pnf = try pcur.next_field()
-                    let .Ok(popt) = pnf else { break }
-                    let .Some(pf) = popt else { break }
-                    if pf.key_eq("when") {
-                        has_when = true
-                        when_or = parse_when_block(pf.value)
-                    } else if pf.key_eq("apply") {
-                        apply_opt = parse_variant_model_obj(pf.value)
-                    }
-                }
-                if apply_opt is .Some(apply) {
-                    out.push(RawMultipartEntry { has_when, when_or, apply })
-                }
+                let .Ok(.Some(pf)) = try fields.next_field() else { break }
+                if !pf.key_eq("apply") { continue }
+                if parse_variant_model_obj(pf.value) is .Some(pick) { out.push(pick) }
             }
-            return out
         }
     }
     out
@@ -1622,8 +1333,6 @@ priv fn bake_from_pick(
                 light_emission: emission,
                 light_opacity: opacity,
                 tint_mode: tint,
-                multipart_kind: MP_NONE,
-                multipart_idx: 0u16,
                 base_state_id: 0u16,
                 tile_up: tile_id,
                 tile_down: tile_id,
@@ -1657,8 +1366,6 @@ priv fn bake_from_pick(
                 light_emission: emission,
                 light_opacity: 0u8,
                 tint_mode: tint,
-                multipart_kind: MP_NONE,
-                multipart_idx: 0u16,
                 base_state_id: 0u16,
                 tile_up: tile_id,
                 tile_down: tile_id,
@@ -1696,8 +1403,6 @@ priv fn bake_from_pick(
                 light_emission: emission,
                 light_opacity: if is_occ { 15u8 } else { 1u8 },
                 tint_mode: bf_up.tint_mode,
-                multipart_kind: MP_NONE,
-                multipart_idx: 0u16,
                 base_state_id: 0u16,
                 tile_up: bf_up.tile_id,
                 tile_down: bf_down.tile_id,
@@ -1751,8 +1456,6 @@ priv fn bake_from_pick(
                 light_emission: emission,
                 light_opacity: opacity,
                 tint_mode: cube_tint,
-                multipart_kind: MP_NONE,
-                multipart_idx: 0u16,
                 base_state_id: 0u16,
                 tile_up: tu,
                 tile_down: td,
@@ -1787,8 +1490,6 @@ priv fn bake_from_pick(
                 light_emission: emission,
                 light_opacity: if is_occ { 15u8 } else if block_name == "powder_snow" { 1u8 } else if block_name.ends_with("_stairs") { 4u8 } else { 0u8 },
                 tint_mode: block_tint,
-                multipart_kind: MP_NONE,
-                multipart_idx: 0u16,
                 base_state_id: 0u16,
                 tile_up: icon_tile,
                 tile_down: icon_tile,
@@ -1818,8 +1519,6 @@ priv fn bake_from_pick(
                 light_emission: emission,
                 light_opacity: if rpass == PASS_OPAQUE { 15u8 } else { 0u8 },
                 tint_mode: TINT_NONE,
-                multipart_kind: MP_NONE,
-                multipart_idx: 0u16,
                 base_state_id: 0u16,
                 tile_up: tile_id,
                 tile_down: tile_id,
@@ -1859,8 +1558,20 @@ priv fn bake_single_block_model(
     bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut all_elements, block_name, pick)
 }
 
-/// Bakes a real Mojang `"multipart"` blockstate (`oak_fence`, `cobblestone_wall`, `glass_pane`, etc.)
-/// into a shared `MultipartModel` + `BakedBlockModel` covering ALL of its connected state IDs!
+/// How many states a block built from a `"multipart"` blockstate has, or 0 for any other block. Its listed state is the last,
+/// all sides unjoined, but `redstone_wire`'s and the walls'.
+priv fn multipart_state_span(name: str) -> (u16, u16) {
+    if name.ends_with("_fence") || name.ends_with("_pane") || name == "iron_bars" || name == "vine" { return (32u16, 31u16) }
+    if name.ends_with("_wall") { return (324u16, 3u16) }
+    if name == "redstone_wire" { return (1_296u16, 1_160u16) }
+    if name == "glow_lichen" || name == "sculk_vein" { return (128u16, 127u16) }
+    if name == "chorus_plant" { return (64u16, 63u16) }
+    if name == "soul_fire" { return (1u16, 0u16) }
+    (0u16, 0u16)
+}
+
+/// The model all states of a `"multipart"` block start from: its render pass and tint. `bake_states_from_blockstates` gives
+/// each state the parts it shows.
 priv fn bake_multipart_block(
     archive: zip.Archive,
     opts: zip.Options,
@@ -1869,78 +1580,46 @@ priv fn bake_multipart_block(
     mut png_buf: Vec<u8>,
     mut model_cache: Map<str, RawModel>,
     mut packer: DynamicAtlasPacker,
-    mut all_elements: Vec<BakedElement>,
-    mut multiparts: Vec<MultipartModel>,
     block_name: str,
     base_state_id: u16,
-    mp_kind: u8,
 ) -> Option<BakedBlockModel> {
-    let bs_path = "assets/minecraft/blockstates/${block_name}.json"
     raw_buf.clear()
-    let .Ok(_n) = try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf) else {
+    let .Ok(_n) = try archive.bytes_into("assets/minecraft/blockstates/${block_name}.json", opts, mut scratch, mut raw_buf) else {
         return .None
     }
-    let entries = parse_blockstate_multipart_entries(raw_buf.view_of())
-    if entries.len() == 0u64 {
-        return .None
-    }
-
+    let picks = parse_multipart_models(raw_buf.view_of())
+    if picks.len() == 0u64 { return .None }
     let block_tint = vanilla_block_tint_mode(block_name)
-    let emission = vanilla_block_light_emission(block_name)
-    let parts: Vec<MultipartPart> = Vec.with_capacity(entries.len())
     let any_cut = false
     let any_trans = false
     let icon_tile: u32 = 0u32
-
-    for ei in 0u64..entries.len() {
-        let entry = entries[ei]
+    let tried: Vec<BakedElement> = []
+    for i in 0u64..picks.len() {
         let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
-            archive, opts, mut scratch, mut raw_buf, mut model_cache, entry.apply.model_ref,
+            archive, opts, mut scratch, mut raw_buf, mut model_cache, picks[i].model_ref,
         ) else { continue }
-        if raw_elems.len() == 0u64 { continue }
-
-        let (es, ec, it, hc, ht) = append_baked_elements(
-            archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y, entry.apply.uvlock, use_ao,
+        let (_start, _count, tile, cut, trans) = append_baked_elements(
+            archive, opts, mut scratch, mut png_buf, mut packer, mut tried,
+            tex_map, raw_elems.view_of(), block_tint, picks[i].rot_x, picks[i].rot_y, picks[i].uvlock, use_ao,
         )
-        if hc { any_cut = true }
-        if ht { any_trans = true }
-        if icon_tile == 0u32 && it != 0u32 { icon_tile = it }
-        parts.push(MultipartPart {
-            has_when: entry.has_when,
-            when_or: entry.when_or,
-            elem_start: es,
-            elem_count: ec,
-        })
+        if cut { any_cut = true }
+        if trans { any_trans = true }
+        if icon_tile == 0u32 { icon_tile = tile }
     }
-
-    if parts.len() == 0u64 {
-        return .None
-    }
-    multiparts.push(MultipartModel { parts })
-    let mp_idx = multiparts.len().to_u16() // 1-based index
-    let rpass = vanilla_block_render_pass(block_name, SHAPE_MULTIPART, any_cut, any_trans)
-    .Some(BakedBlockModel {
-        render_pass: rpass,
-        shape_kind: SHAPE_MULTIPART,
-        is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_MULTIPART),
-        is_opaque_occluder: false,
-        light_emission: emission,
-        light_opacity: 0u8,
-        tint_mode: block_tint,
-        multipart_kind: mp_kind,
-        multipart_idx: mp_idx,
-        base_state_id,
-        tile_up: icon_tile,
-        tile_down: icon_tile,
-        tile_east: icon_tile,
-        tile_west: icon_tile,
-        tile_south: icon_tile,
-        tile_north: icon_tile,
-        overlay_side_tile: 0u32,
-        elem_start: 0u32,
-        elem_count: 0u32,
-    })
+    let m = BakedBlockModel.air()
+    m.render_pass = vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, any_cut, any_trans)
+    m.shape_kind = SHAPE_ELEMENTS
+    m.is_solid_collider = vanilla_block_is_solid_collider(block_name, SHAPE_ELEMENTS)
+    m.light_emission = vanilla_block_light_emission(block_name)
+    m.tint_mode = block_tint
+    m.base_state_id = base_state_id
+    m.tile_up = icon_tile
+    m.tile_down = icon_tile
+    m.tile_east = icon_tile
+    m.tile_west = icon_tile
+    m.tile_south = icon_tile
+    m.tile_north = icon_tile
+    .Some(m)
 }
 
 /// Parses ALL 1,060 Vanilla 1.21.1 `blockstates/*.json` + `models/block/*.json`,
@@ -1959,7 +1638,6 @@ pub fn build_vanilla_registry_with_packer(
     let model_cache: Map<str, RawModel> = Map.new()
     let models: Vec<BakedBlockModel> = Vec.with_capacity(4_500u64)
     let elements: Vec<BakedElement> = Vec.with_capacity(12_000u64)
-    let multiparts: Vec<MultipartModel> = Vec.with_capacity(64u64)
 
     // Model index 0 is always AIR.
     models.push(BakedBlockModel.air())
@@ -1983,67 +1661,22 @@ pub fn build_vanilla_registry_with_packer(
     for i in 0u64..all_blocks.len() {
         let (sid, bname) = all_blocks[i]
 
-        // 1A. Multipart fences (12 blocks x 32 states) & glass panes / iron bars (18 blocks x 32 states)
-        if (bname.ends_with("_fence") || bname.ends_with("_pane") || bname == "iron_bars") && sid >= 31u16 {
-            let base = sid - 31u16
-            let mp_kind = if bname.ends_with("_fence") { MP_FENCE } else { MP_PANE_OR_BARS }
+        // 1A. Blocks built from a `"multipart"` blockstate: fences, panes, walls, redstone wire, vines, lichen, chorus.
+        let (span, listed) = multipart_state_span(bname)
+        if span > 0u16 && sid >= listed {
+            let base = sid - listed
             if bake_multipart_block(
-                archive, opts, mut scratch, mut raw_buf, mut png_buf,
-                mut model_cache, mut packer, mut elements, mut multiparts,
-                bname, base, mp_kind,
+                archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, bname, base,
             ) is .Some(m) {
                 blockstates_parsed += 1u64
                 let mid = models.len().to_u16()
                 models.push(m)
                 block_name_to_mid.insert(bname.clone(), mid)
-                for off in 0u16..32u16 {
+                for off in 0u16..span {
                     let s = (base + off).to_u64()
                     if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
                 }
-                variant_states_baked += 32u64
-                continue
-            }
-        }
-
-        // 1B. Multipart walls (25 blocks x 324 states, e.g. `cobblestone_wall`)
-        if bname.ends_with("_wall") && sid >= 3u16 {
-            let base = sid - 3u16
-            if bake_multipart_block(
-                archive, opts, mut scratch, mut raw_buf, mut png_buf,
-                mut model_cache, mut packer, mut elements, mut multiparts,
-                bname, base, MP_WALL,
-            ) is .Some(m) {
-                blockstates_parsed += 1u64
-                let mid = models.len().to_u16()
-                models.push(m)
-                block_name_to_mid.insert(bname.clone(), mid)
-                for off in 0u16..324u16 {
-                    let s = (base + off).to_u64()
-                    if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
-                }
-                variant_states_baked += 324u64
-                continue
-            }
-        }
-
-        // 1B3. Multipart `redstone_wire` (1,296 states: east[3] x north[3] x power[16] x south[3] x west[3], base=2978)
-        // @derived net/minecraft/world/level/block/RedStoneWireBlock & assets/minecraft/blockstates/redstone_wire.json
-        if bname == "redstone_wire" && sid >= 1_160u16 {
-            let base = sid - 1_160u16
-            if bake_multipart_block(
-                archive, opts, mut scratch, mut raw_buf, mut png_buf,
-                mut model_cache, mut packer, mut elements, mut multiparts,
-                bname, base, MP_REDSTONE,
-            ) is .Some(m) {
-                blockstates_parsed += 1u64
-                let mid = models.len().to_u16()
-                models.push(m)
-                block_name_to_mid.insert(bname.clone(), mid)
-                for off in 0u16..1_296u16 {
-                    let s = (base + off).to_u64()
-                    if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
-                }
-                variant_states_baked += 1_296u64
+                variant_states_baked += span.to_u64()
                 continue
             }
         }
@@ -2115,8 +1748,6 @@ pub fn build_vanilla_registry_with_packer(
                     light_emission: 0u8,
                     light_opacity: 15u8,
                     tint_mode: TINT_NONE,
-                    multipart_kind: MP_NONE,
-                    multipart_idx: 0u16,
                     base_state_id: 0u16,
                     tile_up: tu,
                     tile_down: td,
@@ -2136,53 +1767,6 @@ pub fn build_vanilla_registry_with_packer(
             if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
             variant_states_baked += 64u64
             continue
-        }
-
-        // 1B2. Multipart `vine` (32), `glow_lichen`/`sculk_vein` (128), and `chorus_plant` (64)
-        if (bname == "vine" && sid >= 31u16)
-            || ((bname == "glow_lichen" || bname == "sculk_vein") && sid >= 127u16)
-            || (bname == "chorus_plant" && sid >= 63u16)
-        {
-            let (base, cnt, mpk): (u16, u16, u8) = if bname == "vine" {
-                (sid - 31u16, 32u16, MP_VINE)
-            } else if bname == "glow_lichen" || bname == "sculk_vein" {
-                (sid - 127u16, 128u16, MP_MULTIFACE)
-            } else {
-                (sid - 63u16, 64u16, MP_SIXWAY)
-            }
-            if bake_multipart_block(
-                archive, opts, mut scratch, mut raw_buf, mut png_buf,
-                mut model_cache, mut packer, mut elements, mut multiparts,
-                bname, base, mpk,
-            ) is .Some(m) {
-                blockstates_parsed += 1u64
-                let mid = models.len().to_u16()
-                models.push(m)
-                block_name_to_mid.insert(bname.clone(), mid)
-                for off in 0u16..cnt {
-                    let s = (base + off).to_u64()
-                    if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
-                }
-                variant_states_baked += cnt.to_u64()
-                continue
-            }
-        }
-
-        // `soul_fire` is a multipart with no conditions: the floor planes and all four sides show.
-        if bname == "soul_fire" {
-            if bake_multipart_block(
-                archive, opts, mut scratch, mut raw_buf, mut png_buf,
-                mut model_cache, mut packer, mut elements, mut multiparts,
-                bname, sid, MP_NONE,
-            ) is .Some(m) {
-                blockstates_parsed += 1u64
-                let mid = models.len().to_u16()
-                models.push(m)
-                block_name_to_mid.insert(bname.clone(), mid)
-                state_to_model[sid.to_u64()] = mid
-                variant_states_baked += 1u64
-                continue
-            }
         }
 
         // 1C. All 56 Stairs (80 states each: facing[4] x half[2] x shape[5] x waterlogged[2])
@@ -4378,8 +3962,6 @@ pub fn build_vanilla_registry_with_packer(
                     light_emission: 0u8,
                     light_opacity: 0u8,
                     tint_mode: TINT_NONE,
-                    multipart_kind: MP_NONE,
-                    multipart_idx: 0u16,
                     base_state_id: 26_583u16,
                     tile_up: ptile, tile_down: ptile, tile_east: ptile, tile_west: ptile, tile_south: ptile, tile_north: ptile,
                     overlay_side_tile: 0u32,
@@ -4602,8 +4184,6 @@ pub fn build_vanilla_registry_with_packer(
                     light_emission: 7u8,
                     light_opacity: 0u8,
                     tint_mode: TINT_NONE,
-                    multipart_kind: MP_NONE,
-                    multipart_idx: 0u16,
                     base_state_id: base,
                     tile_up: ec_top, tile_down: ec_top, tile_east: ec_body,
                     tile_west: ec_body, tile_south: ec_body, tile_north: ec_body,
@@ -4789,7 +4369,7 @@ pub fn build_vanilla_registry_with_packer(
             render_pass: PASS_TRANSLUCENT, shape_kind: SHAPE_FLUID,
             is_solid_collider: false, is_opaque_occluder: false,
             light_emission: 0u8, light_opacity: 1u8, tint_mode: TINT_WATER,
-            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            base_state_id: 0u16,
             tile_up: wf_tile, tile_down: wf_tile, tile_east: wf_tile, tile_west: wf_tile, tile_south: wf_tile, tile_north: wf_tile,
             overlay_side_tile: overlay_tile, elem_start: 0u32, elem_count: 0u32,
         })
@@ -4802,7 +4382,7 @@ pub fn build_vanilla_registry_with_packer(
             render_pass: PASS_OPAQUE, shape_kind: SHAPE_FLUID,
             is_solid_collider: false, is_opaque_occluder: false,
             light_emission: 15u8, light_opacity: 0u8, tint_mode: TINT_NONE,
-            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            base_state_id: 0u16,
             tile_up: lf_tile, tile_down: lf_tile, tile_east: lf_tile, tile_west: lf_tile, tile_south: lf_tile, tile_north: lf_tile,
             overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
         })
@@ -4858,7 +4438,7 @@ pub fn build_vanilla_registry_with_packer(
                     render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
                     is_solid_collider: true, is_opaque_occluder: true,
                     light_emission: 0u8, light_opacity: 15u8, tint_mode: TINT_NONE,
-                    multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+                    base_state_id: 0u16,
                     tile_up: cb_top, tile_down: cb_top, tile_east: cb_side, tile_west: cb_side, tile_south: cb_side, tile_north: cb_empty,
                     overlay_side_tile: 0u32, elem_start: e_start, elem_count: 7u32,
                 })
@@ -4939,6 +4519,7 @@ pub fn build_vanilla_registry_with_packer(
         state_emission: expand_runs(STATE_EMISSION_RUNS),
         state_placement: expand_runs(STATE_PLACEMENT_RUNS),
         state_shading: expand_runs(STATE_SHADING_RUNS),
+        state_join: expand_runs(STATE_JOIN_RUNS),
         state_profile: expand_runs(STATE_PROFILE_RUNS),
         face_profiles: decimal_list(FACE_PROFILES),
         face_shapes: hex_rows(FACE_SHAPES),
@@ -4948,12 +4529,10 @@ pub fn build_vanilla_registry_with_packer(
         state_to_model,
         models,
         elements,
-        multiparts,
         biomes,
         blockstates_parsed,
         models_parsed: model_cache.len(),
         elements_baked: elements.len(),
-        multipart_models_baked: multiparts.len(),
         variant_states_baked,
         tile_outline: TILE_OUTLINE,
         tile_player_head: TILE_PLAYER_HEAD,

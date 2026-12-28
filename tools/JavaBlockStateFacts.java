@@ -94,6 +94,32 @@ public class JavaBlockStateFacts {
             + (brightness == 1f ? 0 : 8);
     }
 
+    /**
+     * For a block that leaves out faces against its own kind: its number from 1 on, times 64, plus a bit a side (up, down,
+     * east, west, south, north) that joins. Two of its states hide the face between them when both sides join.
+     */
+    static List<Integer> joins() {
+        List<Integer> out = new ArrayList<>();
+        int number = 0;
+        for (Block block : BuiltInRegistries.BLOCK) {
+            var states = block.getStateDefinition().getPossibleStates();
+            int[] sides = new int[states.size()];
+            boolean any = false;
+            for (int i = 0; i < sides.length; i++)
+                for (int f = 0; f < 6; f++)
+                    for (BlockState other : states) if (states.get(i).skipRendering(other, FACES[f])) { sides[i] |= 1 << f; any = true; break; }
+            if (block instanceof net.minecraft.world.level.block.LiquidBlock) any = false; // its own renderer's business
+            if (any) {
+                number++;
+                for (int i = 0; i < sides.length; i++) for (int k = 0; k < sides.length; k++) for (int f = 0; f < 6; f++)
+                    if (states.get(i).skipRendering(states.get(k), FACES[f]) != ((sides[i] >> f & 1) == 1 && (sides[k] >> (f ^ 1) & 1) == 1))
+                        throw new IllegalStateException(block + " leaves out faces by another rule");
+            }
+            for (int side : sides) out.add(any ? number * 64 + side : 0);
+        }
+        return out;
+    }
+
     public static void main(String[] args) throws IOException {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -129,7 +155,7 @@ public class JavaBlockStateFacts {
         String text = """
             // Each block state's light, face occlusion shapes and properties, as vanilla 1.21.1's `BlockState` answers.
             // Written by `tools/JavaBlockStateFacts.java`; regenerate rather than edit.
-            // @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getLightEmission & getFaceOcclusionShape & canOcclude & getShadeBrightness & isViewBlocking & isSolidRender & isCollisionShapeFullBlock
+            // @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getLightEmission & getFaceOcclusionShape & canOcclude & getShadeBrightness & isViewBlocking & isSolidRender & isCollisionShapeFullBlock & skipRendering
 
             namespace voxel_client
 
@@ -146,6 +172,10 @@ public class JavaBlockStateFacts {
             /// on, 8 darkens the corners it touches.
             pub const STATE_SHADING_RUNS: str = "%s"
 
+            /// `count join` runs over the states in order: 0, or for a block that leaves out faces against its own kind its number
+            /// times 64 plus a bit for each side (up, down, east, west, south, north) that joins.
+            pub const STATE_JOIN_RUNS: str = "%s"
+
             /// Seven numbers a profile: `canOcclude`, then the shape of its up, down, east, west, south and north face.
             pub const FACE_PROFILES: str = "%s"
 
@@ -154,7 +184,7 @@ public class JavaBlockStateFacts {
 
             /// One block a `|`: its name, its first state id, then `property=value,value` in the order the ids count.
             pub const BLOCK_STATE_PROPERTIES: str = "%s"
-            """.formatted(runs(emission), runs(profile), runs(placement), runs(shading), String.join(" ", profiles.keySet()), String.join("", shapes.keySet()), blocks);
+            """.formatted(runs(emission), runs(profile), runs(placement), runs(shading), runs(joins()), String.join(" ", profiles.keySet()), String.join("", shapes.keySet()), blocks);
         Files.writeString(Path.of(args[0]), text);
         System.out.println(emission.size() + " states, " + profiles.size() + " profiles, " + shapes.size() + " shapes, " + text.length() + " bytes");
     }

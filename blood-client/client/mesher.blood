@@ -619,28 +619,6 @@ priv fn effective_visual_state(job: SectionMeshJob, bx: i64, by: i64, bz: i64, r
     raw_state
 }
 
-priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, nb_state: u16, nb_m: BakedBlockModel) -> bool {
-    if nb_m.is_opaque_occluder { return true }
-    if self_m.render_pass == PASS_TRANSLUCENT {
-        // ice <-> ice, ice against water, and same stained glass!
-        if self_m.shape_kind == SHAPE_FULL_CUBE && nb_m.shape_kind == SHAPE_FLUID && self_state == STATE_ICE {
-            return true
-        }
-        if self_state == nb_state {
-            return true
-        }
-    }
-    if self_state == STATE_GLASS && nb_state == STATE_GLASS {
-        return true
-    }
-    // Exact Vanilla `HalfTransparentBlock.skipRendering` (`bc 0..17`) for `WaterloggedTransparentBlock`
-    // copper grates (`24676..24691`: 8 variants x 2 waterlogged states).
-    if self_state >= 24_676u16 && self_state <= 24_691u16 && (self_state & 0xfffeu16) == (nb_state & 0xfffeu16) {
-        return true
-    }
-    false
-}
-
 // -----------------------------------------------------------------------------
 // Mojang JSON element-level rotation + blockstate variant (x, y) 3D rotation
 // -----------------------------------------------------------------------------
@@ -712,80 +690,6 @@ priv fn neighbor_offset_for_dir(dir: u32) -> (i64, i64, i64) {
     if dir == 3u32 { return (-1, 0, 0) }
     if dir == 4u32 { return (0, 0, 1) }
     (0, 0, -1)
-}
-
-/// Evaluates Vanilla 1.21.1 `IronBarsBlock.attachsTo` / `FenceBlock.connectsTo` / `WallBlock.connectsTo`
-/// against horizontal neighbor blocks when a multipart block is stored in its unconnected default state
-/// (e.g. `BLOCK_IRON_BARS` placed without pre-baked side bits), while preserving explicit stored properties.
-/// @derived net/minecraft/world/level/block/IronBarsBlock.attachsTo & net/minecraft/world/level/block/FenceBlock.connectsTo & net/minecraft/world/level/block/WallBlock.connectsTo
-priv fn multipart_connects_to_neighbor(self_kind: u8, nb_m: BakedBlockModel) -> bool {
-    if nb_m.is_opaque_occluder {
-        return true
-    }
-    if self_kind == MP_PANE_OR_BARS {
-        return nb_m.multipart_kind == MP_PANE_OR_BARS || nb_m.multipart_kind == MP_WALL
-    }
-    if self_kind == MP_FENCE {
-        return nb_m.multipart_kind == MP_FENCE
-    }
-    if self_kind == MP_WALL {
-        return nb_m.multipart_kind == MP_WALL || nb_m.multipart_kind == MP_PANE_OR_BARS
-    }
-    false
-}
-
-/// Resolves active `MultipartProps` for `(bx, by, bz)`: preserves explicit state-ID connection
-/// bits when present, and falls back to live neighbor attachment (`IronBarsBlock` / `FenceBlock` / `WallBlock`)
-/// when all directional state properties are unconnected default (`false`/`none`).
-/// @derived net/minecraft/world/level/block/IronBarsBlock.getStateForPlacement & assets/minecraft/blockstates/iron_bars.json
-priv fn resolve_multipart_props_with_neighbors(
-    job: SectionMeshJob,
-    reg: BakedRegistry,
-    m: BakedBlockModel,
-    raw_st: u16,
-    bx: i64, by: i64, bz: i64,
-) -> MultipartProps {
-    let props = decode_multipart_props(m, raw_st)
-    if m.multipart_kind == MP_FENCE || m.multipart_kind == MP_PANE_OR_BARS {
-        if props.north == "true" || props.south == "true" || props.east == "true" || props.west == "true" {
-            return props
-        }
-        let cn = multipart_connects_to_neighbor(m.multipart_kind, reg.model_for_state(section_job_get_state(job, bx, by, bz - 1)))
-        let cs = multipart_connects_to_neighbor(m.multipart_kind, reg.model_for_state(section_job_get_state(job, bx, by, bz + 1)))
-        let ce = multipart_connects_to_neighbor(m.multipart_kind, reg.model_for_state(section_job_get_state(job, bx + 1, by, bz)))
-        let cw = multipart_connects_to_neighbor(m.multipart_kind, reg.model_for_state(section_job_get_state(job, bx - 1, by, bz)))
-        return MultipartProps {
-            north: if cn { "true" } else { "false" },
-            south: if cs { "true" } else { "false" },
-            east: if ce { "true" } else { "false" },
-            west: if cw { "true" } else { "false" },
-            up: "true",
-            down: "false",
-        }
-    }
-    if m.multipart_kind == MP_WALL {
-        if props.north != "none" || props.south != "none" || props.east != "none" || props.west != "none" {
-            return props
-        }
-        let cn = multipart_connects_to_neighbor(MP_WALL, reg.model_for_state(section_job_get_state(job, bx, by, bz - 1)))
-        let cs = multipart_connects_to_neighbor(MP_WALL, reg.model_for_state(section_job_get_state(job, bx, by, bz + 1)))
-        let ce = multipart_connects_to_neighbor(MP_WALL, reg.model_for_state(section_job_get_state(job, bx + 1, by, bz)))
-        let cw = multipart_connects_to_neighbor(MP_WALL, reg.model_for_state(section_job_get_state(job, bx - 1, by, bz)))
-        let above_m = reg.model_for_state(section_job_get_state(job, bx, by + 1, bz))
-        let tall = above_m.is_opaque_occluder || above_m.multipart_kind == MP_WALL
-        let straight_ns = cn && cs && !ce && !cw
-        let straight_ew = ce && cw && !cn && !cs
-        let raise_up = !(straight_ns || straight_ew) || above_m.multipart_kind == MP_WALL
-        return MultipartProps {
-            north: if !cn { "none" } else if tall { "tall" } else { "low" },
-            south: if !cs { "none" } else if tall { "tall" } else { "low" },
-            east: if !ce { "none" } else if tall { "tall" } else { "low" },
-            west: if !cw { "none" } else if tall { "tall" } else { "low" },
-            up: if raise_up { "true" } else { "false" },
-            down: "false",
-        }
-    }
-    props
 }
 
 /// `4 / atlasSize` for vanilla's 1024-wide block atlas.
@@ -873,7 +777,6 @@ priv fn emit_baked_element(
     wx: f32, wy: f32, wz: f32,
     render_pass: u8,
     emissive: u8,
-    self_mp_kind: u8,
     culled: bool,
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
@@ -897,24 +800,7 @@ priv fn emit_baked_element(
         if bf.cull_dir >= 0i8 {
             let (cdx, cdy, cdz) = neighbor_offset_for_dir(bf.cull_dir.to_u32())
             let cnb_st = section_job_get_state(job, bx + cdx, by + cdy, bz + cdz)
-            let cnb_m = reg.model_for_state(cnb_st)
-            let covered = if reg.state_profile.len() > 0u64 {
-                reg.face_hidden_by(self_state, cnb_st, bf.cull_dir.to_u32())
-            } else {
-                cnb_m.is_opaque_occluder
-            }
-            if covered || (self_mp_kind == MP_PANE_OR_BARS && cnb_m.multipart_kind == MP_PANE_OR_BARS) {
-                continue
-            }
-        }
-        // Vanilla `IronBarsBlock.skipRendering`: cull touching top/bottom cap plates between stacked vertical bars/panes.
-        if self_mp_kind == MP_PANE_OR_BARS {
-            if rot_dir == 0u32 && y1 >= 0.99f32 && reg.model_for_state(section_job_get_state(job, bx, by + 1, bz)).multipart_kind == MP_PANE_OR_BARS {
-                continue
-            }
-            if rot_dir == 1u32 && y0 <= 0.01f32 && reg.model_for_state(section_job_get_state(job, bx, by - 1, bz)).multipart_kind == MP_PANE_OR_BARS {
-                continue
-            }
+            if reg.face_hidden_by(self_state, cnb_st, bf.cull_dir.to_u32()) { continue }
         }
 
         let uv_rot = (bf.tint_mode >> 6u8) & 3u8
@@ -1052,7 +938,6 @@ priv fn emit_element_slice_to_pass(
     wx: f32, wy: f32, wz: f32,
     render_pass: u8,
     emissive: u8,
-    self_mp_kind: u8,
     mut op_verts: Vec<Vertex>, mut op_inds: Vec<u32>, mut op_raw: u64, mut op_quads: u64,
     mut cut_verts: Vec<Vertex>, mut cut_inds: Vec<u32>, mut cut_raw: u64, mut cut_quads: u64,
     mut tr_verts: Vec<Vertex>, mut tr_inds: Vec<u32>, mut tr_raw: u64, mut tr_quads: u64,
@@ -1073,11 +958,11 @@ priv fn emit_element_slice_to_pass(
             if pick < el.pick_from || pick >= el.pick_to { continue }
         }
         if render_pass == PASS_OPAQUE {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_OPAQUE, emissive, self_mp_kind, culled, mut op_verts, mut op_inds, mut op_raw, mut op_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_OPAQUE, emissive, culled, mut op_verts, mut op_inds, mut op_raw, mut op_quads)
         } else if render_pass == PASS_TRANSLUCENT {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_TRANSLUCENT, emissive, self_mp_kind, culled, mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_TRANSLUCENT, emissive, culled, mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads)
         } else {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, emissive, self_mp_kind, culled, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, emissive, culled, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
         }
     }
 }
@@ -1210,7 +1095,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let nb_st = section_job_get_state(job, nx, ny, nz)
                     let nb_m = reg.model_for_state(nb_st)
-                    if should_cull_against_neighbor(eff_st, m, nb_st, nb_m) || reg.face_hidden_by(eff_st, nb_st, face_dir) {
+                    if reg.face_hidden_by(eff_st, nb_st, face_dir) {
                         mask[idx] = empty_mask()
                         continue
                     }
@@ -1535,7 +1420,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let nb_st = section_job_get_state(job, nx, ny, nz)
                     let nb_m = reg.model_for_state(nb_st)
-                    if should_cull_against_neighbor(raw_st, m, nb_st, nb_m) || reg.face_hidden_by(raw_st, nb_st, face_dir) { smask[idx] = empty_simple_mask(); continue }
+                    if reg.face_hidden_by(raw_st, nb_st, face_dir) { smask[idx] = empty_simple_mask(); continue }
 
                     let (ns, nb) = section_job_get_light(job, nx, ny, nz)
                     let eff_blk = if m.light_emission > nb { m.light_emission } else { nb }
@@ -1782,29 +1667,11 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     emit_element_slice_to_pass(
                         job, reg, m.elem_start.to_u64(), m.elem_count.to_u64(),
-                        bx, by, bz, wx, wy_o, wz_o, m.render_pass, reg.state_light(raw_st), MP_NONE,
+                        bx, by, bz, wx, wy_o, wz_o, m.render_pass, reg.state_light(raw_st),
                         mut op_verts, mut op_inds, mut op_raw, mut op_quads,
                         mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads,
                         mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads,
                     )
-                } else if m.shape_kind == SHAPE_MULTIPART && m.multipart_idx > 0u16 {
-                    let mp_i = (m.multipart_idx - 1u16).to_u64()
-                    if mp_i < reg.multiparts.len() {
-                        let props = resolve_multipart_props_with_neighbors(job, reg, m, raw_st, bx, by, bz)
-                        let mp = reg.multiparts[mp_i]
-                        for pi in 0u64..mp.parts.len() {
-                            let part = mp.parts[pi]
-                            if multipart_part_matches(part, props) {
-                                emit_element_slice_to_pass(
-                                    job, reg, part.elem_start.to_u64(), part.elem_count.to_u64(),
-                                    bx, by, bz, wx, wy, wz, m.render_pass, reg.state_light(raw_st), m.multipart_kind,
-                                    mut op_verts, mut op_inds, mut op_raw, mut op_quads,
-                                    mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads,
-                                    mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads,
-                                )
-                            }
-                        }
-                    }
                 }
             }
         }
