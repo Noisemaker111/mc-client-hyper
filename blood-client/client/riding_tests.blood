@@ -1,0 +1,174 @@
+namespace voxel_client
+
+priv fn state_words(m: Mover) -> [u64; 9] {
+    let on: [bool; 6] = [m.on_ground, m.hit_side, m.in_water, m.sprinting, m.swims(), if m.body != 0u8 && m.body < STEED_CART { m.boat_sunk() } else { m.under_water && (m.body == 0u8 || m.in_water) }]
+    let is = m.pose.to_u64() << 10u64
+    for i in 0u64..6u64 { if on[i] { is = is | (1u64 << i) } }
+    [(m.at[0u64] + 0.0).to_bits(), (m.at[1u64] + 0.0).to_bits(), (m.at[2u64] + 0.0).to_bits(), (m.v[0u64] + 0.0).to_bits(), (m.v[1u64] + 0.0).to_bits(), (m.v[2u64] + 0.0).to_bits(), two(m.yaw, m.pitch), is, two(m.fall, m.walked)]
+}
+
+/// Goes through every place `tools/dump-movement/DumpRiding.java` put vanilla's own player in, on a mount or among others, and tells what is not as it was there.
+priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) -> (u64, u64, u64) {
+    let room = MoveRoom.load()
+    let places = s.next(4u64)
+    let whole = s.next(1u64) == 1u64
+    for _ in 0u64..s.next(2u64) { rules.push(Rule { name: s.text(), asked: 0u64, wrong: 0u64 }) }
+    let wrong = 0u64
+    let ticks_run = 0u64
+    room.set_border([-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0])
+    for n in 0u64..places {
+        let seed = s.next(8u64)
+        let from = seed
+        let size: [i32; 3] = [s.byte(), s.byte(), s.byte()]
+        let full: Vec<u64> = []
+        for _ in 0..size[1u64] { full.push(s.next(1u64)) }
+        let palette: Vec<u16> = []
+        for _ in 0u64..s.next(1u64) { palette.push(s.next(2u64).to_u16()) }
+        let at: [i32; 3] = [s.int(), s.int(), s.int()]
+        let blocks: Vec<u16> = []
+        for y in 0u64..full.len() {
+            for _ in 0..size[0u64] * size[2u64] { blocks.push(if yard_below(mut seed, 100u64) < full[y] { palette[yard_below(mut seed, palette.len())] } else { STATE_AIR }) }
+        }
+        let yard = Yard { at, size, blocks, lacks: .None }
+        let kind = s.next(1u64).to_u8()
+        let f = s.next(2u64)
+        let a: [f64; 6] = [0.0; 6]
+        for i in 0u64..6u64 { a[i] = s.double() }
+        let stands: [f64; 3] = [s.double(), s.double(), s.double()]
+        let goes: [f64; 3] = [s.double(), s.double(), s.double()]
+        let turned = s.float()
+        let fell = s.float()
+        let boost = s.next(2u64).to_i32()
+        let hot = f & 1u64 != 0u64
+        room.floor = if hot { 0 } else { -64 }
+        room.ceiling = if hot { 256 } else { 320 }
+        let m = Mover.new(stands)
+        m.id = 7
+        m.dice = JavaRandom.seeded(from)
+        m.traits = MoveTraits { ultrawarm: hot, rained_on: f & 2u64 != 0u64 }
+        let steed = Steed.new(kind, stands)
+        steed.time = 1000i64
+        if kind == 0u8 {
+            m.v = goes
+            m.fall = fell
+        } else {
+            steed.mover.v = goes
+            steed.mover.fall = fell
+            steed.mover.yaw = turned
+            steed.mover.dice = JavaRandom.seeded(from.wrapping_add(2u64))
+            steed.traits = MoveTraits { ultrawarm: hot, rained_on: f & 2u64 != 0u64 }
+            if kind > STEED_CART { steed.traits.speed = a[0u64]; steed.traits.jump_strength = a[1u64]; steed.traits.step_height = a[2u64]; steed.traits.gravity = a[3u64]; steed.traits.safe_fall = a[4u64]; steed.traits.fall_damage = a[5u64] }
+            steed.saddled = f & 8u64 != 0u64
+            steed.lured = steed.saddled
+            steed.boosting = f & 4u64 != 0u64
+            steed.boosts_for = boost
+            steed.rears = f & 32u64 != 0u64 && steed.saddled
+            steed.taken = if f & 192u64 != 0u64 { 2u64 } else { 1u64 }
+            steed.seat = if f & 128u64 != 0u64 { 1u64 } else { 0u64 }
+            if kind == STEED_CAMEL && f & 16u64 != 0u64 {
+                steed.posed = -900i64
+                steed.mover.pose = POSE_SAT
+            }
+            sit(mut m, steed)
+        }
+        let world_dice = JavaRandom.seeded(from.wrapping_add(1u64))
+        let others: Vec<Bystander> = []
+        for _ in 0u64..s.next(1u64) {
+            let what = s.next(1u64)
+            let there: [f64; 3] = [s.double(), s.double(), s.double()]
+            let half = ((if what == 0u64 { 0.9f32 } else if what == 1u64 { 1.375f32 } else { 0.6f32 }) / 2.0f32).to_f64()
+            let tall = (if what == 0u64 { 1.4f32 } else if what == 1u64 { 0.5625f32 } else { 1.95f32 }).to_f64()
+            others.push(Bystander { at: there, body: MoveBox { lo: [there[0u64] - half, there[1u64], there[2u64] - half], hi: [there[0u64] + half, there[1u64] + tall, there[2u64] + half] }, solid: what == 1u64, boat: what == 1u64 })
+        }
+        let ticks = s.next(2u64)
+        let keys_at = s.at
+        for _ in 0u64..ticks {
+            if s.next(1u64) & 128u64 != 0u64 { s.at += 8u64 }
+            let acts = s.next(1u64)
+            s.at += if acts == 1u64 { 24u64 } else if acts == 2u64 { 32u64 } else { 0u64 }
+        }
+        let answer = s.next(8u64)
+        let ran: Vec<u64> = []
+        for _ in 0u64..s.next(2u64) { ran.push(s.next(2u64)) }
+        let said_at = s.at
+        s.at = keys_at
+        let hash = 0xcbf29ce484222325u64
+        let bad = false
+        for t in 0u64..ticks {
+            let k = s.next(1u64)
+            if k & 128u64 != 0u64 {
+                let (yaw, pitch) = (s.float(), s.float())
+                if t == 0u64 { m.yaw = yaw; m.pitch = pitch } else { m.turn_by(yaw, pitch); if kind != 0u8 { steed.face_ahead(mut m) } }
+            }
+            let acts = s.next(1u64)
+            if acts == 1u64 { steed.mover.knock(s.double(), s.double(), s.double()) }
+            if acts == 2u64 {
+                let to: [f64; 3] = [s.double(), s.double(), s.double()]
+                steed.bind_for(to, s.float(), s.float(), 3)
+            }
+            let keys = MoveKeys { up: k & 1u64 != 0u64, down: k & 2u64 != 0u64, left: k & 4u64 != 0u64, right: k & 8u64 != 0u64, jump: k & 16u64 != 0u64, sneak: k & 32u64 != 0u64, sprint: k & 64u64 != 0u64 }
+            let ours = ""
+            if kind == 0u8 {
+                set_walls(mut room, yard, others, false)
+                m.world_dice = world_dice.clone()
+                tick_mover(mut m, yard, room, keys)
+                world_dice = m.world_dice.clone()
+                ours.push(told_of(m, mut yard))
+            } else {
+                set_walls(mut room, yard, others, kind <= STEED_CART)
+                steed.mover.world_dice = world_dice.clone()
+                tick_steed(mut steed, m, yard, room, 1000i64 + t.to_i64())
+                ours.push(told_of(steed.mover, mut yard))
+                steed.mover.gave.clear()
+                set_walls(mut room, yard, others, false)
+                m.world_dice = steed.mover.world_dice.clone()
+                tick_rider(mut m, mut steed, yard, room, keys)
+                world_dice = m.world_dice.clone()
+                ours.push(told_of(m, mut yard))
+            }
+            m.gave.clear()
+            jostle(mut m, yard, room, others)
+            ticks_run += 1u64
+            let words: Vec<u64> = []
+            if kind != 0u8 { for w in state_words(steed.mover) { words.push(w) } }
+            for w in state_words(m) { words.push(w) }
+            words.push(two(m.charged, m.bob))
+            words.push(if steed.led() && kind <= STEED_CHEST_BOAT && kind != 0u8 { two(steed.mover.boat.rowing(0u64, 1.0f32), steed.mover.boat.rowing(1u64, 1.0f32)) } else { 0u64 })
+            for i in 0u64..ours.len() { hash = (hash ^ ours.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
+            for w in 0u64..words.len() { hash = (hash ^ words[w]).wrapping_mul(0x100000001b3u64) }
+            if !whole { continue }
+            let next = s.at
+            s.at = said_at
+            let heard: Vec<u8> = []
+            for _ in 0u64..s.next(4u64) { heard.push(s.next(1u64).to_u8()) }
+            let theirs = str.from_utf8(heard) catch { std.Malformed { .. } => "?" }
+            let off = theirs != ours
+            let why = if off { "  gave\n${theirs}  ours\n$ours" } else { "" }
+            for w in 0u64..words.len() {
+                let v = s.next(8u64)
+                if v == words[w] { continue }
+                off = true
+                let of = if kind != 0u8 && w < 9u64 { w } else { 10u64 + (if kind == 0u8 { w } else { w - 9u64 }) }
+                if of % 10u64 < 6u64 { why.push("  word $of ${std.f64.from_bits(v)} ours ${std.f64.from_bits(words[w])}\n") } else if of % 10u64 == 7u64 { why.push("  word $of is $v ours ${words[w]}\n") } else { why.push("  word $of ${f32.from_bits((v >> 32u64).to_u32())} ${f32.from_bits((v & 4_294_967_295u64).to_u32())} ours ${f32.from_bits((words[w] >> 32u64).to_u32())} ${f32.from_bits((words[w] & 4_294_967_295u64).to_u32())}\n") }
+            }
+            said_at = s.at
+            s.at = next
+            if off && !bad {
+                bad = true
+                if wrong < most {
+                    told.push("place $n rides $kind flags $f tick $t keys $k acts $acts stands")
+                    for i in 0u64..palette.len() { told.push(" ${palette[i]}") }
+                    told.push("\n$why")
+                }
+            }
+        }
+        if !bad && hash != answer { bad = true }
+        if bad { wrong += 1u64 }
+        for i in 0u64..ran.len() {
+            rules[ran[i]].asked += 1u64
+            if bad { rules[ran[i]].wrong += 1u64 }
+        }
+        s.at = said_at
+    }
+    (places, ticks_run, wrong)
+}

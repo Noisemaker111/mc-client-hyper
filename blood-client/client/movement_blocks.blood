@@ -128,6 +128,8 @@ pub struct MoveRoom {
     /// The world border's sides: least x, least z, most x, most z.
     pub border: [f64; 4]
     pub border_shape: u32
+    /// Lava as a strider stands on it.
+    pub lava_shape: u32
     /// The lowest block a world has, and the first over its highest.
     pub floor: i32
     pub ceiling: i32
@@ -141,6 +143,8 @@ pub struct WhoCollides {
     pub sneaks: bool
     pub fall: f32
     pub walks_on_snow: bool
+    /// A strider stands on lava lying still.
+    pub walks_on_lava: bool = false
 }
 
 priv fn move_int(s: str) -> i64 {
@@ -215,6 +219,7 @@ pub fn MoveRoom.load() -> MoveRoom {
         first = false
         shapes.at.push(ShapeAt { line, n, cell })
     }
+    let lava_shape = shapes.push_box([0.0; 3], [1.0, 0.5, 1.0])
     let border_shape = shapes.at.len().to_u32()
     let line: [u32; 3] = [shapes.lines.len().to_u32(), shapes.lines.len().to_u32() + 8u32, shapes.lines.len().to_u32() + 4u32]
     for _ in 0..2 { for e in [std.f64.NEG_INFINITY, 0.0, 0.0, std.f64.INFINITY] { shapes.lines.push(e) } }
@@ -223,7 +228,7 @@ pub fn MoveRoom.load() -> MoveRoom {
     shapes.at.push(ShapeAt { line, n: [3u32, 1u32, 3u32], cell: shapes.cells.len().to_u32() })
     for i in 0..9 { shapes.cells.push(i != 4) }
     let own_shapes = shapes.at.len()
-    let room = MoveRoom { kinds, states, shapes, own_shapes, walls: [], border: [0.0; 4], border_shape, floor: -64, ceiling: 320 }
+    let room = MoveRoom { kinds, states, shapes, own_shapes, walls: [], border: [0.0; 4], border_shape, lava_shape, floor: -64, ceiling: 320 }
     room.set_border([-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0])
     room
 }
@@ -460,6 +465,42 @@ priv fn shape_for(k: MoveKind, who: WhoCollides, y: i32) -> (u32, bool) {
     (k.shape, k.flags & MOVES_WHOLE != 0u32)
 }
 
+/// @derived net/minecraft/world/level/block/Blocks.LILY_PAD
+priv const STATE_LILY_PAD: u16 = 7_271u16
+
+/// @derived net/minecraft/world/level/block/LiquidBlock.getCollisionShape & net/minecraft/world/phys/shapes/EntityCollisionContext.canStandOnFluid
+priv fn still_lava_holds<P: MovePlace>(place: P, room: MoveRoom, k: MoveKind, who: WhoCollides, x: i32, y: i32, z: i32) -> bool {
+    who.bottom > y.to_f64() + 0.5 - (0.00001f32).to_f64() && k.amount == 8u8 && !k.falling && room.kind(place.state_at(x, y + 1, z)).fluid != 2u8
+}
+
+/// How slippery the ground right under a boat is, all of it taken together; not a number where there is none.
+/// @derived net/minecraft/world/entity/vehicle/Boat.getGroundFriction
+pub fn ground_friction<P: MovePlace>(place: P, room: MoveRoom, b: MoveBox) -> f32 {
+    let under = MoveBox { lo: [b.lo[0u64], b.lo[1u64] - 0.001, b.lo[2u64]], hi: [b.hi[0u64], b.lo[1u64], b.hi[2u64]] }
+    // Asked for nobody: scaffolding is stood on, powder snow is not.
+    let who = WhoCollides { bottom: std.f64.MAX, sneaks: false, fall: 0.0f32, walks_on_snow: false }
+    let (x0, x1) = (floor_int(under.lo[0u64]) - 1, ceil_int(under.hi[0u64]))
+    let (y0, y1) = (floor_int(under.lo[1u64]) - 1, ceil_int(under.hi[1u64]))
+    let (z0, z1) = (floor_int(under.lo[2u64]) - 1, ceil_int(under.hi[2u64]))
+    let sum = 0.0f32
+    let count: i32 = 0
+    for x in x0..=x1 { for z in z0..=z1 {
+        let sides: i32 = (if x == x0 || x == x1 { 1i32 } else { 0i32 }) + (if z == z0 || z == z1 { 1i32 } else { 0i32 })
+        if sides == 2 { continue }
+        for y in y0..=y1 {
+            if sides > 0 && (y == y0 || y == y1) { continue }
+            let state = place.state_at(x, y, z)
+            let k = room.kind(state)
+            let (shape, _) = shape_for(k, who, y)
+            if shape == SHAPE_NONE || state == STATE_LILY_PAD { continue }
+            if !room.meets(Collider { shape, sway: if k.sway > 0.0 { sway_at(k.sway, x, z) } else { [0.0; 3] }, at: [x, y, z] }, under) { continue }
+            sum += k.friction
+            count += 1
+        }
+    } }
+    sum / count.to_f32()
+}
+
 /// Every block's shape a box shares more than a touch with, in vanilla's order; the first is enough when only asking whether there is one.
 /// @derived net/minecraft/world/level/BlockCollisions.computeNext
 pub fn blocks_met<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, b: MoveBox, suffocating: bool, one: bool, mut out: Vec<Collider>) {
@@ -478,7 +519,7 @@ pub fn blocks_met<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, b: M
                 if suffocating && k.flags & MOVES_SUFFOCATES == 0u32 { continue }
                 if edges == 1 && k.flags & MOVES_LARGE == 0u32 { continue }
                 if edges == 2 && k.does != DOES_MOVING_PISTON { continue }
-                let (shape, whole) = shape_for(k, who, y)
+                let (shape, whole) = if who.walks_on_lava && k.fluid == 2u8 { (if still_lava_holds(place, room, k, who, x, y, z) { room.lava_shape } else { SHAPE_NONE }, false) } else { shape_for(k, who, y) }
                 if shape == SHAPE_NONE || !place.loaded(x, z) { continue }
                 let c = Collider { shape, sway: if k.sway > 0.0 { sway_at(k.sway, x, z) } else { [0.0; 3] }, at: [x, y, z] }
                 if whole {
@@ -502,8 +543,23 @@ pub fn box_is_clear<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, b:
     let met: Vec<Collider> = []
     blocks_met(place, room, who, b, false, true, mut met)
     if met.len() > 0u64 { return false }
-    for i in 0u64..room.walls.len() { if room.meets(room.walls[i], b) { return false } }
-    true
+    !room.walls_near(b)
+}
+
+/// Whether a wall that is no block touches a box: a hair's breadth away is near enough.
+/// @derived net/minecraft/world/level/EntityGetter.getEntityCollisions
+priv fn MoveRoom.walls_near(room: MoveRoom, b: MoveBox) -> bool {
+    let near = b.grown(NEAR)
+    for i in 0u64..room.walls.len() {
+        let c = room.walls[i]
+        let s = room.shapes.at[c.shape.to_u64()]
+        let meets = true
+        for a in 0u64..3u64 {
+            if !(room.line(c, s, a, 0u32) < near.hi[a] && room.line(c, s, a, s.n[a]) > near.lo[a]) { meets = false }
+        }
+        if meets { return true }
+    }
+    false
 }
 
 /// The block that holds a box up: the nearest by its middle to who stands there.
