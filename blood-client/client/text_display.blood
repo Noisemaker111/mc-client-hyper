@@ -2,7 +2,7 @@
 namespace voxel_client
 
 /// `Display.TextDisplay.DATA_LINE_WIDTH_ID` default, in font pixels.
-priv const TEXT_DISPLAY_LINE_WIDTH: f32 = 200.0f32
+priv const TEXT_DISPLAY_LINE_WIDTH: i32 = 200
 /// Blocks per font pixel (`TextDisplayRenderer.renderInner` scales by 0.025).
 priv const TEXT_DISPLAY_PIXEL: f32 = 0.025f32
 
@@ -16,44 +16,6 @@ priv struct TextPlane {
     front: math.Vec3
     sky8: u8
     blk8: u8
-}
-
-/// Greedy word wrap at `TEXT_DISPLAY_LINE_WIDTH`, as `Font.split`.
-priv fn wrap_display_text(text: str, reg: BakedRegistry) -> Vec<str> {
-    let lines: Vec<str> = Vec.new()
-    let raw: [u8] = text
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    let last_space: u64 = 0u64
-    let width = 0.0f32
-    while i < raw.len() {
-        let ch = raw[i]
-        if ch == 10u8 {
-            lines.push(text_bytes_range(raw, start, i))
-            start = i + 1u64
-            width = 0.0f32
-        } else {
-            if ch == 32u8 { last_space = i }
-            width += reg.char_advance(ch).to_f32()
-            if width > TEXT_DISPLAY_LINE_WIDTH {
-                let cut = if last_space > start { last_space } else { i }
-                lines.push(text_bytes_range(raw, start, cut))
-                start = if raw[cut] == 32u8 { cut + 1u64 } else { cut }
-                i = start
-                width = 0.0f32
-                continue
-            }
-        }
-        i += 1u64
-    }
-    lines.push(text_bytes_range(raw, start, raw.len()))
-    lines
-}
-
-priv fn text_bytes_range(raw: [u8], from: u64, to: u64) -> str {
-    let out: str = ""
-    for i in from..to { out.push_byte(raw[i]) }
-    out
 }
 
 /// One quad from font pixel `(x0, y0)` to `(x1, y1)`, `lift` blocks toward the viewer, sampling the
@@ -98,7 +60,7 @@ pub fn append_text_displays(mut glyphs: ChunkMesh, mut backdrops: ChunkMesh, wor
         let forward = math.Vec3.new(-sy * cp, -sp, cy * cp)
         let right = math.Vec3.new(-cy, 0.0f32, -sy)
         let down = math.Vec3.new(sy * sp, -cp, -cy * sp)
-        let lines = wrap_display_text(text.clone(), reg)
+        let lines = wrap_text(text.clone(), TEXT_DISPLAY_LINE_WIDTH, false, reg)
         let width = 0.0f32
         for li in 0u64..lines.len() {
             let w = mc_text_width(lines[li].clone(), 1.0f32, reg)
@@ -118,15 +80,31 @@ pub fn append_text_displays(mut glyphs: ChunkMesh, mut backdrops: ChunkMesh, wor
             let line: [u8] = lines[li].clone()
             let x = (width - mc_text_width(lines[li].clone(), 1.0f32, reg)) * 0.5f32
             let y = li.to_f32() * 10.0f32
-            for k in 0u64..line.len() {
-                let ch = line[k]
-                let adv = reg.char_advance(ch)
-                if ch > 32u8 && ch < 128u8 {
-                    let ink = if adv > 1u32 { adv - 1u32 } else { 1u32 }
-                    let w = if ink > 8u32 { 8u32 } else { ink }.to_f32()
-                    let u = (SPRITE_FONT_ASCII_X + (ch.to_u32() & 15u32) * 8u32).to_f32()
-                    let v = (SPRITE_FONT_ASCII_Y + (ch.to_u32() >> 4u32) * 8u32).to_f32()
-                    push_text_quad(mut glyphs, plane, x, y, x + w, y + 8.0f32, 0.002f32, u, v, w, 8.0f32, white, PASS_CUTOUT)
+            let ink = white
+            let k: u64 = 0u64
+            while k < line.len() {
+                let (letter, next) = letter_at(line, k)
+                k = next
+                if letter == 0xa7u32 && next < line.len() {
+                    if line[next] == 114u8 { ink = white } else if chat_formatting_rgb(line[next]) is .Some((r, g, b)) {
+                        ink = pack_vertex_color((r * 255.0f32 + 0.5f32).to_u8(), (g * 255.0f32 + 0.5f32).to_u8(), (b * 255.0f32 + 0.5f32).to_u8(), 1.0f32)
+                    }
+                    let (_, past) = letter_at(line, next)
+                    k = past
+                    continue
+                }
+                let adv = reg.letter_advance(letter)
+                let (u, v, w, h, up) = if letter > 32u32 && letter < 128u32 {
+                    let wide = if adv > 1u32 { adv - 1u32 } else { 1u32 }
+                    (SPRITE_FONT_ASCII_X + (letter & 15u32) * 8u32, SPRITE_FONT_ASCII_Y + (letter >> 4u32) * 8u32, if wide > 8u32 { 8u32 } else { wide }, 8u32, 7i32)
+                } else if letter >= 128u32 && find_glyph(reg.font_glyphs.view_of(), letter) is .Some(glyph) {
+                    (glyph.x, glyph.y, glyph.w, glyph.h, glyph.ascent)
+                } else {
+                    (0u32, 0u32, 0u32, 0u32, 7i32)
+                }
+                if w > 0u32 {
+                    let top = y + (7 - up).to_f32()
+                    push_text_quad(mut glyphs, plane, x, top, x + w.to_f32(), top + h.to_f32(), 0.002f32, u.to_f32(), v.to_f32(), w.to_f32(), h.to_f32(), ink, PASS_CUTOUT)
                 }
                 x += adv.to_f32()
             }
