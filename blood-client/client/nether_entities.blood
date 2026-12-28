@@ -135,40 +135,19 @@ priv fn nether_scaled_root_pose(ex: f32, ey: f32, ez: f32, body_yaw_deg: f32, s:
         .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
 }
 
-/// Emits Wither Skeleton (`1.2x` scale), Zombified Piglin, or Strider from integer-pixel Mojang layouts.
-/// @derived net/minecraft/client/renderer/entity/WitherSkeletonRenderer & PiglinRenderer & StriderRenderer
-priv fn emit_nether_biped(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
-    let et = ent.entity_type
-    let is_wither = et == ENTITY_TYPE_WITHER_SKELETON
-    let scale = if is_wither { 1.2f32 } else { 1.0f32 }
-    let sx = if is_wither { ENTITY_SHEET_WITHER_SKELETON_X } else { ENTITY_SHEET_ZOMBIFIED_PIGLIN_X }
-    let sy = if is_wither { ENTITY_SHEET_WITHER_SKELETON_Y } else { ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y }
-    let limb_w = if is_wither { 2 } else { 4 }
-    let limb_ox = if is_wither { 5 } else { 4 }
-    let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, scale)
-    let q = if is_wither {
-        emit_nether_uv_box(mut verts, mut inds, p, [0, 0, -4, -8, -4, 8, 8, 8], sx, sy, sky8, blk8, false)
-    } else {
-        // `ZombifiedPiglin` uses `PiglinModel`: 10x8x8 head + snout + tusks + floppy ears (`zRot = ±0.5236`).
-        let hq = emit_nether_uv_box(mut verts, mut inds, p, [0, 0, -5, -8, -4, 10, 8, 8], sx, sy, sky8, blk8, false)
-        hq += emit_nether_uv_box(mut verts, mut inds, p, [31, 1, -2, -4, -5, 4, 4, 1], sx, sy, sky8, blk8, false)
-        hq += emit_nether_uv_box(mut verts, mut inds, p, [2, 4, 2, -2, -5, 1, 2, 1], sx, sy, sky8, blk8, false)
-        hq += emit_nether_uv_box(mut verts, mut inds, p, [2, 0, -3, -2, -5, 1, 2, 1], sx, sy, sky8, blk8, false)
-        let el = p.mul(Pose4.translation(4.5f32 / 16.0f32, -6.0f32 / 16.0f32, 0.0f32)).mul(Pose4.rot_z(-0.5235988f32))
-        let er = p.mul(Pose4.translation(-4.5f32 / 16.0f32, -6.0f32 / 16.0f32, 0.0f32)).mul(Pose4.rot_z(0.5235988f32))
-        hq += emit_nether_uv_box(mut verts, mut inds, el, [51, 6, 0, 0, -2, 1, 5, 4], sx, sy, sky8, blk8, false)
-        hq + emit_nether_uv_box(mut verts, mut inds, er, [39, 6, -1, 0, -2, 1, 5, 4], sx, sy, sky8, blk8, false)
-    }
-    q += emit_nether_uv_box(mut verts, mut inds, p, [16, 16, -4, 0, -2, 8, 12, 4], sx, sy, sky8, blk8, false)
-    if is_wither {
-        q += emit_nether_uv_box(mut verts, mut inds, p, [40, 16, -limb_ox - limb_w, 0, -limb_w / 2, limb_w, 12, limb_w], sx, sy, sky8, blk8, false)
-        q += emit_nether_uv_box(mut verts, mut inds, p, [40, 16, limb_ox, 0, -limb_w / 2, limb_w, 12, limb_w], sx, sy, sky8, blk8, false)
-        q += emit_nether_uv_box(mut verts, mut inds, p, [0, 16, -2 - limb_w / 2, 12, -limb_w / 2, limb_w, 12, limb_w], sx, sy, sky8, blk8, false)
-        q += emit_nether_uv_box(mut verts, mut inds, p, [0, 16, 2 - limb_w / 2, 12, -limb_w / 2, limb_w, 12, limb_w], sx, sy, sky8, blk8, false)
-    } else {
-        // `animateZombieArms` while not aggressive: both arms held out at -PI/2.25.
-        q += emit_still_model(mut verts, mut inds, piglin_clothes_layer_definition(-1.3962634f32, 0.1f32), p, sx, sy, sky8, blk8)
-    }
+/// Emits a Wither Skeleton (`1.2x` scale) from integer-pixel Mojang layouts.
+/// @derived net/minecraft/client/renderer/entity/WitherSkeletonRenderer
+priv fn emit_wither_skeleton(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, 1.2f32)
+    let sx = ENTITY_SHEET_WITHER_SKELETON_X
+    let sy = ENTITY_SHEET_WITHER_SKELETON_Y
+    let q: u64 = 0u64
+    let boxes: [[i32; 8]; 6] = [
+        [0, 0, -4, -8, -4, 8, 8, 8], [16, 16, -4, 0, -2, 8, 12, 4],
+        [40, 16, -7, 0, -1, 2, 12, 2], [40, 16, 5, 0, -1, 2, 12, 2],
+        [0, 16, -3, 12, -1, 2, 12, 2], [0, 16, 1, 12, -1, 2, 12, 2],
+    ]
+    for i in 0u64..6u64 { q += emit_nether_uv_box(mut verts, mut inds, p, boxes[i], sx, sy, sky8, blk8, false) }
     q
 }
 
@@ -180,14 +159,14 @@ pub fn append_nether_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         let et = ent.entity_type
-        if et != ENTITY_TYPE_WITHER_SKELETON && et != ENTITY_TYPE_ZOMBIFIED_PIGLIN { continue }
+        if et != ENTITY_TYPE_WITHER_SKELETON { continue }
         let bx = floor_f32_to_i32(ent.x.to_f32())
         let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
         let bz = floor_f32_to_i32(ent.z.to_f32())
         let (sl, bl) = world.get_light(bx, by, bz)
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
-        let q = emit_nether_biped(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
+        let q = emit_wither_skeleton(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
     }

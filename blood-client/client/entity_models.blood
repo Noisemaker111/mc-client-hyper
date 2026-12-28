@@ -11,6 +11,7 @@ priv struct ModelPose {
     xr: f32
     yr: f32
     zr: f32
+    hidden: bool
 }
 
 priv fn model_poses(layer: u64) -> Vec<ModelPose> {
@@ -18,7 +19,7 @@ priv fn model_poses(layer: u64) -> Vec<ModelPose> {
     let out: Vec<ModelPose> = Vec.with_capacity(count.to_u64())
     for i in first.to_u64()..(first + count).to_u64() {
         let (_, x, y, z, xr, yr, zr, _, _) = MODEL_PARTS[i]
-        out.push(ModelPose { x, y, z, xr, yr, zr })
+        out.push(ModelPose { x, y, z, xr, yr, zr, hidden: false })
     }
     out
 }
@@ -60,6 +61,7 @@ priv fn render_model(
         let p = poses[i]
         let pose = above.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
         world.push(pose)
+        if p.hidden { continue }
         for q in quad.to_u64()..(quad + n).to_u64() {
             let at = q * 20u64
             let c: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
@@ -139,7 +141,47 @@ pub fn is_model_mob(et: i32) -> bool {
     et == ENTITY_TYPE_SILVERFISH || et == ENTITY_TYPE_ENDERMITE || et == ENTITY_TYPE_BLAZE || et == ENTITY_TYPE_PHANTOM
         || et == ENTITY_TYPE_VEX || et == ENTITY_TYPE_GUARDIAN || et == ENTITY_TYPE_ELDER_GUARDIAN || et == ENTITY_TYPE_STRIDER
         || et == ENTITY_TYPE_HOGLIN || et == ENTITY_TYPE_ZOGLIN || et == ENTITY_TYPE_GHAST || et == ENTITY_TYPE_MAGMA_CUBE
-        || et == ENTITY_TYPE_WITHER || et == ENTITY_TYPE_SHULKER
+        || et == ENTITY_TYPE_WITHER || et == ENTITY_TYPE_SHULKER || et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE
+        || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN || et == ENTITY_TYPE_SQUID || et == ENTITY_TYPE_GLOW_SQUID
+}
+
+/// Gives `over` the pose of `under`, as `ModelPart.copyFrom` does for clothes over a limb.
+priv fn dress(layer: u64, mut poses: Vec<ModelPose>, over: str, under: str) {
+    poses[model_part(layer, over)] = poses[model_part(layer, under)]
+}
+
+/// `PiglinModel.setupAnim` for a piglin standing about, over `HumanoidModel`'s head, legs and arm bob.
+/// @derived net/minecraft/client/model/PiglinModel.setupAnim & AnimationUtils.bobModelPart
+priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, swing: f32, head_x: f32, head_y: f32, zombified: bool) {
+    turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
+    let flap = age * 0.1f32 * 1.2f32
+    turn_part(layer, mut poses, "left_ear", 0.0f32, 0.0f32, -0.5235988f32 - model_cos(flap) * 0.08f32)
+    turn_part(layer, mut poses, "right_ear", 0.0f32, 0.0f32, 0.5235988f32 + model_cos(age * 0.1f32) * 0.08f32)
+    let roll = model_cos(age * 0.09f32) * 0.05f32 + 0.05f32
+    let nod = model_sin(age * 0.067f32) * 0.05f32
+    if zombified {
+        // `animateZombieArms` while not aggressive: both arms held out in front.
+        let reach: f32 = -3.1415927f32 / 2.25f32
+        turn_part(layer, mut poses, "right_arm", reach + nod, -0.1f32, roll)
+        turn_part(layer, mut poses, "left_arm", reach - nod, 0.1f32, -roll)
+    } else {
+        turn_part(layer, mut poses, "right_arm", -swing + nod, 0.0f32, roll)
+        turn_part(layer, mut poses, "left_arm", swing - nod, 0.0f32, -roll)
+    }
+    turn_part(layer, mut poses, "right_leg", swing, 0.005f32, 0.005f32)
+    turn_part(layer, mut poses, "left_leg", -swing, -0.005f32, -0.005f32)
+    dress(layer, mut poses, "hat", "head")
+    for (over, under) in [("right_sleeve", "right_arm"), ("left_sleeve", "left_arm"), ("right_pants", "right_leg"), ("left_pants", "left_leg"), ("jacket", "body")] {
+        dress(layer, mut poses, over, under)
+    }
+    // `PlayerModel` carries a cape and an ear that no piglin wears.
+    for name in ["cloak", "ear"] {
+        let at = model_part(layer, name)
+        if at == 0u64 { continue }
+        let p = poses[at]
+        p.hidden = true
+        poses[at] = p
+    }
 }
 
 /// The mobs this file draws; `.None` leaves the entity to the other emitters.
@@ -316,6 +358,29 @@ pub fn emit_vanilla_model_mob(
         let sy = if dyed { ENTITY_SHEET_SHULKER_DYED_Y } else { ENTITY_SHEET_SHULKER_Y }
         // A shulker's body never turns, and `ShulkerRenderer.setupRotations` puts it half round from other mobs.
         return .Some(render_model(mut verts, mut inds, l, model_root(ent, 180.0f32, 0.0f32, one, none), poses, model_sheet(sx, sy, 64u32, 64u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN {
+        let (l, sx, sy) = if et == ENTITY_TYPE_PIGLIN { (MODEL_PIGLIN, ENTITY_SHEET_PIGLIN_X, ENTITY_SHEET_PIGLIN_Y) }
+            else if et == ENTITY_TYPE_PIGLIN_BRUTE { (MODEL_PIGLIN_BRUTE, ENTITY_SHEET_PIGLIN_BRUTE_X, ENTITY_SHEET_PIGLIN_BRUTE_Y) }
+            else { (MODEL_ZOMBIFIED_PIGLIN, ENTITY_SHEET_ZOMBIFIED_PIGLIN_X, ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y) }
+        let poses = model_poses(l)
+        pose_piglin(l, mut poses, age, std.f32.sin(ent.walk_phase) * 0.42f32, head_x, head_y, et == ENTITY_TYPE_ZOMBIFIED_PIGLIN)
+        // Out of the Nether a piglin is turning into a zombified one, and shakes.
+        if et != ENTITY_TYPE_ZOMBIFIED_PIGLIN && dimension != DIM_NETHER { yaw += model_cos((age - 1.0f32) * 3.25f32) * pi * 0.4f32 }
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(sx, sy, 64u32, 64u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_SQUID || et == ENTITY_TYPE_GLOW_SQUID {
+        let glow = et == ENTITY_TYPE_GLOW_SQUID
+        let l = if glow { MODEL_GLOW_SQUID } else { MODEL_SQUID }
+        let (sx, sy) = if glow { (ENTITY_SHEET_GLOW_SQUID_X, ENTITY_SHEET_GLOW_SQUID_Y) } else { (ENTITY_SHEET_SQUID_X, ENTITY_SHEET_SQUID_Y) }
+        // `SquidRenderer.setupRotations`: turned about a point half a block up, then lowered 1.2.
+        let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.5f32, ent.z.to_f32())
+            .mul(Pose4.rot_y((180.0f32 - yaw) * d2r))
+            .mul(Pose4.translation(0.0f32, -1.2f32, 0.0f32))
+            .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
+            .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+        // A glow squid lights itself.
+        return .Some(render_model(mut verts, mut inds, l, root, model_poses(l), model_sheet(sx, sy, 64u32, 32u32), sky8, if glow { 255u8 } else { blk8 }))
     }
     .None
 }

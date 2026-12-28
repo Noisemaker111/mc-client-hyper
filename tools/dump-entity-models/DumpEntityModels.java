@@ -12,7 +12,7 @@ import net.minecraft.server.Bootstrap;
 public final class DumpEntityModels {
     static final String[] LAYERS = {
         "silverfish", "endermite", "blaze", "phantom", "vex", "guardian", "strider", "hoglin", "ghast",
-        "magma_cube", "wither", "shulker",
+        "magma_cube", "wither", "shulker", "piglin", "piglin_brute", "zombified_piglin", "squid", "glow_squid",
     };
 
     static Object get(Object of, String name) throws Exception {

@@ -750,6 +750,30 @@ priv fn allay_layer_definition(age: f32, head_yaw: f32, wings: bool) -> LayerDef
 
 /// Allays glow (`AllayRenderer.getBlockLightLevel` is 15) and their wings blend (`entityTranslucent`).
 /// @derived net/minecraft/client/renderer/entity/AllayRenderer
+/// Says the vertices from `first` on blend (`entity_translucent`), keeping their texture's own alpha.
+priv fn mark_see_through(mut verts: Vec<Vertex>, first: u64) {
+    for i in first..verts.len() {
+        let v = verts[i]
+        verts[i].packed_meta = (v.packed_meta & 0xffffffe7u32) | (PASS_TRANSLUCENT.to_u32() << 3u32)
+    }
+}
+
+/// `VexRenderer`: the vex blends like the allay.
+pub fn append_vex_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_VEX { continue }
+        let (sl, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let first = translucent.vertices.len()
+        if emit_vanilla_model_mob(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32, world.dimension, vanilla_light_to_u8(sl.to_f32()), 255u8) is .Some(q) {
+            translucent.raw_exposed_faces += q
+            translucent.greedy_quads += q
+        }
+        mark_see_through(mut translucent.vertices, first)
+    }
+}
+
 pub fn append_allay_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
     let age = anim_time_sec * 20.0f32
     let keys = world.entities.keys_view()
@@ -761,12 +785,14 @@ pub fn append_allay_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world:
         let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
         let anim = default_mob_anim(0.0f32, 0.0f32)
         let head_yaw = (ent.head_yaw_deg - ent.yaw_deg) * 0.0174532925f32
-        let q = render_layer_definition(mut mesh.vertices, mut mesh.indices, allay_layer_definition(age, head_yaw, false), root, anim, ENTITY_SHEET_ALLAY_X, ENTITY_SHEET_ALLAY_Y, sky8, 255u8, false)
-        mesh.raw_exposed_faces += q
-        mesh.greedy_quads += q
+        let first = translucent.vertices.len()
+        let q = render_layer_definition(mut translucent.vertices, mut translucent.indices, allay_layer_definition(age, head_yaw, false), root, anim, ENTITY_SHEET_ALLAY_X, ENTITY_SHEET_ALLAY_Y, sky8, 255u8, false)
+        translucent.raw_exposed_faces += q
+        translucent.greedy_quads += q
         let w = render_layer_definition(mut translucent.vertices, mut translucent.indices, allay_layer_definition(age, head_yaw, true), root, anim, ENTITY_SHEET_ALLAY_X, ENTITY_SHEET_ALLAY_Y, sky8, 255u8, false)
         translucent.raw_exposed_faces += w
         translucent.greedy_quads += w
+        mark_see_through(mut translucent.vertices, first)
     }
 }
 
@@ -1591,35 +1617,6 @@ pub fn zombie_villager_layer_definition() -> LayerDefinition {
             ] },
             PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(2.0f32, 12.0f32, 0.0f32), cubes: [
                 CubeDef { tex_u: 0.0f32, tex_v: 22.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: true },
-            ] },
-        ],
-    }
-}
-
-/// Piglin limbs with the jacket, sleeves and trousers it keeps from `PlayerModel`; `arm_x`/`arm_y` pose the right arm, mirrored in yaw on the left.
-/// @derived net/minecraft/client/model/PiglinModel.createMesh
-pub fn piglin_clothes_layer_definition(arm_x: f32, arm_y: f32) -> LayerDefinition {
-    LayerDefinition {
-        uv_scale: 1.0f32,
-        parts: [
-            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(-1.9f32, 12.0f32, 0.0f32), cubes: [
-                vbox(0.0f32, 16.0f32, -2.0f32, 0.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32),
-                vbox(0.0f32, 32.0f32, -2.0f32, 0.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.25f32),
-            ] },
-            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(1.9f32, 12.0f32, 0.0f32), cubes: [
-                vbox(16.0f32, 48.0f32, -2.0f32, 0.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32),
-                vbox(0.0f32, 48.0f32, -2.0f32, 0.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.25f32),
-            ] },
-            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(0.0f32, 0.0f32, 0.0f32), cubes: [
-                vbox(16.0f32, 32.0f32, -4.0f32, 0.0f32, -2.0f32, 8.0f32, 12.0f32, 4.0f32, 0.25f32),
-            ] },
-            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(-5.0f32, 2.0f32, 0.0f32, arm_x, -arm_y, 0.0f32), cubes: [
-                vbox(40.0f32, 16.0f32, -3.0f32, -2.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32),
-                vbox(40.0f32, 32.0f32, -3.0f32, -2.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.25f32),
-            ] },
-            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(5.0f32, 2.0f32, 0.0f32, arm_x, arm_y, 0.0f32), cubes: [
-                vbox(32.0f32, 48.0f32, -1.0f32, -2.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32),
-                vbox(48.0f32, 48.0f32, -1.0f32, -2.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.25f32),
             ] },
         ],
     }
@@ -3057,6 +3054,7 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
             .Some(n) => n,
             .None => "",
         }
+        let ent = settle_squid(world, ent)
         if emit_vanilla_model_mob(mut vertices, mut indices, ent, anim_time_sec * 20.0f32, world.dimension, sky8, blk8) is .Some(drawn) {
             quads += drawn
         } else {
@@ -3211,7 +3209,7 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
         if (ent.villager_prof & 0x40u8) != 0u8 {
             quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world.view_yaw_deg)
         }
-        if !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) { continue }
+        if ent.entity_type == ENTITY_TYPE_VEX || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) { continue }
         quads += emit_entity_body(mut vertices, mut indices, world, ent, reg, anim_time_sec)
     }
 
