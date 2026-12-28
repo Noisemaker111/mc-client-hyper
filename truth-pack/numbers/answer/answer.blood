@@ -131,6 +131,135 @@ priv fn write_models(mut out: std.bytes.Bytes, reg: BakedRegistry) {
     }
 }
 
+/// One entity's quads: four vertices, then the atlas pixels they show at sixteen points across them.
+priv fn write_drawn(mut out: std.bytes.Bytes, mesh: ChunkMesh, pixels: Vec<u8>) {
+    let quads = mesh.vertices.len() / 4u64
+    out.push_u32_le(quads.to_u32())
+    let across: [f32; 4] = [0.08f32, 0.31f32, 0.69f32, 0.92f32]
+    let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
+    for q in 0u64..quads {
+        let v: [Vertex; 4] = [mesh.vertices[q * 4u64], mesh.vertices[q * 4u64 + 1u64], mesh.vertices[q * 4u64 + 2u64], mesh.vertices[q * 4u64 + 3u64]]
+        for k in 0u64..4u64 {
+            out.push_u32_le(v[k].x.to_bits())
+            out.push_u32_le(v[k].y.to_bits())
+            out.push_u32_le(v[k].z.to_bits())
+            out.push_u32_le(v[k].packed_color)
+            out.push_u32_le(v[k].packed_meta)
+        }
+        let tile = v[0u64].tile_id & 4_095u32
+        let raw = (v[0u64].packed_meta & 64u32) != 0u32
+        for j in 0u64..4u64 {
+            for i in 0u64..4u64 {
+                let s = across[i]; let t = across[j]
+                let u = (v[0u64].u * (1.0f32 - s) + v[1u64].u * s) * (1.0f32 - t) + (v[3u64].u * (1.0f32 - s) + v[2u64].u * s) * t
+                let w = (v[0u64].v * (1.0f32 - s) + v[1u64].v * s) * (1.0f32 - t) + (v[3u64].v * (1.0f32 - s) + v[2u64].v * s) * t
+                // As `sample_voxel_tile` in shaders.blood: a raw UV is of the whole atlas, any other of its tile.
+                let px = if raw { u * aw } else { (tile & 63u32).to_f32() * 16.0f32 + u * 16.0f32 }
+                let py = if raw { w * ah } else { ((tile >> 6u32) & 31u32).to_f32() * 16.0f32 + w * 16.0f32 }
+                let x = px.max(0.0f32).min(aw - 1.0f32).to_u64(); let y = py.max(0.0f32).min(ah - 1.0f32).to_u64()
+                let at = (y * ATLAS_WIDTH.to_u64() + x) * 4u64
+                for c in 0u64..4u64 { out.push_byte(pixels[at + c]) }
+            }
+        }
+    }
+}
+
+/// Every asked entity in an empty, evenly lit level: the packets go through the client's own handlers, its own ticks run,
+/// and `build_entity_meshes` draws.
+priv fn answer_entities(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let paintings: Vec<str> = []
+    let n = q.int().to_u64()
+    let _ = parse_painting_registry_packet(q.raw.slice(q.at, q.at + n), mut paintings)
+    q.at += n
+    let sky = q.byte(); let blk = q.byte()
+    let view_yaw = f32.from_bits(q.int().to_u32()); let view_pitch = f32.from_bits(q.int().to_u32())
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let cases = q.int()
+    for _ in 0..cases {
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = view_yaw; world.view_pitch_deg = view_pitch
+        world.painting_registry = paintings.clone()
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in 3i32..6i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        let names: Map<str, str> = Map.new(); let by_uuid: Map<str, i32> = Map.new()
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []; let air_ticks = 300
+        let ticks = 0
+        let steps = q.short()
+        for _ in 0u32..steps {
+            if q.byte() == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32) }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let payload = q.raw.slice(q.at - len + body, q.at)
+            // The order `McClientConn.poll` takes them in.
+            if pid == S2C_SET_ENTITY_DATA {
+                let _ = apply_set_entity_data_packet(payload, 1, mut air_ticks, mut world)
+            } else if apply_combat_play_packet(pid, payload, 1, mut view, mut combat, mut chat, mut world) {
+            } else if pid == S2C_PLAYER_INFO_UPDATE {
+                let _ = try apply_player_info_update_packet(payload, mut names, by_uuid, mut world)
+            } else {
+                let _ = try apply_entity_packet_with_names(pid, payload, 1, names, mut by_uuid, mut world)
+            }
+        }
+        // Vanilla's entities are drawn a whole tick after their last one, and count their age from their own first.
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        write_drawn(mut out, m.solid, packer.pixels)
+        write_drawn(mut out, m.see_through, packer.pixels)
+    }
+}
+
+/// Every asked block with a block entity, alone in the same level: the section's own quads and what `build_entity_meshes` adds.
+priv fn answer_block_entities(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let sky = q.byte(); let blk = q.byte()
+    let view_yaw = f32.from_bits(q.int().to_u32()); let view_pitch = f32.from_bits(q.int().to_u32())
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let key = SectionKey { cx: 0i32, sy: 4i32, cz: 0i32 }
+    let cases = q.int()
+    for _ in 0..cases {
+        let state = q.short().to_u16()
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = view_yaw; world.view_pitch_deg = view_pitch
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in 3i32..6i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        let held = air.clone()
+        held.set(8i64, 1i64, 8i64, state)
+        world.sections.insert(key, held)
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []
+        let ticks = 0
+        let steps = q.short()
+        for _ in 0u32..steps {
+            if q.byte() == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32); world.game_time += 1i64 }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let _ = apply_combat_play_packet(pid, q.raw.slice(q.at - len + body, q.at), 1, mut view, mut combat, mut chat, mut world)
+        }
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        write_drawn(mut out, m.solid, packer.pixels)
+        write_drawn(mut out, m.see_through, packer.pixels)
+        if build_section_mesh_job(world.sections, key, false) is .Some(job) {
+            let own = mesh_section_job(job, reg)
+            write_drawn(mut out, own.opaque, packer.pixels)
+            write_drawn(mut out, own.cutout, packer.pixels)
+            write_drawn(mut out, own.translucent, packer.pixels)
+        } else {
+            for _ in 0..3 { out.push_u32_le(0u32) }
+        }
+    }
+}
+
 /// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
 pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
@@ -148,6 +277,8 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     write_tiles(mut out, packer)
     write_models(mut out, reg)
     if args[2u64] == "blocks" { answer_blocks(mut q, mut out, reg) }
+    if args[2u64] == "entities" { answer_entities(mut q, mut out, reg, packer) }
+    if args[2u64] == "block-entities" { answer_block_entities(mut q, mut out, reg, packer) }
     try { std.sys.Fs.write(args[4u64], std.bytes.Bytes.into_vec(move out))? } catch { std.sys.IoError { .. } => return 6u8 }
     0u8
 }
