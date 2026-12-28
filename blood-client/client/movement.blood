@@ -21,8 +21,7 @@ pub const C2S_MOVE_VEHICLE: i32 = 0x1e
 
 /// What moving gives off, for the rest of the game to play, draw, change and send.
 pub enum MoverGave {
-    /// `local` is a mount's own that nobody but this client makes; the server tells of its other sounds.
-    Sound { name: str, source: u8, at: [f64; 3], volume: f32, pitch: f32, local: bool }
+    Sound { name: str, source: u8, at: [f64; 3], volume: f32, pitch: f32 }
     /// One that goes on by itself, heard wherever the player is.
     Starts { name: str, volume: f32, pitch: f32 }
     Particle { name: str, state: u16, at: [f64; 3], v: [f64; 3] }
@@ -180,6 +179,8 @@ pub struct Mover {
     pub hop_wait: i32
     /// What pistons have pushed this player along each axis this tick.
     pub pushed: [f64; 3]
+    /// Which of `gave` is a mount's sound that only this client makes; the server tells of its others.
+    pub heard_here: Option<u64>
     pub traits: MoveTraits
     pub gave: Vec<MoverGave>
     pub dice: JavaRandom
@@ -274,6 +275,7 @@ pub fn Mover.new(at: [f64; 3]) -> Mover {
         hops: true,
         hop_wait: 0,
         pushed: [0.0; 3],
+        heard_here: .None,
         traits: MoveTraits {},
         gave: [],
         dice: JavaRandom.seeded(0u64),
@@ -348,7 +350,7 @@ priv fn Mover.set_swimming(mut m: Mover, on: bool) {
 /// @derived net/minecraft/client/player/LocalPlayer.playSound
 pub fn Mover.sound(mut m: Mover, name: str, volume: f32, pitch: f32) {
     let at = m.at
-    m.gave.push(.Sound { name: name.clone(), source: if m.body == 0u8 { HEARD_PLAYERS } else { HEARD_NEUTRAL }, at, volume, pitch, local: false })
+    m.gave.push(.Sound { name: name.clone(), source: if m.body == 0u8 { HEARD_PLAYERS } else { HEARD_NEUTRAL }, at, volume, pitch })
 }
 
 /// @derived net/minecraft/client/multiplayer/ClientLevel.addParticle
@@ -732,7 +734,7 @@ pub fn tick_mover<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: Mo
     m.under_water = m.eyes_in_water
     if was_under != m.under_water && !m.traits.ghost {
         let at = m.at
-        m.gave.push(.Sound { name: if was_under { "ambient.underwater.exit" } else { "ambient.underwater.enter" }, source: HEARD_AMBIENT, at, volume: 1.0f32, pitch: 1.0f32, local: false })
+        m.gave.push(.Sound { name: if was_under { "ambient.underwater.exit" } else { "ambient.underwater.enter" }, source: HEARD_AMBIENT, at, volume: 1.0f32, pitch: 1.0f32 })
         if !was_under { m.gave.push(.Starts { name: "ambient.underwater.loop", volume: 1.0f32, pitch: 1.0f32 }) }
     }
     base_tick(mut m, place, room)
@@ -1578,9 +1580,9 @@ priv fn seated_falls<P: MovePlace>(mut m: Mover, place: P, fell: f32, share: f32
     let .Some(s) = m.seated else { return }
     let hurts = fall_hurts(s.safe_fall, s.fall_damage, fell, share)
     if s.may_fly || hurts <= 0 { return }
-    m.gave.push(.Sound { name: if hurts > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }, source: HEARD_PLAYERS, at: s.at, volume: 1.0f32, pitch: 1.0f32, local: false })
+    m.gave.push(.Sound { name: if hurts > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }, source: HEARD_PLAYERS, at: s.at, volume: 1.0f32, pitch: 1.0f32 })
     let state = place.state_at(floor_int(s.at[0u64]), floor_int(s.at[1u64] - (0.2f32).to_f64()), floor_int(s.at[2u64]))
-    if fall_sound(state) is .Some(h) { m.gave.push(.Sound { name: h.0.clone(), source: HEARD_PLAYERS, at: s.at, volume: h.1, pitch: h.2, local: false }) }
+    if fall_sound(state) is .Some(h) { m.gave.push(.Sound { name: h.0.clone(), source: HEARD_PLAYERS, at: s.at, volume: h.1, pitch: h.2 }) }
 }
 
 /// @derived net/minecraft/world/entity/vehicle/Boat.checkFallDamage
