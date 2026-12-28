@@ -17,6 +17,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.RecipeBookType;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -218,6 +219,69 @@ public class AskSends {
                 did("handleCreativeModeItemAdd", ServerboundSetCreativeModeSlotPacket.class, () -> mode.handleCreativeModeItemAdd(new ItemStack(item, count), slot), slot, number, count);
             did("handleCreativeModeItemDrop", ServerboundSetCreativeModeSlotPacket.class, () -> mode.handleCreativeModeItemDrop(new ItemStack(item, count)), number, count);
         }
+        digging(mode, me, (Stage) level);
+    }
+
+    /** The attack button held on one block tick after tick, as `Minecraft` puts it to the game mode: every block action
+     *  the server is then told of. The stand-in block stays, so only one click strikes it. */
+    static void digging(net.minecraft.client.multiplayer.MultiPlayerGameMode mode, net.minecraft.client.player.LocalPlayer me, Stage level) throws Exception {
+        var mc = Vanilla.minecraft;
+        var type = net.minecraft.client.multiplayer.MultiPlayerGameMode.class;
+        var sounds = Vanilla.blank(net.minecraft.client.sounds.SoundManager.class);
+        Vanilla.set(sounds, net.minecraft.client.sounds.SoundManager.class, "soundEngine", Vanilla.blank(net.minecraft.client.sounds.SoundEngine.class));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "soundManager", sounds);
+        var handler = Vanilla.get(level, net.minecraft.client.multiplayer.ClientLevel.class, "blockStatePredictionHandler");
+        var sequence = handler.getClass().getDeclaredField("currentSequenceNr");
+        sequence.setAccessible(true);
+        level.silentEvents = true;
+        me.setOnGround(true);
+        // Block, what is in hand, what it is swapped for and before which tick, how many ticks, creative.
+        Object[][] runs = {
+            { "stone", "diamond_pickaxe", "", 99, 4, false }, { "stone", "diamond_pickaxe", "", 99, 6, false }, { "stone", "diamond_pickaxe", "", 99, 20, false },
+            { "dirt", "air", "", 99, 16, false }, { "obsidian", "diamond_pickaxe", "", 99, 30, false },
+            { "stone", "diamond_pickaxe", "air", 3, 40, false }, { "stone", "air", "diamond_pickaxe", 3, 12, false },
+            { "stone", "diamond_pickaxe", "diamond_pickaxe", 3, 8, false }, { "stone", "diamond_pickaxe", "iron_pickaxe", 3, 12, false },
+            { "torch", "air", "", 99, 1, false }, { "short_grass", "diamond_sword", "", 99, 1, false },
+            { "stone", "air", "", 99, 1, true }, { "stone", "air", "", 99, 6, true }, { "stone", "air", "", 99, 7, true }, { "stone", "air", "", 99, 20, true },
+            { "stone", "diamond_sword", "", 99, 13, true }, { "obsidian", "stone", "egg", 3, 13, true },
+        };
+        for (Object[] run : runs) {
+            String block = (String) run[0], held = (String) run[1], other = (String) run[2];
+            int swap = (Integer) run[3], ticks = (Integer) run[4];
+            boolean creative = (Boolean) run[5];
+            var state = BuiltInRegistries.BLOCK.get(ResourceLocation.withDefaultNamespace(block)).defaultBlockState();
+            var first = BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(held));
+            var second = other.isEmpty() ? first : BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(other));
+            level.block = state;
+            me.getInventory().selected = 0;
+            me.getInventory().items.set(0, new ItemStack(first));
+            me.getInventory().items.set(1, new ItemStack(second));
+            Vanilla.set(mode, type, "localPlayerMode", creative ? net.minecraft.world.level.GameType.CREATIVE : net.minecraft.world.level.GameType.SURVIVAL);
+            Vanilla.set(mode, type, "isDestroying", false);
+            Vanilla.set(mode, type, "destroyDelay", 0);
+            Vanilla.set(mode, type, "destroyProgress", 0f);
+            Vanilla.set(mode, type, "destroyTicks", 0f);
+            Vanilla.set(mode, type, "destroyBlockPos", new BlockPos(-1, -1, -1));
+            Vanilla.set(mode, type, "destroyingItem", ItemStack.EMPTY);
+            int from = sequence.getInt(handler) + 1;
+            sent.clear();
+            boolean instant = !creative && state.getDestroyProgress(me, level, Stage.AT) >= 1f;
+            for (int t = 0; t < ticks; t++) {
+                if (t == swap) me.getInventory().selected = 1;
+                if (t == 0) mode.startDestroyBlock(Stage.AT, Direction.UP);
+                // A block gone at the click is air to the same tick's holding.
+                if (t > 0 || !instant) mode.continueDestroyBlock(Stage.AT, Direction.UP);
+            }
+            var frames = new ByteArrayOutputStream();
+            for (var packet : sent) if (packet instanceof ServerboundPlayerActionPacket action) {
+                var bytes = encode(play, action);
+                frames.write(bytes.length);
+                frames.write(bytes);
+            }
+            if (frames.size() == 0) throw new IllegalStateException("digging " + block + " said nothing");
+            said("mode/continueDestroyBlock", frames.toByteArray(), creative, Block.getId(state), BuiltInRegistries.ITEM.getId(first), BuiltInRegistries.ITEM.getId(second), Math.min(swap, ticks), ticks, from);
+        }
+        level.block = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
     }
 
     interface Doing { void run() throws Exception; }
