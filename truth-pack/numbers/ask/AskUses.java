@@ -68,6 +68,13 @@ public class AskUses {
         breaks();
         swings();
         durations();
+        ends();
+        mobs();
+        strikes();
+        for (Item item : BuiltInRegistries.ITEM) if (item instanceof net.minecraft.world.item.PlaceOnWaterBlockItem) {
+            where = "an item in the air";
+            attempt("item " + BuiltInRegistries.ITEM.getKey(item).getPath() + " use", new Scene().floor(of(Blocks.WATER)), item, null, Direction.UP);
+        }
         for (Item item : BuiltInRegistries.ITEM) {
             if (!(item instanceof BlockItem b)) continue;
             looks = BuiltInRegistries.ITEM.getId(item);
@@ -337,6 +344,91 @@ public class AskUses {
         }
     }
 
+    /** A use held to its end, and one let go of before it: what the hand then holds. */
+    static void ends() throws Exception {
+        for (Item item : BuiltInRegistries.ITEM) {
+            String name = BuiltInRegistries.ITEM.getKey(item).getPath();
+            if (overrides(item, "finishUsingItem")) {
+                for (int count : new int[] { 1, Math.min(3, item.getDefaultMaxStackSize()) }) held("item " + name + " finishUsingItem", "a use held to its end", name, item, count, 5, () -> {
+                    ItemStack stack = me.getMainHandItem();
+                    ItemStack left = stack.finishUsingItem(stage, me);
+                    if (left != stack) me.setItemInHand(InteractionHand.MAIN_HAND, left);
+                });
+            }
+            if (overrides(item, "releaseUsing")) held("item " + name + " releaseUsing", "a use let go", name, item, 1, 6, () -> {
+                me.getInventory().setItem(9, new ItemStack(Items.ARROW, 5));
+                mode.useItem(me, InteractionHand.MAIN_HAND);
+                me.getMainHandItem().releaseUsing(stage, me, me.getMainHandItem().getUseDuration(me) - 30);
+                me.stopUsingItem();
+            });
+        }
+    }
+
+    interface Doing { void now() throws Exception; }
+
+    /** `count` of an item in the hand over open ground, something done with it, and what the slots then hold. */
+    static void held(String thing, String where, String name, Item item, int count, int how, Doing doing) {
+        try {
+            lay(new Scene().floor(of(Blocks.STONE)));
+            me.getInventory().clearContent();
+            me.getInventory().selected = 0;
+            me.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(item, count));
+            me.getCooldowns().removeCooldown(item);
+            me.stopUsingItem();
+            me.setPos(MID.getX() + 0.5, MID.getY(), MID.getZ() + 0.5);
+            stage.random.setSeed(0);
+            // What is lent for the doing is there before it, and so is not a change.
+            if (how == 6) me.getInventory().setItem(9, new ItemStack(Items.ARROW, 5));
+            int[] before = holds();
+            doing.now();
+            int[] after = holds();
+            var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
+            var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
+            ask.writeShort(BuiltInRegistries.ITEM.getId(item));
+            ask.writeByte(count); ask.writeByte(1);
+            cell(ask, new BlockPos(0, -1, 0)); ask.writeShort(Block.getId(of(Blocks.STONE)));
+            ask.writeByte(how);
+            cell(ask, BlockPos.ZERO);
+            ask.writeByte(1);
+            for (int i = 0; i < 5; i++) ask.writeInt(0);
+            ask.writeByte(0);
+            say.writeUTF(where);
+            say.writeUTF(count + " of " + name + ", " + where);
+            say.writeByte(0);
+            var moved = new ArrayList<Integer>();
+            for (int i = 0; i < after.length; i++) if (after[i] != before[i]) moved.add(i);
+            say.writeByte(moved.size());
+            for (int i : moved) { say.writeByte(i); say.writeShort(after[i] >> 8); say.writeByte(after[i] & 255); }
+            clicks.add(new Object[] { new LinkedHashSet<>(List.of(thing)), q.toByteArray(), a.toByteArray() });
+        } catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+    }
+
+    /** Every item with something to say to a living thing, offered to a sheep and to a pig. */
+    static void mobs() throws Exception {
+        var kinds = List.of(net.minecraft.world.entity.EntityType.SHEEP, net.minecraft.world.entity.EntityType.PIG);
+        for (Item item : BuiltInRegistries.ITEM) {
+            if (!overrides(item, "interactLivingEntity")) continue;
+            String name = BuiltInRegistries.ITEM.getKey(item).getPath();
+            for (var kind : kinds) held("item " + name + " interactLivingEntity", "offered to a " + BuiltInRegistries.ENTITY_TYPE.getKey(kind).getPath(), name, item, Math.min(3, item.getDefaultMaxStackSize()), kind == net.minecraft.world.entity.EntityType.SHEEP ? 7 : 8, () -> {
+                var mob = (net.minecraft.world.entity.LivingEntity) kind.create(stage);
+                mob.setPos(MID.getX() + 1.5, MID.getY(), MID.getZ() + 0.5);
+                if (!mode.interact(me, mob, InteractionHand.MAIN_HAND).consumesAction()) mode.useItem(me, InteractionHand.MAIN_HAND);
+            });
+        }
+    }
+
+    /** The first swing at every block that answers one. */
+    static void strikes() throws Exception {
+        for (Block b : BuiltInRegistries.BLOCK) {
+            if (!answers(b, "attack")) continue;
+            String thing = "block " + BuiltInRegistries.BLOCK.getKey(b).getPath() + " attack";
+            for (BlockState s : b.getStateDefinition().getPossibleStates()) {
+                try { broken(thing, new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, s), Items.AIR, 9); }
+                catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+            }
+        }
+    }
+
     static boolean overrides(Item item, String method) {
         for (Class<?> c = item.getClass(); c != Item.class; c = c.getSuperclass())
             for (var m : c.getDeclaredMethods()) if (m.getName().equals(method)) return true;
@@ -346,7 +438,10 @@ public class AskUses {
     /** The block in the middle broken, as a finished dig leaves it on the client. */
     static void broken(String thing, Scene scene) throws Exception { broken(thing, scene, Items.AIR); }
 
-    static void broken(String thing, Scene scene, Item with) throws Exception {
+    static void broken(String thing, Scene scene, Item with) throws Exception { broken(thing, scene, with, with == Items.AIR ? 2 : 3); }
+
+    /** As `how` says: nine is a first swing, which breaks nothing. */
+    static void broken(String thing, Scene scene, Item with, int how) throws Exception {
         int n = looks++;
         lay(scene);
         me.getInventory().clearContent();
@@ -355,7 +450,8 @@ public class AskUses {
         me.setPos(MID.getX() + 0.5, MID.getY() + 20, MID.getZ() + 0.5);
         var before = look();
         stage.random.setSeed(0);
-        mode.destroyBlock(MID);
+        if (how == 9) scene.stands.get(BlockPos.ZERO).attack(stage, MID, me);
+        else mode.destroyBlock(MID);
         var changed = new ArrayList<Map.Entry<BlockPos, Integer>>();
         for (var e : look().entrySet()) if (!e.getValue().equals(before.get(e.getKey()))) changed.add(e);
         var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
@@ -365,13 +461,13 @@ public class AskUses {
         ask.writeByte(scene.stands.size());
         for (var e : scene.stands.entrySet()) { cell(ask, e.getKey()); ask.writeShort(Block.getId(e.getValue())); }
         // Two: broken, three: broken in creative, where one is a click on a block and nought a use into the air.
-        ask.writeByte(with == Items.AIR ? 2 : 3);
+        ask.writeByte(how);
         cell(ask, BlockPos.ZERO);
         ask.writeByte(1);
         for (int i = 0; i < 5; i++) ask.writeInt(0);
         ask.writeByte(0);
         say.writeUTF(where);
-        say.writeUTF("press " + n + ": break " + scene.stands.get(BlockPos.ZERO).toString().replace("Block{minecraft:", "").replace("}", ""));
+        say.writeUTF("press " + n + (how == 9 ? ": swing at " : ": break ") + scene.stands.get(BlockPos.ZERO).toString().replace("Block{minecraft:", "").replace("}", ""));
         say.writeByte(changed.size());
         for (var e : changed) { cell(say, e.getKey()); say.writeShort(e.getValue()); say.writeUTF(Block.stateById(e.getValue()).toString().replace("Block{minecraft:", "").replace("}", "")); }
         say.writeByte(0);
