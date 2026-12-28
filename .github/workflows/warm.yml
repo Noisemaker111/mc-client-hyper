@@ -2,9 +2,10 @@ name: warm
 # Keeps trunk's compiled Blood in GitHub's cache, so a branch compiles only what it changed. Not a check: nobody waits for it
 # and nothing reads its result.
 on:
-  push:
-    branches: [main]
-  workflow_dispatch: # the queue starts it after a merge: its merges start no push run, and a workflow_run may save no cache
+  workflow_dispatch: # queue.yml starts it at most once an hour, never per merge: a pull request's checks need the machines more. Nothing is made while the sources are the same.
+    inputs:
+      hourly: # the queue's tool starts this file after every merge as well; without this word GitHub refuses that
+        required: true
 permissions:
   contents: read
 concurrency:
@@ -27,11 +28,13 @@ jobs:
             ~/.cache/blood
             blood-client/client/.blood
             blood-client-runtime/.blood
+          # Made from nothing each time, as mc-hyper's: carried on through every merge it grew to 1.5 GB, which each check unpacks.
           key: blood-${{ hashFiles('blood-client/**', 'blood-client-runtime/**', '.github/blood-tests.sh') }}
-          restore-keys: blood-
       - if: steps.blood.outputs.cache-hit != 'true'
         name: Blood tests
-        run: bash .github/blood-tests.sh
+        run: |
+          bash .github/blood-tests.sh
+          rm -rf ~/.cache/blood/objs # a second copy of what .blood holds
       # Trunk's score and compiled client, so the queue scores only the change itself.
       - run: |
           score_key=$(bash .github/score-key.sh)
@@ -56,89 +59,3 @@ jobs:
           git worktree add -q --detach /tmp/score-mc-client-hyper HEAD
           cd /tmp/score-mc-client-hyper
           bun truth-pack/score.ts --family multiplayer_wire_actions | head -1
-  # The totals of the whole list of what vanilla's client does (tools/client-list), on a branch of their own where HQ
-  # reads them, beside the recorded score (`score` branch) and never mixed with it.
-  list:
-    needs: warm
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: main
-      - run: echo "score_key=$(bash .github/score-key.sh)" >> "$GITHUB_ENV"
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.blood
-            ~/.cache/blood
-            blood-client/client/.blood
-            blood-client-runtime/.blood
-          key: blood-${{ hashFiles('blood-client/**', 'blood-client-runtime/**', '.github/blood-tests.sh') }}
-          restore-keys: blood-
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/truth-pack-build
-            ~/.cache/wgpu-native
-            ~/.mmt/game/1.21.1
-          key: score-client-v2-${{ env.score_key }}
-          restore-keys: score-client-v2-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-      - run: bash .github/score-setup.sh
-      - run: bun tools/client-list/list.ts --json "$RUNNER_TEMP/totals.json" --marks "$RUNNER_TEMP/marks.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: |
-          commit=$(git rev-parse HEAD)
-          said=$(jq -r '"\(.matched) of \(.total) proven, \(.present) there"' "$RUNNER_TEMP/totals.json")
-          jq --arg commit "$commit" --arg at "$(date -u +%FT%TZ)" '. + {commit: $commit, at: $at}' "$RUNNER_TEMP/totals.json" >"$RUNNER_TEMP/score.json"
-          tree=$(printf '100644 blob %s\tmarks.tsv\n100644 blob %s\tscore.json\n' "$(git hash-object -w "$RUNNER_TEMP/marks.tsv")" "$(git hash-object -w "$RUNNER_TEMP/score.json")" | git mktree)
-          git fetch -q origin client-list && parent=$(git rev-parse FETCH_HEAD) || parent=
-          new=$(git -c user.name=client-list -c user.email=client-list@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Client, whole list: $said at ${commit:0:9}")
-          git push -q origin "$new:refs/heads/client-list"
-
-  # Which steps of an evening of survival pass (tools/playable), on a branch of their own.
-  playable:
-    needs: warm
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: main
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 25
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.blood
-            ~/.cache/blood
-          key: blood-${{ hashFiles('blood-client/**', 'blood-client-runtime/**', '.github/blood-tests.sh') }}
-          restore-keys: blood-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/playable
-            ~/.mmt/game/1.21.1
-          key: playable-${{ hashFiles('blood-client/**', 'tools/playable/**', 'truth-pack/numbers/ask/**') }}
-          restore-keys: playable-
-      - run: bash .github/score-setup.sh
-      - run: bun tools/playable/playable.ts --json "$RUNNER_TEMP/totals.json" --marks "$RUNNER_TEMP/marks.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: |
-          commit=$(git rev-parse HEAD)
-          said=$(jq -r '"\(.passed) of \(.total) steps pass"' "$RUNNER_TEMP/totals.json")
-          jq --arg commit "$commit" --arg at "$(date -u +%FT%TZ)" '. + {commit: $commit, at: $at}' "$RUNNER_TEMP/totals.json" >"$RUNNER_TEMP/score.json"
-          tree=$(printf '100644 blob %s\tmarks.tsv\n100644 blob %s\tscore.json\n' "$(git hash-object -w "$RUNNER_TEMP/marks.tsv")" "$(git hash-object -w "$RUNNER_TEMP/score.json")" | git mktree)
-          git fetch -q origin playable && parent=$(git rev-parse FETCH_HEAD) || parent=
-          new=$(git -c user.name=playable -c user.email=playable@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Survival evening: $said at ${commit:0:9}")
-          git push -q origin "$new:refs/heads/playable"
