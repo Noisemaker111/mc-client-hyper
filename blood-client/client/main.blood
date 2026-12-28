@@ -1026,7 +1026,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
-    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.icon_mask, false, false, 1.0f32, vig_strength, assets.registry, build_glow_outline(world, assets.registry, cam, width, height, 0.0f32), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()))
+    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.icon_mask, false, false, 1.0f32, vig_strength, assets.registry, build_glow_outline(world, assets.registry, cam, width, height, 0.0f32), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), HudMesh { vertices: [], indices: [] })
 
     // Measure honest multi-frame GPU render time (same shadow + 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
@@ -1273,7 +1273,7 @@ priv fn run_interactive_window_client(
     let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32;
     if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
     sounds.ready("weather.rain")
-    let paused = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
+    let paused = false; let menu_name = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
     let eye_clock = EyeClock {}
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
@@ -1281,7 +1281,7 @@ priv fn run_interactive_window_client(
 
     loop {
         let st = poll_win32_window()
-        if !st.open { break }; if (paused && st.drop_pressed) || (!connected && placed_from_server) { conn.close(); paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.connect(nh, np, username)) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.learn_colliders(assets.registry) } else { return 0u8 } }
+        if !st.open { break }; if leave || (!connected && placed_from_server) { conn.close(); leave = false; paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.connect(nh, np, username)) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.learn_colliders(assets.registry) } else { return 0u8 } }
         if st.resized && st.width > 0u32 && st.height > 0u32 {
             let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
         }
@@ -1296,7 +1296,19 @@ priv fn run_interactive_window_client(
             if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
             else { conn.container.open_player_inventory() }
         }
-        if st.escape_pressed { if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } } else if !chat_input.open { paused = !paused } }
+        if st.escape_pressed { if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } } else if !chat_input.open {
+            // Escape opens the pause menu, steps back from its options, and closes it.
+            if paused && menu_name == "OptionsScreen" { menu_name = "PauseScreen" } else { paused = !paused; menu_name = "PauseScreen" }
+        } }
+        if paused && st.lmb_clicked {
+            if menu_widgets(menu_name, (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), assets.registry) is .Some(widgets) {
+                let action = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
+                if action == ACTION_BACK_TO_GAME { paused = false }
+                if action == ACTION_OPTIONS { menu_name = "OptionsScreen" }
+                if action == ACTION_DONE { menu_name = "PauseScreen" }
+                if action == ACTION_DISCONNECT { leave = true }
+            }
+        }
         let (next_slot, slot_changed) = step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta)
         selected_slot = next_slot
         if slot_changed && connected && conn.phase == ClientPhase.Play { connected = conn.send_set_held_item(selected_slot) }
@@ -1339,7 +1351,7 @@ priv fn run_interactive_window_client(
         while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true }
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
 
-        let ui_open = conn.container.is_open() || chat_input.open
+        let ui_open = conn.container.is_open() || chat_input.open || paused
         if conn.container.is_open() {
             let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
             let hov = container_hit_test_slot(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
@@ -1354,7 +1366,7 @@ priv fn run_interactive_window_client(
             } else if st.rmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
                 predict_container_slot_click(mut conn.container, hov, 1u8, 0); connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, 0)
             }
-        } else if !chat_input.open {
+        } else if !chat_input.open && !paused {
             cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32 })
 
             if conn.combat.riding_vehicle_eid > 0 && world.entities.lookup(conn.combat.riding_vehicle_eid) is .Some(veh) {
@@ -1542,7 +1554,13 @@ priv fn run_interactive_window_client(
             shown_background = conn.container.dynamic_tex_path.clone()
             upload_gui_background(jar_bytes.view_of(), conn.container)
         }
-        upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, vignette_strength_at(world, cam.position), assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()))
+        let menu_mesh = HudMesh { vertices: [], indices: [] }
+        if paused {
+            if menu_widgets(menu_name, (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), assets.registry) is .Some(widgets) {
+                draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry)
+            }
+        }
+        upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, vignette_strength_at(world, cam.position), assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
 
         let live_held_id = conn.container.hotbar_item(selected_slot).item_id
         if conn.self_using_item && live_held_id == 933 {
