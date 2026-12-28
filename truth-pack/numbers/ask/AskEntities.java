@@ -66,19 +66,24 @@ final class Stage extends ClientLevel {
     /** The one block that stands in it, when a block entity is asked about. */
     static final BlockPos AT = new BlockPos(8, 65, 8);
     BlockState block = Blocks.AIR.defaultBlockState();
+    /** What it stands on, when particles are asked about: fire smokes only over something. */
+    static final BlockPos UNDER = AT.below();
+    BlockState under = Blocks.AIR.defaultBlockState();
     net.minecraft.world.level.block.entity.BlockEntity held;
 
-    @Override public BlockState getBlockState(BlockPos p) { return p.equals(AT) ? block : everywhere; }
+    @Override public BlockState getBlockState(BlockPos p) { return p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
     @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { return p.equals(AT) ? held : null; }
     /** What fills all of it, when an eye is asked to look through something. */
     BlockState everywhere = Blocks.AIR.defaultBlockState();
-    @Override public FluidState getFluidState(BlockPos p) { return everywhere.getFluidState(); }
+    @Override public FluidState getFluidState(BlockPos p) { return (particles ? getBlockState(p) : everywhere).getFluidState(); }
     @Override public int getBrightness(LightLayer l, BlockPos p) { return l == LightLayer.SKY ? SKY : BLOCK; }
     @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(BLOCK, SKY - darken); }
-    @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) {}
-    @Override public void addParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) {}
-    @Override public void addAlwaysVisibleParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) {}
-    @Override public void addAlwaysVisibleParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) {}
+    /** Only when particles are what is asked about. */
+    boolean particles;
+    @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (particles) super.addParticle(o, a, b, c, d, e, f); }
+    @Override public void addParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addParticle(o, z, a, b, c, d, e, f); }
+    @Override public void addAlwaysVisibleParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, a, b, c, d, e, f); }
+    @Override public void addAlwaysVisibleParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, z, a, b, c, d, e, f); }
     @Override public void playSeededSound(Player p, double x, double y, double z, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
     @Override public void playSeededSound(Player p, Entity e, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
     @Override public void playLocalSound(Entity e, SoundEvent s, SoundSource o, float v, float w) {}

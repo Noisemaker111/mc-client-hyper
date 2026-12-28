@@ -150,6 +150,11 @@ function* clientQuads(o: Reader): Generator<Quad> {
       for (let k = 0; k < 4; k++) for (let m = 0; m < 4; m++) c[m]! += ((colour[k]! >>> (m * 8)) & 255) * w[k]!;
       for (let m = 0; m < 3; m++) quad.look[at + m] = (o.b[o.at + at + m]! * c[m]! * c[3]!) / 65025;
       quad.look[at + 3] = o.b[o.at + at + 3]!;
+      if ((meta >>> 25) & 1) { // hurt or dying: the red the client's shader lays over it
+        quad.look[at] = (quad.look[at]! * 178) / 255 + 77;
+        quad.look[at + 1]! *= 178 / 255;
+        quad.look[at + 2]! *= 178 / 255;
+      }
     }
     o.at += 64;
     finish(quad, 0.5);

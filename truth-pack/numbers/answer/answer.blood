@@ -359,6 +359,89 @@ priv fn answer_slots(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegist
     }
 }
 
+/// What is in the air for each asked block, packet, broken block and biome, at each asked tick; a case without ticks is
+/// looked at four hundred times over a hundred seconds,
+/// and one with ticks is done in forty places, since where it is done is all that chances it. The scorer runs the particle shader on it.
+priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, packer: DynamicAtlasPacker) {
+    let shader = std.bytes.of_str(wgsl_particle_shader())
+    out.push_u32_le(shader.len().to_u32())
+    out.push_bytes(shader)
+    out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
+    out.push_bytes(packer.pixels.view_of())
+    let (ex, ey, ez) = (8.5f32, 66.5f32, 12.5f32)
+    let cam = Camera.from_angles(math.Vec3.new(ex, ey, ez), 3.14159265f32, 0.0f32, 1280u32, 720u32)
+    let noon = SkyMoment { dim: DIM_OVERWORLD, biome_kind: BIOME_PLAINS, time_of_day: 6_000i64, rain_level: 0.0f32, thunder_level: 0.0f32, chunks: 12u32, eye_block: 0u16, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false }
+    out.push_bytes(frame_uniforms(cam, noon, frame_sky(cam, noon), 0.0f32).view_of())
+    let cases = q.int()
+    for _ in 0..cases {
+        let kind = q.byte()
+        let biome = q.byte()
+        let block = q.short().to_u16()
+        let under = q.short().to_u16()
+        let everywhere = q.short().to_u16()
+        let len = q.short().to_u64()
+        q.at += len
+        let packet = q.raw.slice(q.at - len, q.at)
+        let ticks: Vec<u32> = Vec.new()
+        for _ in 0u8..q.byte() { ticks.push(q.short()) }
+        let steady = ticks.len() == 0u64
+        if steady { for i in 0u32..400u32 { ticks.push(400u32 + i * 5u32) } }
+
+        let world = VoxelWorld.new()
+        if kind == 3u8 {
+            let bk = vanilla_biome_kind_for_wire_id(biome.to_i32())
+            for i in 0i32..9i32 {
+                let (cx, cz) = (i % 3i32 - 1i32, i / 3i32 - 1i32)
+                for level in 0i32..3i32 {
+                    let sy = level + 3i32
+                    let c = Chunk.new_empty()
+                    if everywhere != 0u16 {
+                        for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { c.set(x, y, z, everywhere) } } }
+                    }
+                    for y in 0u64..4u64 { for z in 0u64..4u64 { for x in 0u64..4u64 { c.set_biome_quart(x, y, z, bk) } } }
+                    world.sections.insert(SectionKey { cx, sy, cz }, c)
+                }
+                world.column_ys.insert(ChunkColKey { cx, cz }, [3i32, 4i32, 5i32])
+            }
+            if everywhere == 0u16 { world.dimension = DIM_NETHER }
+        } else if kind == 0u8 {
+            let _ = world.set_block(8, 65, 8, block)
+            if under != 0u16 { let _ = world.set_block(8, 64, 8, under) }
+        }
+        let bursts: Vec<ServerParticleBurst> = Vec.new()
+        if kind == 1u8 {
+            let body = packet.slice(1u64, packet.len()) // after the packet's number
+            if decode_level_particles_packet(body) is .Some(burst) { bursts.push(burst) }
+        }
+        if steady { out.push_u32_le(1u32) } else { out.push_u32_le(ticks.len().to_u32()) }
+        let all = std.bytes.Bytes.new()
+        for i in 0u64..ticks.len() {
+            let time = ticks[i].to_f32() / 20.0f32
+            let places = if steady { 1 } else { 40 }
+            for place in 0i32..places {
+                let east = place.to_f32()
+                world.server_particles = Vec.new()
+                if bursts.len() > 0u64 { let b = bursts[0u64]; b.x += east; world.server_particles.push(b) }
+                let (bytes, count, _, _, _) = build_world_particles(world, ex + east, ey, ez, time)
+                if kind == 2u8 { count = append_break_burst_particles(mut bytes, count, [BreakParticleBurst { x: 8.0f32 + east, y: 65.0f32, z: 8.0f32, age_sec: time }]) }
+                if kind == 3u8 { count = append_underwater_bubble_particles(mut bytes, count, ex, ey, ez, is_water_state(everywhere), time) }
+                for k in 0u64..count.to_u64() {
+                    let at = k * 32u64
+                    let x = f32.from_bits(bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32))
+                    all.push_u32_le((x - east).to_bits())
+                    all.push_bytes(bytes.slice(at + 4u64, at + 32u64))
+                }
+            }
+            if !steady || i + 1u64 == ticks.len() {
+                out.push_u32_le(if steady { ticks.len().to_u32() } else { 40u32 })
+                out.push_u32_le(all.len().to_u32() / 32u32)
+                out.push_bytes(std.bytes.Bytes.into_vec(move all).view_of())
+                all = std.bytes.Bytes.new()
+            }
+        }
+    }
+}
+
 /// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
 pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
@@ -377,6 +460,8 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
         answer_sky(mut q, mut out, packer)
     } else if args[2u64] == "slots" {
         answer_slots(mut q, mut out, reg, packer)
+    } else if args[2u64] == "particles" {
+        answer_particles(mut q, mut out, packer)
     } else {
         write_tiles(mut out, packer)
         write_models(mut out, reg)
