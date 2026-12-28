@@ -2,6 +2,11 @@
 /// respawn packet builders + ray-vs-entity AABB intersection (`Entity.getBoundingBox`).
 namespace voxel_client
 
+/// The protocol ids of the attributes read here: their places in the registry.
+/// @derived net/minecraft/world/entity/ai/attributes/Attributes.<clinit>
+const ATTRIBUTE_MAX_HEALTH: i32 = 18
+const ATTRIBUTE_MOVEMENT_SPEED: i32 = 21
+
 pub const S2C_ANIMATE: i32 = 0x03
 pub const S2C_BLOCK_EVENT: i32 = 0x08
 pub const S2C_BLOCK_ENTITY_DATA: i32 = 0x07
@@ -180,20 +185,26 @@ pub fn CombatSyncState.tick_titles(mut combat: CombatSyncState) {
 
 /// The title's opacity: in over `fade_in` ticks, out over `fade_out`.
 /// @derived net/minecraft/client/gui/Gui.renderTitle
-pub fn CombatSyncState.title_alpha(combat: CombatSyncState) -> f32 {
-    let left = combat.title_left
-    if left <= 0 { return 0.0f32 }
-    if left > combat.title_fade_out + combat.title_stay && combat.title_fade_in > 0 {
-        return (combat.title_fade_in + combat.title_stay + combat.title_fade_out - left).to_f32() / combat.title_fade_in.to_f32()
+pub fn CombatSyncState.title_alpha(combat: CombatSyncState, partial: f32 = 0.0f32) -> f32 {
+    let ticks = combat.title_left
+    if ticks <= 0 { return 0.0f32 }
+    // `partial` of the next tick has passed.
+    let left = ticks.to_f32() - partial
+    let alpha = if ticks > combat.title_fade_out + combat.title_stay && combat.title_fade_in > 0 {
+        ((combat.title_fade_in + combat.title_stay + combat.title_fade_out).to_f32() - left) / combat.title_fade_in.to_f32()
+    } else if ticks <= combat.title_fade_out && combat.title_fade_out > 0 {
+        left / combat.title_fade_out.to_f32()
+    } else {
+        1.0f32
     }
-    if left <= combat.title_fade_out && combat.title_fade_out > 0 { return left.to_f32() / combat.title_fade_out.to_f32() }
-    1.0f32
+    if alpha < 0.0f32 { 0.0f32 } else if alpha > 1.0f32 { 1.0f32 } else { alpha }
 }
 
 /// @derived net/minecraft/client/gui/Gui.renderOverlayMessage
-pub fn CombatSyncState.action_bar_alpha(combat: CombatSyncState) -> f32 {
-    let left = combat.action_bar_left
-    if left >= 20 { 1.0f32 } else if left <= 0 { 0.0f32 } else { left.to_f32() / 20.0f32 }
+pub fn CombatSyncState.action_bar_alpha(combat: CombatSyncState, partial: f32 = 0.0f32) -> f32 {
+    if combat.action_bar_left <= 0 { return 0.0f32 }
+    let left = combat.action_bar_left.to_f32() - partial
+    if left >= 20.0f32 { 1.0f32 } else if left <= 0.0f32 { 0.0f32 } else { left / 20.0f32 }
 }
 
 /// Constructs default idle `CombatSyncState`.
@@ -1055,15 +1066,15 @@ priv fn apply_world_sync_play_packet(
                         if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
                         cur = r3
                     }
-                    if aid == 16 && eid != local_eid {
+                    if aid == ATTRIBUTE_MAX_HEALTH && eid != local_eid {
                         world.entity_max_health.insert(eid, ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32())
                     }
                     if eid == local_eid {
                         let val = ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32()
-                        if aid == 17 {
+                        if aid == ATTRIBUTE_MOVEMENT_SPEED {
                             let sc = val / 0.1f32
                             combat.attr_speed_scale = if sc < 0.1f32 { 0.1f32 } else if sc > 4.0f32 { 4.0f32 } else { sc }
-                        } else if aid == 16 && val >= 1.0f32 { combat.max_health = val }
+                        } else if aid == ATTRIBUTE_MAX_HEALTH && val >= 1.0f32 { combat.max_health = val }
                     }
                 }
             }
@@ -1891,7 +1902,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     // Wave 18: UpdateAttributes (0x75), SetSimulationDistance (0x62), ChangeDifficulty (0x0B), Sprint FOV & Ice slide
     let attr_b = std.bytes.Bytes.with_capacity(48u64)
     mc_write_varint(mut attr_b, 1); mc_write_varint(mut attr_b, 1) // local_eid=1, 1 attr
-    mc_write_varint(mut attr_b, 17); mc_write_f64_be(mut attr_b, 0.1) // movement_speed base 0.1
+    mc_write_varint(mut attr_b, ATTRIBUTE_MOVEMENT_SPEED); mc_write_f64_be(mut attr_b, 0.1) // movement_speed base 0.1
     mc_write_varint(mut attr_b, 1); mc_write_string(mut attr_b, "minecraft:sprinting"); mc_write_f64_be(mut attr_b, 0.3); attr_b.push_byte(2u8)
     assert apply_combat_play_packet(S2C_UPDATE_ATTRIBUTES, attr_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.attr_updates == 1u64 && cs.attr_speed_scale > 1.29f32
