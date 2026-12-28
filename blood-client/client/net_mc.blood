@@ -203,11 +203,6 @@ pub linear struct McClientConn {
     pub chat_messages: Vec<str>
     pub player_names_by_uuid: Map<str, str>
     pub player_entity_by_uuid: Map<str, i32>
-    pub remote_crack_active: bool
-    pub remote_crack_bx: i32
-    pub remote_crack_by: i32
-    pub remote_crack_bz: i32
-    pub remote_crack_stage: i32
     pub dimension: u8
     pub respawn_count: u64
     pub container: ContainerScreenState
@@ -1953,6 +1948,8 @@ pub fn apply_set_entity_data_packet(
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
                 if idx == 9u8 { e1.attached = value != 0 } else { e1.shot_at_angle = value != 0 }
+                // The id is sent one up, with nothing as 0.
+                if idx == 9u8 && value == self_entity_id + 1 && !world.own_rockets.contains(eid) { world.own_rockets.push(eid) }
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -3343,11 +3340,6 @@ pub fn McClientConn.offline() -> McClientConn {
         chat_messages: [],
         player_names_by_uuid: Map.new(),
         player_entity_by_uuid: Map.new(),
-        remote_crack_active: false,
-        remote_crack_bx: 0,
-        remote_crack_by: 0,
-        remote_crack_bz: 0,
-        remote_crack_stage: -1,
         dimension: DIM_OVERWORLD,
         respawn_count: 0u64,
         container: ContainerScreenState.new(),
@@ -3497,11 +3489,6 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         chat_messages: [],
         player_names_by_uuid: Map.new(),
         player_entity_by_uuid: Map.new(),
-        remote_crack_active: false,
-        remote_crack_bx: 0,
-        remote_crack_by: 0,
-        remote_crack_bz: 0,
-        remote_crack_stage: -1,
         dimension: DIM_OVERWORLD,
         respawn_count: 0u64,
         container: ContainerScreenState.new(),
@@ -3934,18 +3921,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             if (try extract_network_nbt_text(raw, at)) is .Ok((footer, _)) { conn.tab_footer = footer }
         }
     } else if packet_id == S2C_BLOCK_DESTRUCTION {
-        if (try decode_block_destruction_packet(raw)) is .Ok((_beid, bx, by, bz, stage)) {
-            if stage >= 0 && stage <= 9 {
-                conn.remote_crack_active = true
-                conn.remote_crack_bx = bx
-                conn.remote_crack_by = by
-                conn.remote_crack_bz = bz
-                conn.remote_crack_stage = stage
-            } else {
-                conn.remote_crack_active = false
-                conn.remote_crack_stage = -1
-            }
-        }
+        if (try decode_block_destruction_packet(raw)) is .Ok((breaker, bx, by, bz, stage)) { world.set_crack(breaker, bx, by, bz, stage) }
     } else if packet_id == S2C_SET_ENTITY_DATA {
         let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world)
         if air_cur != conn.air { conn.air = air_cur; conn.air_told = true }

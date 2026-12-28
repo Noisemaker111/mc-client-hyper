@@ -1,0 +1,86 @@
+//! The block-breaking cracks of everyone who is breaking one, yourself included, as `LevelRenderer` keeps them.
+namespace voxel_client
+
+/// One breaker's block, how far it has got (0 to 9) and when that was last told.
+@derive(Copy, Eq)
+pub struct BlockCrack {
+    pub breaker: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub stage: i32
+    pub told: u64
+}
+
+/// A breaker has one crack: what it says now replaces what it said before, and a stage outside 0 to 9 takes it away.
+/// @derived net/minecraft/client/renderer/LevelRenderer.destroyBlockProgress
+/// @derived net/minecraft/client/renderer/LevelRenderer.removeProgress
+pub fn VoxelWorld.set_crack(mut world: VoxelWorld, breaker: i32, x: i32, y: i32, z: i32, stage: i32) {
+    let now = world.crack_ticks
+    let kept: Vec<BlockCrack> = []
+    for i in 0u64..world.cracks.len() { if world.cracks[i].breaker != breaker { kept.push(world.cracks[i]) } }
+    if stage >= 0 && stage <= 9 { kept.push(BlockCrack { breaker, x, y, z, stage, told: now }) }
+    world.cracks = move kept
+}
+
+/// Once a second, a crack nobody has spoken of for 400 ticks is forgotten.
+/// @derived net/minecraft/client/renderer/LevelRenderer.tick
+pub fn VoxelWorld.tick_cracks(mut world: VoxelWorld) {
+    world.crack_ticks += 1u64
+    if world.crack_ticks % 20u64 != 0u64 { return }
+    let kept: Vec<BlockCrack> = []
+    for i in 0u64..world.cracks.len() { if world.crack_ticks - world.cracks[i].told <= 400u64 { kept.push(world.cracks[i]) } }
+    world.cracks = move kept
+}
+
+/// What is drawn: each cracked block within 32 blocks of the eye once, at the furthest anyone has got with it.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderLevel
+pub fn VoxelWorld.shown_cracks(world: VoxelWorld, eye: [f64; 3]) -> Vec<BlockCrack> {
+    let shown: Vec<BlockCrack> = []
+    for i in 0u64..world.cracks.len() {
+        let c = world.cracks[i]
+        let (dx, dy, dz) = (c.x.to_f64() - eye[0u64], c.y.to_f64() - eye[1u64], c.z.to_f64() - eye[2u64])
+        if dx * dx + dy * dy + dz * dz > 1024.0 { continue }
+        let held = false
+        for j in 0u64..shown.len() {
+            let s = shown[j]
+            if s.x == c.x && s.y == c.y && s.z == c.z {
+                held = true
+                if c.stage > s.stage { shown[j] = c }
+            }
+        }
+        if !held { shown.push(c) }
+    }
+    shown
+}
+
+/// One mesh for every block shown.
+pub fn build_cracks_mesh(shown: Vec<BlockCrack>) -> ChunkMesh {
+    let mesh = ChunkMesh.empty()
+    for i in 0u64..shown.len() {
+        let c = shown[i]
+        let one = build_destroy_crack_mesh(c.x, c.y, c.z, c.stage)
+        let base = mesh.vertices.len().to_u32()
+        for v in 0u64..one.vertices.len() { mesh.vertices.push(one.vertices[v]) }
+        for k in 0u64..one.indices.len() { mesh.indices.push(base + one.indices[k]) }
+        mesh.raw_exposed_faces += one.raw_exposed_faces
+        mesh.greedy_quads += one.greedy_quads
+    }
+    mesh
+}
+
+test "every breaker's crack is kept, the furthest one is drawn, and a silent one goes after 400 ticks" {
+    let world = VoxelWorld.new()
+    world.set_crack(1, 0, 64, 0, 2)
+    world.set_crack(2, 5, 64, 0, 4)
+    world.set_crack(3, 0, 64, 0, 7)
+    world.set_crack(4, 100, 64, 0, 7)
+    let shown = world.shown_cracks([0.0, 64.0, 0.0])
+    assert shown.len() == 2u64 && shown[0u64].stage == 7 && shown[1u64].stage == 4
+    assert build_cracks_mesh(shown).indices.len() == 72u64
+    world.set_crack(2, 6, 64, 0, 1)
+    world.set_crack(3, 0, 64, 0, -1)
+    assert world.shown_cracks([0.0, 64.0, 0.0]).len() == 2u64 && world.cracks.len() == 3u64
+    for _ in 0..420 { world.tick_cracks() }
+    assert world.cracks.is_empty()
+}
