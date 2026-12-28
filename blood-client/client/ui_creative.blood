@@ -1,0 +1,400 @@
+/// The creative inventory: its tabs of everything there is, the search, the survival inventory tab, and
+/// taking items into the slots.
+/// @derived net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen & net/minecraft/client/multiplayer/MultiPlayerGameMode.handleCreativeModeItemAdd & handleCreativeModeItemDrop
+namespace voxel_client
+
+pub const CONTAINER_CREATIVE: u8 = 8u8
+
+const TAB_HOTBAR: u64 = 5u64
+const TAB_SEARCH_ITEMS: u64 = 6u64
+const TAB_SURVIVAL: u64 = 12u64
+const CREATIVE_W: i32 = 195
+const CREATIVE_H: i32 = 136
+
+/// One square of a tab: the stack, and the enchantment a book holds.
+pub struct CreativeItem {
+    pub stack: ContainerSlotItem
+    pub most: i32
+    pub enchant: i32
+    pub level: i32
+}
+
+pub struct CreativeView {
+    pub tab: u64 = 0u64
+    pub row: i32 = 0
+    pub search: str = ""
+    /// The tab and search `items` were listed for.
+    pub listed: str = ""
+    pub items: Vec<CreativeItem> = []
+    pub mouse_x: i32 = 0
+    pub mouse_y: i32 = 0
+    /// What the cursor holds came off the grid, so only this side knows of it.
+    pub from_grid: bool = false
+    pub enchant: i32 = -1
+    pub level: i32 = 0
+    /// The empty slot a stack the server has on the cursor can be put back in.
+    pub came_from: i32 = -1
+}
+
+priv fn item_copy(i: CreativeItem) -> CreativeItem {
+    CreativeItem { stack: i.stack, most: i.most, enchant: i.enchant, level: i.level }
+}
+
+pub fn CreativeView.copy_of(v: CreativeView) -> CreativeView {
+    let items: Vec<CreativeItem> = []
+    for i in 0u64..v.items.len() { items.push(item_copy(v.items[i])) }
+    CreativeView {
+        tab: v.tab, row: v.row, search: v.search.clone(), listed: v.listed.clone(), items, mouse_x: v.mouse_x, mouse_y: v.mouse_y,
+        from_grid: v.from_grid, enchant: v.enchant, level: v.level, came_from: v.came_from,
+    }
+}
+
+pub fn ContainerScreenState.open_creative(mut st: ContainerScreenState) {
+    st.kind = CONTAINER_CREATIVE
+    st.window_id = 0u8
+    st.title = ""
+    st.hovered_slot = -1
+}
+
+priv fn listed_number(s: [u8], start: u64) -> (i32, u64) {
+    let n: i32 = 0
+    let at = start
+    while at < s.len() && s[at] >= 48u8 && s[at] <= 57u8 { n = n * 10 + (s[at] - 48u8).to_i32(); at += 1u64 }
+    (n, at)
+}
+
+pub fn creative_items(tab: u64) -> Vec<CreativeItem> {
+    let out: Vec<CreativeItem> = []
+    let text = creative_items_of(tab)
+    let raw = std.bytes.of_str(text)
+    let s = raw.view_of()
+    let at = 0u64
+    while at < s.len() {
+        let (id, after) = listed_number(s, at)
+        at = after
+        let stack = ContainerSlotItem { item_id: id, count: 1 }
+        let (most, enchant, level): (i32, i32, i32) = (64, -1, 0)
+        while at + 1u64 < s.len() && s[at] == 58u8 {
+            let kind = s[at + 1u64]
+            let (n, next) = listed_number(s, at + 2u64)
+            at = next
+            if kind == 112u8 { stack.potion = n + 1 }
+            if kind == 115u8 { most = n }
+            if kind == 101u8 {
+                let (l, end) = listed_number(s, at + 1u64)
+                enchant = n; level = l; at = end
+                stack.enchanted = true
+            }
+        }
+        out.push(CreativeItem { stack, most, enchant, level })
+        at += 1u64
+    }
+    out
+}
+
+priv fn creative_corner(gui_w: i32, gui_h: i32) -> (i32, i32) { ((gui_w - CREATIVE_W) / 2, (gui_h - CREATIVE_H) / 2) }
+
+/// Where a tab's picture stands. The operator's tab is only for operators, and is left out.
+priv fn tab_place(tab: u64, left: i32, top: i32) -> (i32, i32) {
+    let (_, above, column, right, _) = CREATIVE_TABS[tab]
+    let x = if right { left + CREATIVE_W - 27 * (7 - column) + 1 } else { left + 27 * column }
+    (x, if above { top - 28 } else { top + CREATIVE_H - 4 })
+}
+
+priv fn within(x: i32, y: i32, left: i32, top: i32, w: i32, h: i32) -> bool {
+    x >= left && x < left + w && y >= top && y < top + h
+}
+
+/// The player's own slots on the screen: (slot of the inventory window, x, y) from the panel's corner.
+priv fn player_places(tab: u64) -> Vec<(u64, i32, i32)> {
+    let out: Vec<(u64, i32, i32)> = []
+    if tab == TAB_SURVIVAL {
+        for k in 0i32..4 { out.push(((5 + k).to_u32().to_u64(), 54 + (k / 2) * 54, 6 + (k % 2) * 27)) }
+        out.push((45u64, 35, 20))
+        for i in 0i32..27 { out.push(((9 + i).to_u32().to_u64(), 9 + (i % 9) * 18, 54 + (i / 9) * 18)) }
+    }
+    for i in 0i32..9 { out.push(((36 + i).to_u32().to_u64(), 9 + i * 18, 112)) }
+    out
+}
+
+priv fn creative_name(item_id: i32) -> str {
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    let i = item_id.to_u32().to_u64()
+    if item_id >= 0 && i < names.len() { names[i].clone() } else { "" }
+}
+
+/// `isHovering`: a slot reaches a pixel past its picture on every side.
+priv fn over_slot(x: i32, y: i32, left: i32, top: i32) -> bool { within(x, y, left - 1, top - 1, 18, 18) }
+
+priv fn rows_past(n: u64) -> i32 {
+    let rows = ((n + 8u64) / 9u64).to_u32().to_i32()
+    if rows > 5 { rows - 5 } else { 0 }
+}
+
+/// Lists the tab's items again if the tab or the search changed, and notes the mouse (GUI pixels).
+pub fn refresh_creative(mut st: ContainerScreenState, reg: BakedRegistry, mouse_x: i32, mouse_y: i32) {
+    st.creative.mouse_x = mouse_x
+    st.creative.mouse_y = mouse_y
+    let want = "${st.creative.tab}:${st.creative.search}"
+    if st.creative.listed == want { return }
+    st.creative.listed = want
+    let all = creative_items(st.creative.tab)
+    if st.creative.tab != TAB_SEARCH_ITEMS || st.creative.search.is_empty() { st.creative.items = all; return }
+    let typed = std.bytes.of_str(st.creative.search)
+    for i in 0u64..typed.len() { if typed[i] >= 65u8 && typed[i] <= 90u8 { typed[i] = typed[i] + 32u8 } }
+    let wanted = std.text.from_utf8_lossy(typed.view_of())
+    let found: Vec<CreativeItem> = []
+    for i in 0u64..all.len() {
+        if creative_name(all[i].stack.item_id).replace("_", " ").contains(wanted) { found.push(item_copy(all[i])) }
+    }
+    st.creative.items = found
+}
+
+pub fn scroll_creative(mut st: ContainerScreenState, notches: i32) {
+    let most = rows_past(st.creative.items.len())
+    let row = st.creative.row - notches
+    st.creative.row = if row < 0 { 0 } else if row > most { most } else { row }
+}
+
+/// A character for the search tab: backspace, or a letter.
+pub fn type_in_creative(mut st: ContainerScreenState, c: u8) {
+    if st.creative.tab != TAB_SEARCH_ITEMS { return }
+    let kept = std.bytes.of_str(st.creative.search)
+    let out: Vec<u8> = []
+    let n = if c == 8u8 && kept.len() > 0u64 { kept.len() - 1u64 } else { kept.len() }
+    for i in 0u64..n { out.push(kept[i]) }
+    if c >= 32u8 && c < 127u8 && out.len() < 50u64 { out.push(c) }
+    st.creative.search = std.text.from_utf8_lossy(out.view_of())
+    st.creative.row = 0
+}
+
+/// What a click asks of the server.
+pub struct CreativeAsk {
+    /// Click a slot of the player's own inventory window, which keeps all a stack carries.
+    pub click: i32 = -1
+    /// Set a slot (-1 throws it out of the hand) to a stack, with a book's enchantment.
+    pub set: i32 = -2
+    pub stack: ContainerSlotItem = ContainerSlotItem.empty()
+    pub enchant: i32 = -1
+    pub level: i32 = 0
+}
+
+priv fn alike(a: ContainerSlotItem, b: ContainerSlotItem) -> bool {
+    a.item_id == b.item_id && a.potion == b.potion && a.enchanted == b.enchanted
+}
+
+/// Lets go of what the cursor holds: a stack the server has is first put back where it came from, so
+/// that emptying that slot is the end of it.
+priv fn discard(mut st: ContainerScreenState, mut asks: Vec<CreativeAsk>) {
+    if st.carried.is_empty() { return }
+    if !st.creative.from_grid {
+        let back = st.creative.came_from
+        if back >= 0 && st.player_slots[back.to_u32().to_u64()].is_empty() {
+            asks.push(CreativeAsk { click: back })
+            asks.push(CreativeAsk { set: back })
+        } else {
+            asks.push(CreativeAsk { click: -999 })
+        }
+    }
+    st.carried = ContainerSlotItem.empty()
+}
+
+/// A click at GUI pixel `(x, y)`; `all` for Shift, `one` for the right button.
+pub fn click_creative(mut st: ContainerScreenState, x: i32, y: i32, gui_w: i32, gui_h: i32, all: bool, one: bool) -> Vec<CreativeAsk> {
+    let asks: Vec<CreativeAsk> = []
+    let (left, top) = creative_corner(gui_w, gui_h)
+    for t in 0u64..CREATIVE_TABS.len() {
+        let (tx, ty) = tab_place(t, left, top)
+        if within(x, y, tx, ty, 26, 32) && !within(x, y, left, top, CREATIVE_W, CREATIVE_H) {
+            st.creative.tab = t
+            st.creative.row = 0
+            st.creative.search = ""
+            return asks
+        }
+    }
+    if st.creative.tab != TAB_SURVIVAL && within(x, y, left + 9, top + 18, 162, 90) {
+        let at = ((st.creative.row + (y - top - 18) / 18) * 9 + (x - left - 9) / 18).to_u32().to_u64()
+        let there = at < st.creative.items.len()
+        if st.carried.is_empty() {
+            if there {
+                let item = item_copy(st.creative.items[at])
+                st.carried = item.stack
+                if all { st.carried.count = item.most }
+                st.creative.from_grid = true
+                st.creative.enchant = item.enchant
+                st.creative.level = item.level
+            }
+        } else if there && st.creative.from_grid && alike(st.carried, st.creative.items[at].stack) && !one {
+            let most = st.creative.items[at].most
+            st.carried.count = if all { most } else if st.carried.count < most { st.carried.count + 1 } else { most }
+        } else if st.creative.from_grid && one && st.carried.count > 1 {
+            st.carried.count -= 1
+        } else {
+            discard(mut st, mut asks)
+        }
+        return asks
+    }
+    // The survival tab's slot that destroys.
+    if st.creative.tab == TAB_SURVIVAL && over_slot(x, y, left + 173, top + 112) {
+        discard(mut st, mut asks)
+        return asks
+    }
+    let places = player_places(st.creative.tab)
+    for i in 0u64..places.len() {
+        let (slot, sx, sy) = places[i]
+        if !over_slot(x, y, left + sx, top + sy) { continue }
+        let at = slot.to_u32().to_i32()
+        let held = st.player_slots[slot]
+        if !st.carried.is_empty() && st.creative.from_grid {
+            // A stack off the grid takes the slot's place.
+            let put = if one { 1 } else { st.carried.count }
+            let next = st.carried
+            next.count = if !held.is_empty() && alike(held, next) && held.count + put <= 64 { held.count + put } else { put }
+            st.player_slots[slot] = next
+            asks.push(CreativeAsk { set: at, stack: next, enchant: st.creative.enchant, level: st.creative.level })
+            st.carried.count -= put
+            if st.carried.count <= 0 { st.carried = ContainerSlotItem.empty() }
+        } else {
+            st.creative.came_from = if st.carried.is_empty() { at } else { -1 }
+            st.creative.from_grid = false
+            asks.push(CreativeAsk { click: at })
+        }
+        return asks
+    }
+    // Outside the panel what is held is thrown out.
+    if !within(x, y, left, top, CREATIVE_W, CREATIVE_H) && !st.carried.is_empty() {
+        if st.creative.from_grid {
+            asks.push(CreativeAsk { set: -1, stack: st.carried, enchant: st.creative.enchant, level: st.creative.level })
+        } else {
+            asks.push(CreativeAsk { click: -999 })
+        }
+        st.carried = ContainerSlotItem.empty()
+    }
+    asks
+}
+
+/// `ServerboundSetCreativeModeSlotPacket`, with the potion or the book's enchantment the stack carries.
+pub fn build_creative_stack_payload(slot: i16, stack: ContainerSlotItem, enchant: i32, level: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_u16_be(slot.to_u16())
+    if stack.is_empty() {
+        mc_write_varint(mut b, 0)
+    } else {
+        mc_write_varint(mut b, stack.count)
+        mc_write_varint(mut b, stack.item_id)
+        let added = (if stack.potion > 0 { 1 } else { 0 }) + (if enchant >= 0 { 1 } else { 0 })
+        mc_write_varint(mut b, added)
+        mc_write_varint(mut b, 0)
+        if enchant >= 0 {
+            // stored_enchantments: one, and shown in the tooltip.
+            mc_write_varint(mut b, 23); mc_write_varint(mut b, 1); mc_write_varint(mut b, enchant); mc_write_varint(mut b, level); mc_write_varint(mut b, 1)
+        }
+        if stack.potion > 0 {
+            // potion_contents: a potion, no colour of its own, no effects of its own.
+            mc_write_varint(mut b, 31); mc_write_varint(mut b, 1); mc_write_varint(mut b, stack.potion - 1); mc_write_varint(mut b, 0); mc_write_varint(mut b, 0)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends what a creative click asks for; a slot clicked is also shown moved before the server answers.
+pub fn McClientConn.send_creative(mut conn: McClientConn, asks: [CreativeAsk]) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    for i in 0u64..asks.len() {
+        if asks[i].click >= 0 {
+            predict_container_slot_click(mut conn.container, asks[i].click, 0u8, 0)
+            if !conn.send_container_click(0u8, conn.container.state_id, asks[i].click.to_i16(), 0u8, 0) { return false }
+        } else if asks[i].click == -999 {
+            if !conn.send_container_click(0u8, conn.container.state_id, -999i16, 0u8, 0) { return false }
+        } else {
+            if asks[i].set >= 0 { conn.container.player_slots[asks[i].set.to_u32().to_u64()] = asks[i].stack }
+            let p = build_creative_stack_payload(asks[i].set.to_i16(), asks[i].stack, asks[i].enchant, asks[i].level)
+            queue_packet(mut conn.tx, C2S_SET_CREATIVE_MODE_SLOT, p.view_of(), conn.threshold, mut conn.packets_out)
+            if !flush_tx_nonblocking(conn.fd, mut conn.tx) { return false }
+        }
+    }
+    true
+}
+
+priv struct CreativeCanvas { sw: f32, sh: f32, sc: f32 }
+
+priv fn CreativeCanvas.blit(c: CreativeCanvas, mut verts: Vec<HudVertex>, mut inds: Vec<u32>, x: i32, y: i32, w: i32, h: i32, ax: u32, ay: u32) {
+    push_sprite_rect(mut verts, mut inds, c.sw, c.sh, x.to_f32() * c.sc, y.to_f32() * c.sc, w.to_f32() * c.sc, h.to_f32() * c.sc, ax, ay, w.to_u32(), h.to_u32(), 1.0f32)
+}
+
+priv fn CreativeCanvas.item(c: CreativeCanvas, mut verts: Vec<HudVertex>, mut inds: Vec<u32>, x: i32, y: i32, item: ContainerSlotItem, reg: BakedRegistry) {
+    push_slot_stack(mut verts, mut inds, c.sw, c.sh, c.sc, (x + 8).to_f32() * c.sc, (y + 8).to_f32() * c.sc, item, reg)
+}
+
+priv fn CreativeCanvas.tab(c: CreativeCanvas, mut verts: Vec<HudVertex>, mut inds: Vec<u32>, tab: u64, chosen: bool, left: i32, top: i32, reg: BakedRegistry) {
+    let (_, above, column, _, icon) = CREATIVE_TABS[tab]
+    let (x, y) = tab_place(tab, left, top)
+    let row: u32 = (if above { 0u32 } else { 2u32 }) + (if chosen { 1u32 } else { 0u32 })
+    c.blit(mut verts, mut inds, x, y, 26, 32, SPRITE_CREATIVE_TAB_X + column.to_u32() * 26u32, SPRITE_CREATIVE_TAB_Y + row * 32u32)
+    c.item(mut verts, mut inds, x + 5, y + (if above { 9 } else { 7 }), ContainerSlotItem { item_id: icon, count: 1 }, reg)
+}
+
+pub fn push_creative_screen(mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, scale: f32, st: ContainerScreenState, reg: BakedRegistry) {
+    let c = CreativeCanvas { sw, sh, sc: scale }
+    let (gui_w, gui_h) = ((sw / scale).to_i32(), (sh / scale).to_i32())
+    let (left, top) = creative_corner(gui_w, gui_h)
+    let tab = st.creative.tab
+    for t in 0u64..CREATIVE_TABS.len() { if t != tab { c.tab(mut verts, mut inds, t, false, left, top, reg) } }
+    let sheet: u32 = if tab == TAB_SURVIVAL { 2u32 } else if tab == TAB_SEARCH_ITEMS { 1u32 } else { 0u32 }
+    c.blit(mut verts, mut inds, left, top, CREATIVE_W, CREATIVE_H, SPRITE_CREATIVE_PANEL_X + sheet * 200u32, SPRITE_CREATIVE_PANEL_Y)
+    if tab == TAB_SEARCH_ITEMS {
+        push_mc_text(mut verts, mut inds, sw, sh, (left + 82).to_f32() * scale, (top + 6).to_f32() * scale, scale, "${st.creative.search}_", 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+    }
+    if tab != TAB_SURVIVAL {
+        let most = rows_past(st.creative.items.len())
+        let y = top + 18 + (if most > 0 { st.creative.row * 95 / most } else { 0 })
+        c.blit(mut verts, mut inds, left + 175, y, 12, 15, SPRITE_CREATIVE_SCROLLER_X + (if most > 0 { 0u32 } else { 12u32 }), SPRITE_CREATIVE_SCROLLER_Y)
+    }
+    c.tab(mut verts, mut inds, tab, true, left, top, reg)
+    let (key, _, _, _, _) = CREATIVE_TABS[tab]
+    if tab != TAB_SURVIVAL {
+        push_mc_text(mut verts, mut inds, sw, sh, (left + 8).to_f32() * scale, (top + 6).to_f32() * scale, scale, ui_lang(reg, "itemGroup.${key}"), 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+    }
+    let (mx, my) = (st.creative.mouse_x, st.creative.mouse_y)
+    let (lit_x, lit_y): (i32, i32) = (-1, -1)
+    let named = ContainerSlotItem.empty()
+    if tab != TAB_SURVIVAL {
+        let first = (st.creative.row * 9).to_u32().to_u64()
+        for n in 0i32..45 {
+            let at = first + n.to_u32().to_u64()
+            let (x, y) = (left + 9 + (n % 9) * 18, top + 18 + (n / 9) * 18)
+            if at < st.creative.items.len() { c.item(mut verts, mut inds, x, y, st.creative.items[at].stack, reg) }
+            if over_slot(mx, my, x, y) {
+                lit_x = x; lit_y = y
+                if at < st.creative.items.len() { named = st.creative.items[at].stack }
+            }
+        }
+    }
+    let places = player_places(tab)
+    for i in 0u64..places.len() {
+        let (slot, sx, sy) = places[i]
+        let item = st.player_slots[slot]
+        if !item.is_empty() { c.item(mut verts, mut inds, left + sx, top + sy, item, reg) }
+        if over_slot(mx, my, left + sx, top + sy) { lit_x = left + sx; lit_y = top + sy; named = item }
+    }
+    if tab == TAB_SURVIVAL && over_slot(mx, my, left + 173, top + 112) { lit_x = left + 173; lit_y = top + 112 }
+    if lit_x >= 0 {
+        push_solid_rect(mut verts, mut inds, sw, sh, lit_x.to_f32() * scale, lit_y.to_f32() * scale, 16.0f32 * scale, 16.0f32 * scale, 1.0f32, 1.0f32, 1.0f32, 128.0f32 / 255.0f32)
+    }
+    // What the mouse is over, by name.
+    let said = if st.carried.is_empty() && !named.is_empty() { stack_hover_name(named, reg.lang_en_us) } else { "" }
+    if said.is_empty() {
+        for t in 0u64..CREATIVE_TABS.len() {
+            let (tx, ty) = tab_place(t, left, top)
+            if within(mx, my, tx + 3, ty + 3, 21, 27) { let (k, _, _, _, _) = CREATIVE_TABS[t]; said = ui_lang(reg, "itemGroup.${k}") }
+        }
+    }
+    if !said.is_empty() {
+        let hud = HudMesh { vertices: [], indices: [] }
+        let lines: Vec<TooltipLine> = [TooltipLine { text: said, r: 1.0f32, g: 1.0f32, b: 1.0f32 }]
+        append_tooltip(mut hud, lines.view_of(), mx, my, sw.to_u32(), sh.to_u32(), reg)
+        let base = verts.len().to_u32()
+        for i in 0u64..hud.vertices.len() { verts.push(hud.vertices[i]) }
+        for i in 0u64..hud.indices.len() { inds.push(base + hud.indices[i]) }
+    }
+}
