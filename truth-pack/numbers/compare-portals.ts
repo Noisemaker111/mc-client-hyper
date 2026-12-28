@@ -67,3 +67,5 @@ export function comparePortals(said: Buffer, answered: Buffer, report: Report, j
   }
   if (o.at !== answered.length) throw new Error(`the client answered ${answered.length - o.at} bytes more than was asked`);
 }
+
+export const families = { "portals": comparePortals };

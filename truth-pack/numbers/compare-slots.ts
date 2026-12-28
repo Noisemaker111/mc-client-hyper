@@ -117,3 +117,5 @@ export function compareSlots(said: Buffer, answered: Buffer, report: Report, ope
     else if (gone / points > WRONG) report.wrong(`${item}/colour`, `the wrong outline, ${kind}`, item, `${share(gone)} of it is not there to have a colour`);
   }
 }
+
+export const families = { "slots": compareSlots };

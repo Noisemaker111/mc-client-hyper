@@ -1,0 +1,28 @@
+namespace voxel_client
+
+/// Every sound event played with each asked seed, volume and pitch: `SoundBook.pick` for the file, `voicing` for what the speakers are told.
+priv fn answer_soundevents(mut q: Question, mut out: std.bytes.Bytes, sounds_json: [u8]) {
+    let book = SoundBook { root: "", events: read_sounds_json(sounds_json), hashes: Map.new() }
+    let events = q.short(); let tries = q.short()
+    for _ in 0u32..events {
+        let name = q.text()
+        for _ in 0u32..tries {
+            let hi = q.int().to_u32().to_u64(); let lo = q.int().to_u32().to_u64()
+            let volume = f32.from_bits(q.int().to_u32()); let pitch = f32.from_bits(q.int().to_u32())
+            let dice = JavaRandom.seeded((hi << 32u32) | lo)
+            let .Some(choice) = book.pick(name.clone(), mut dice) else { out.push_byte(0u8); continue }
+            let .Some(v) = voicing(choice, volume, pitch) else { out.push_byte(0u8); continue }
+            out.push_byte(1u8)
+            write_text(mut out, choice.name)
+            out.push_byte(if choice.stream { 1u8 } else { 0u8 })
+            for f in [v.gain, v.speed, v.range] { out.push_u32_le(f.to_bits()) }
+        }
+    }
+}
+
+fn route_soundevents(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    // Beside the questions the scorer puts what is not in the jar.
+    let sounds_json = try { std.sys.Fs.read("${args[3u64]}.sounds.json")? } catch { std.sys.IoError { .. } => return 4u8 }
+    answer_soundevents(mut q, mut out, sounds_json.view_of())
+    0u8
+}

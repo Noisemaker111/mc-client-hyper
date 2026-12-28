@@ -109,3 +109,5 @@ function inverse(m: V): V {
   }
   return [0, 1, 2, 3].flatMap((c) => [0, 1, 2, 3].map((r) => a[r]![4 + c]!));
 }
+
+export const families = { "weather": compareWeather };

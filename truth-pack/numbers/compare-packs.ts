@@ -40,3 +40,5 @@ export function comparePacks(said: Buffer, answered: Buffer, report: Report) {
     if (own.size) all("what no pack touches", own, under);
   }
 }
+
+export const families = { "packs": comparePacks };

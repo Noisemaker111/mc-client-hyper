@@ -76,3 +76,5 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
     }
   }
 }
+
+export const families = { "particles": compareParticles };

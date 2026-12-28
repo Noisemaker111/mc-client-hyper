@@ -386,3 +386,5 @@ function shown(q: Quad) {
   for (let i = 0; i < 64; i += 4) if (q.look[i + 3]! > 3) { n++; for (let m = 0; m < 4; m++) c[m]! += q.look[i + m]!; }
   return n ? `rgba ${c.map((v) => Math.round(v / n)).join(",")} on ${n} of 16` : "clear";
 }
+
+export const families = { "entities": compareDrawn, "block-entities": compareBlockEntities, "hands": compareHands, "maps": compareMaps, "figures": compareFigures };
