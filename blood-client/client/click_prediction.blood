@@ -130,6 +130,24 @@ priv fn VoxelWorld.about(world: VoxelWorld, x: i32, y: i32, z: i32, reach: i32) 
     host
 }
 
+/// What a use held to its end leaves in `slot`: one of the food or drink gone, and the bowl, bottle or bucket it came in.
+/// @derived net/minecraft/world/item/Item.finishUsingItem & PotionItem, MilkBucketItem, HoneyBottleItem
+pub fn predict_finish_use(mut st: ContainerScreenState, slot: u64, creative: bool) {
+    if slot >= st.player_slots.len() { return }
+    let name = item_name_of(st.player_slots[slot])
+    if name == "potion" || name == "honey_bottle" { st.fill(slot, "glass_bottle", creative) }
+    else if name == "milk_bucket" { st.fill(slot, "bucket", creative) }
+    else if name.ends_with("_stew") || name == "beetroot_soup" { st.fill(slot, "bowl", creative) }
+    else if name == "ominous_bottle" || item_use_of(name).0 == USE_EAT { st.spend(slot, creative) }
+}
+
+/// What a first swing at a block does to it on the client: redstone ore lights.
+/// @derived net/minecraft/world/level/block/RedStoneOreBlock.attack
+pub fn predict_attack(mut world: VoxelWorld, x: i32, y: i32, z: i32) {
+    let state = world.get_block(x, y, z)
+    if short_of(state).ends_with("redstone_ore") && has(state, "lit", "false") { world.change(x, y, z, with(state, "lit", "true")) }
+}
+
 /// Whether a swing with `name` in hand breaks blocks at all: not a sword and its like in creative.
 /// @derived net/minecraft/world/item/SwordItem.canAttackBlock & TridentItem, DebugStickItem, MaceItem
 pub fn may_break(name: str, creative: bool) -> bool {
@@ -419,6 +437,16 @@ pub fn predict_use(mut world: VoxelWorld, mut st: ContainerScreenState, slot: u6
         }
         return false
     }
+    if name == "lily_pad" || name == "frogspawn" {
+        if looked_at(world, feet, yaw, pitch, true) is .Some((x, y, z, _, _, _)) && short_of(world.get_block(x, y, z)) == "water" && world.get_block(x, y + 1, z) == STATE_AIR {
+            if default_of(name) is .Some(put) {
+                world.change(x, y + 1, z, put)
+                st.spend(slot, creative)
+                return true
+            }
+        }
+        return false
+    }
     st.wear_used(hotbar, hand)
     true
 }
@@ -437,5 +465,19 @@ test "a poppy goes into an empty pot and comes back out into the hand" {
         assert predict_block_click(mut world, mut st.container, 36u64, "", hit, true, false)
         assert world.get_block(0, 63, 0) == pot && item_name_of(st.container.player_slots[36u64]) == "poppy"
         st.close()
+    }
+}
+
+test "a finished potion leaves its bottle in the hand and a finished stew its bowl" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
+        conn.container.player_slots[36u64] = item_of("potion")
+        predict_finish_use(mut conn.container, 36u64, false)
+        assert item_name_of(conn.container.player_slots[36u64]) == "glass_bottle"
+        conn.container.player_slots[45u64] = item_of("rabbit_stew")
+        predict_finish_use(mut conn.container, 45u64, false)
+        assert item_name_of(conn.container.player_slots[45u64]) == "bowl"
+        conn.close()
     }
 }
