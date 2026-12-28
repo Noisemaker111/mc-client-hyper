@@ -1,0 +1,187 @@
+/// Vanilla's screen-space outline around glowing entities.
+namespace voxel_client
+
+/// The glowing outline, vanilla's `entity_outline` post chain run over a mask of the glowing entities:
+/// the entities in flat white with no depth test (`rendertype_outline`), `entity_sobel`, then
+/// `entity_outline_box_blur` across and down, laid over the world. `entity_sobel` writes unblended, so
+/// a pixel's colour is the covered share of itself and its four neighbours, even where no edge is.
+/// @derived net/minecraft/client/renderer/LevelRenderer.doEntityOutline & assets/minecraft/shaders/post/entity_outline.json
+pub fn build_glow_outline(
+    world: VoxelWorld,
+    reg: BakedRegistry,
+    cam: Camera,
+    width: u32,
+    height: u32,
+    anim_time_sec: f32,
+) -> HudMesh {
+    let hud = HudMesh { vertices: Vec.new(), indices: Vec.new() }
+    let vertices: Vec<Vertex> = Vec.new()
+    let indices: Vec<u32> = Vec.new()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if (ent.villager_prof & 0x80u8) == 0u8 || !is_supported_mob_type(ent.entity_type) { continue }
+        let _quads = emit_entity_body(mut vertices, mut indices, world, ent, reg, anim_time_sec)
+    }
+    if indices.is_empty() || width == 0u32 || height == 0u32 || reg.atlas_width == 0u32 { return hud }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let mask: Vec<u8> = Vec.filled<u8>(w * h, 0u8)
+    let vp = cam.view_proj_matrix()
+    let x0 = w
+    let y0 = h
+    let x1 = 0u64
+    let y1 = 0u64
+    let t = 0u64
+    while t + 2u64 < indices.len() {
+        let va = vertices[indices[t].to_u64()]
+        let vb = vertices[indices[t + 1u64].to_u64()]
+        let vc = vertices[indices[t + 2u64].to_u64()]
+        t += 3u64
+        let ca = vp.mul_vec4(math.Vec4.new(va.x, va.y, va.z, 1.0f32))
+        let cb = vp.mul_vec4(math.Vec4.new(vb.x, vb.y, vb.z, 1.0f32))
+        let cc = vp.mul_vec4(math.Vec4.new(vc.x, vc.y, vc.z, 1.0f32))
+        // A triangle crossing the eye's plane belongs to an entity the camera is inside.
+        if ca.w <= 0.05f32 || cb.w <= 0.05f32 || cc.w <= 0.05f32 { continue }
+        let ia = 1.0f32 / ca.w
+        let ib = 1.0f32 / cb.w
+        let ic = 1.0f32 / cc.w
+        let ax = (ca.x * ia * 0.5f32 + 0.5f32) * width.to_f32()
+        let ay = (0.5f32 - ca.y * ia * 0.5f32) * height.to_f32()
+        let bx = (cb.x * ib * 0.5f32 + 0.5f32) * width.to_f32()
+        let by = (0.5f32 - cb.y * ib * 0.5f32) * height.to_f32()
+        let cx = (cc.x * ic * 0.5f32 + 0.5f32) * width.to_f32()
+        let cy = (0.5f32 - cc.y * ic * 0.5f32) * height.to_f32()
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area.abs() < 0.0001f32 { continue }
+        let inv = 1.0f32 / area
+        let lo_x = glow_pixel(std.f32.min(ax, std.f32.min(bx, cx)), w)
+        let hi_x = glow_pixel(std.f32.max(ax, std.f32.max(bx, cx)) + 1.0f32, w)
+        let lo_y = glow_pixel(std.f32.min(ay, std.f32.min(by, cy)), h)
+        let hi_y = glow_pixel(std.f32.max(ay, std.f32.max(by, cy)) + 1.0f32, h)
+        for py in lo_y..hi_y {
+            let fy = py.to_f32() + 0.5f32
+            for px in lo_x..hi_x {
+                let fx = px.to_f32() + 0.5f32
+                let la = ((bx - fx) * (cy - fy) - (by - fy) * (cx - fx)) * inv
+                let lb = ((cx - fx) * (ay - fy) - (cy - fy) * (ax - fx)) * inv
+                let lc = 1.0f32 - la - lb
+                if la < 0.0f32 || lb < 0.0f32 || lc < 0.0f32 { continue }
+                let q = 1.0f32 / (la * ia + lb * ib + lc * ic)
+                let u = (la * va.u * ia + lb * vb.u * ib + lc * vc.u * ic) * q
+                let v = (la * va.v * ia + lb * vb.v * ib + lc * vc.v * ic) * q
+                if glow_texel_alpha(reg, va, u, v) == 0u8 { continue }
+                mask[py * w + px] = 1u8
+                if px < x0 { x0 = px }
+                if py < y0 { y0 = py }
+                if px + 1u64 > x1 { x1 = px + 1u64 }
+                if py + 1u64 > y1 { y1 = py + 1u64 }
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 { return hud }
+
+    // Sobel and both blurs reach three pixels past the silhouette.
+    let left = if x0 > 3u64 { x0 - 3u64 } else { 0u64 }
+    let top = if y0 > 3u64 { y0 - 3u64 } else { 0u64 }
+    let bw = (if x1 + 3u64 < w { x1 + 3u64 } else { w }) - left
+    let bh = (if y1 + 3u64 < h { y1 + 3u64 } else { h }) - top
+    let color: Vec<u8> = Vec.filled<u8>(bw * bh, 0u8)
+    let edge: Vec<u8> = Vec.filled<u8>(bw * bh, 0u8)
+    for y in 0u64..bh {
+        let sy = top + y
+        for x in 0u64..bw {
+            let sx = left + x
+            let at = sy * w + sx
+            let c = mask[at]
+            let l = if sx > 0u64 { mask[at - 1u64] } else { c }
+            let r = if sx + 1u64 < w { mask[at + 1u64] } else { c }
+            let u = if sy > 0u64 { mask[at - w] } else { c }
+            let d = if sy + 1u64 < h { mask[at + w] } else { c }
+            color[y * bw + x] = (c + l + r + u + d) * 51u8
+            if l != c || r != c || u != c || d != c { edge[y * bw + x] = 255u8 }
+        }
+    }
+    let color_h = glow_blur(color.view_of(), bw, bh, 1i64, 0i64, 5u32)
+    let edge_h = glow_blur(edge.view_of(), bw, bh, 1i64, 0i64, 2u32)
+    let rgb = glow_blur(color_h.view_of(), bw, bh, 0i64, 1i64, 5u32)
+    let alpha = glow_blur(edge_h.view_of(), bw, bh, 0i64, 1i64, 2u32)
+
+    for y in 0u64..bh {
+        let x = 0u64
+        while x < bw {
+            let at = y * bw + x
+            let a = alpha[at]
+            let c = rgb[at]
+            let end = x + 1u64
+            while end < bw && alpha[y * bw + end] == a && rgb[y * bw + end] == c { end += 1u64 }
+            if a != 0u8 {
+                // 0.502 alpha over a dark colour is what `fs_hud` takes for a screen's scrim.
+                let fa = if a == 128u8 { 127.0f32 / 255.0f32 } else { a.to_f32() / 255.0f32 }
+                let fc = c.to_f32() / 255.0f32
+                let nx0 = (left + x).to_f32() / width.to_f32() * 2.0f32 - 1.0f32
+                let nx1 = (left + end).to_f32() / width.to_f32() * 2.0f32 - 1.0f32
+                let ny0 = 1.0f32 - (top + y).to_f32() / height.to_f32() * 2.0f32
+                let ny1 = 1.0f32 - (top + y + 1u64).to_f32() / height.to_f32() * 2.0f32
+                let base = hud.vertices.len().to_u32()
+                hud.vertices.push(HudVertex { x: nx0, y: ny0, u: -1.0f32, v: -1.0f32, r: fc, g: fc, b: fc, a: fa })
+                hud.vertices.push(HudVertex { x: nx1, y: ny0, u: -1.0f32, v: -1.0f32, r: fc, g: fc, b: fc, a: fa })
+                hud.vertices.push(HudVertex { x: nx1, y: ny1, u: -1.0f32, v: -1.0f32, r: fc, g: fc, b: fc, a: fa })
+                hud.vertices.push(HudVertex { x: nx0, y: ny1, u: -1.0f32, v: -1.0f32, r: fc, g: fc, b: fc, a: fa })
+                hud.indices.push(base); hud.indices.push(base + 1u32); hud.indices.push(base + 2u32)
+                hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
+            }
+            x = end
+        }
+    }
+    hud
+}
+
+priv fn glow_pixel(at: f32, limit: u64) -> u64 {
+    if at <= 0.0f32 { return 0u64 }
+    let p = at.to_u64()
+    if p > limit { limit } else { p }
+}
+
+/// The alpha the voxel shader would sample for this point of `vertex`'s quad.
+priv fn glow_texel_alpha(reg: BakedRegistry, vertex: Vertex, u: f32, v: f32) -> u8 {
+    let atlas_w = reg.atlas_width
+    let atlas_h = (reg.atlas_alpha.len() / atlas_w.to_u64()).to_u32()
+    let px: f32 = 0.0f32
+    let py: f32 = 0.0f32
+    if (vertex.packed_meta & 64u32) != 0u32 {
+        px = u * atlas_w.to_f32()
+        py = v * atlas_h.to_f32()
+    } else {
+        let direct = (vertex.packed_meta & 32u32) != 0u32
+        let lu = if direct { u } else { u - std.f32.floor(u) }
+        let lv = if direct { v } else { v - std.f32.floor(v) }
+        px = ((vertex.tile_id & 63u32).to_f32() + std.f32.max(0.002f32, std.f32.min(lu, 0.998f32))) * 16.0f32
+        py = (((vertex.tile_id >> 6u32) & 31u32).to_f32() + std.f32.max(0.002f32, std.f32.min(lv, 0.998f32))) * 16.0f32
+    }
+    let x = glow_pixel(px, atlas_w.to_u64() - 1u64)
+    let y = glow_pixel(py, atlas_h.to_u64() - 1u64)
+    reg.atlas_alpha[y * atlas_w.to_u64() + x]
+}
+
+/// One axis of `entity_outline_box_blur`: the sum of the five pixels around each, over `div`.
+priv fn glow_blur(src: [u8], w: u64, h: u64, dx: i64, dy: i64, div: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(w * h, 0u8)
+    for y in 0i64..h.to_i64() {
+        for x in 0i64..w.to_i64() {
+            let sum: u32 = 0u32
+            for k in -2i64..3i64 {
+                let sx = x + dx * k
+                let sy = y + dy * k
+                if sx >= 0i64 && sy >= 0i64 && sx < w.to_i64() && sy < h.to_i64() {
+                    sum += src[sy.to_u64() * w + sx.to_u64()].to_u32()
+                }
+            }
+            // To the nearest step of an 8-bit target: a fifth of the sum for colour, half for alpha.
+            let value = (sum + div / 2u32) / div
+            out[y.to_u64() * w + x.to_u64()] = if value > 255u32 { 255u8 } else { value.to_u8() }
+        }
+    }
+    out
+}
