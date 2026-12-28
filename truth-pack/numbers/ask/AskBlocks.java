@@ -27,7 +27,7 @@ final class AskBlocks {
     public static void main(String[] args) throws Exception {
         Vanilla.start();
         everyState();
-        crowded();
+        crowded(); settings();
         biomes();
         fluids();
         terrain();
@@ -57,18 +57,20 @@ final class AskBlocks {
     }
 
     /** Every block (and four of its states) among random neighbours under uneven light: culling, shade and light. */
-    static void crowded() {
+    static void crowded() { crowded(1211, 5, b -> true, w -> {}); }
+    static void crowded(int seed, int each, java.util.function.Predicate<Block> which, java.util.function.Consumer<World> set) {
         BlockState[] around = { Blocks.AIR.defaultBlockState(), Blocks.AIR.defaultBlockState(), Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.STONE.defaultBlockState(),
             Blocks.OAK_LEAVES.defaultBlockState(), Blocks.GLASS.defaultBlockState(), Blocks.WATER.defaultBlockState(), Blocks.STONE_SLAB.defaultBlockState(), Blocks.OAK_LOG.defaultBlockState(), Blocks.DIRT_PATH.defaultBlockState(), Blocks.TINTED_GLASS.defaultBlockState(), Blocks.GLOWSTONE.defaultBlockState(), Blocks.SHORT_GRASS.defaultBlockState() };
-        Random r = new Random(1211);
+        Random r = new Random(seed);
         World w = null;
         int n = 0;
         for (Block b : BuiltInRegistries.BLOCK) {
             List<BlockState> all = b.getStateDefinition().getPossibleStates();
-            for (int k = 0; k < 5; k++) {
+            if (!which.test(b)) continue;
+            for (int k = 0; k < each; k++) {
                 BlockState s = k == 0 ? b.defaultBlockState() : all.get(r.nextInt(all.size()));
                 if (!drawn(s)) continue;
-                if (n % 27 == 0) { if (w != null) w.shadeLight(r); worlds.add(w = new World("crowded", n / 27 % 5 - 2, n / 27 % 7 - 3, n / 27 % 3 - 1, 1, 1, 1)); }
+                if (n % 27 == 0) { if (w != null) w.shadeLight(r); worlds.add(w = new World("crowded", n / 27 % 5 - 2, n / 27 % 7 - 3, n / 27 % 3 - 1, 1, 1, 1)); set.accept(w); }
                 int i = n++ % 27, x = 2 + i % 3 * 5, y = 2 + i / 9 * 5, z = 2 + i / 3 % 3 * 5;
                 for (int dy = -1; dy < 2; dy++) for (int dz = -1; dz < 2; dz++) for (int dx = -1; dx < 2; dx++)
                     w.put(w.local(x + dx, y + dy, z + dz), r.nextInt(6) == 0 ? s : around[r.nextInt(around.length)]);
@@ -77,6 +79,12 @@ final class AskBlocks {
             }
         }
         w.shadeLight(r);
+    }
+
+    /** The same crowds with the video settings that change what a block looks like. */
+    static void settings() {
+        crowded(77, 1, b -> true, w -> w.set(true, false, 2));
+        crowded(78, 6, b -> b instanceof LeavesBlock, w -> w.set(false, true, 2));
     }
 
     /** Tinted blocks in every biome, and across the borders of mixed ones. */
@@ -91,8 +99,8 @@ final class AskBlocks {
             worlds.add(w);
         }
         Random r = new Random(64);
-        for (int k = 0; k < 6; k++) {
-            World w = new World("biome border", k * 5 - 12, 4, 3 - k * 7, 3, 1, 3);
+        for (int k = 0; k < 10; k++) {
+            World w = new World("biome border", k * 5 - 12, 4, 3 - k * 7, 3, 1, 3).set(false, false, k < 6 ? 2 : new int[] { 0, 1, 4, 7 }[k - 6]);
             int[] mix = { r.nextInt(World.biomes.size()), r.nextInt(World.biomes.size()), World.biomeId("swamp"), World.biomeId("plains") };
             for (int i = 0; i < w.biome.length; i++) w.biome[i] = (byte) mix[(int) (Math.abs(Math.sin(i % 12 * 0.7 + k) + Math.cos(i / 12 % 12 * 0.9)) * 1.99) % 4];
             for (int z = 16; z < 32; z++) for (int x = 16; x < 32; x++) { BlockPos p = w.local(x, 6, z); w.put(p, tinted[(x * 7 + z * 3) % 3]); w.ask(p); }
@@ -234,9 +242,13 @@ final class AskBlocks {
         int blocksAsked = 0, quads = 0;
         asked.writeInt(worlds.size());
         o.writeInt(worlds.size());
+        var options = net.minecraft.client.Minecraft.getInstance().options;
         for (World w : worlds) {
             w.write(asked);
-            o.writeUTF(w.name); o.writeInt(w.cx); o.writeInt(w.sy); o.writeInt(w.cz); o.writeByte(w.nx); o.writeByte(w.ny); o.writeByte(w.nz); o.writeInt(w.asked.size());
+            Vanilla.set(options.ambientOcclusion(), net.minecraft.client.OptionInstance.class, "value", !w.flat);
+            Vanilla.set(options.biomeBlendRadius(), net.minecraft.client.OptionInstance.class, "value", w.blend);
+            ItemBlockRenderTypes.setFancy(!w.fast);
+            o.writeUTF(w.name); o.writeUTF(w.settings()); o.writeInt(w.cx); o.writeInt(w.sy); o.writeInt(w.cz); o.writeByte(w.nx); o.writeByte(w.ny); o.writeByte(w.nz); o.writeInt(w.asked.size());
             for (BlockPos p : w.asked) {
                 BlockState s = w.getBlockState(p);
                 Taker t = new Taker();

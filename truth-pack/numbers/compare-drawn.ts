@@ -138,6 +138,8 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
           u += uv[k * 2]! * w[k]!; v += uv[k * 2 + 1]! * w[k]!;
           for (let m = 0; m < 4; m++) c[m]! += tint[k]![m]! * w[k]!;
         }
+        // A recorded corner is within 1/16384 of its place: a point on the line between two pixels must not fall to either side by that.
+        if (picture) { u = Math.round(u * picture.w * 32) / 32 / picture.w; v = Math.round(v * picture.h * 32) / 32 / picture.h; }
         const t = texel(picture, u, v), at = (j * 4 + i) * 4;
         for (let m = 0; m < 3; m++) quad.look[at + m] = ((t[m]! * c[m]! * shade) / 255) * keep + over[m]! * (1 - keep);
         quad.look[at + 3] = (t[3]! * c[3]!) / 255;
