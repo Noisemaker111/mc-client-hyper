@@ -169,6 +169,10 @@ pub struct RemoteEntity {
     pub hurt_ticks: u8 = 0u8
     pub death_ticks: u8 = 0u8
     pub dead: bool = false
+    /// The server's yaw of one whose body turns by itself (`turns_body`), and `BodyRotationControl`'s memory.
+    pub y_rot: f32 = 0.0f32
+    pub stable_head: f32 = 0.0f32
+    pub stable_ticks: u8 = 0u8
     /// `Shulker.DATA_ATTACH_FACE_ID`, a `Direction`: down until it says otherwise.
     pub attach_face: u8 = 0u8
     /// `EnderDragon.DATA_PHASE`; hovering until it says otherwise.
@@ -1120,14 +1124,14 @@ pub fn VoxelWorld.move_entity_delta(
     let (fx, fy, fz) = if cur is .Some(lt) && lt.steps_left > 0u8 { (lt.tx, lt.ty, lt.tz) } else { (ent.x, ent.y, ent.z) }
     let (yaw, pitch) = if has_rot { (yaw_deg, pitch_deg) }
         else if cur is .Some(lt) && lt.steps_left > 0u8 { (lt.tyaw, lt.tpitch) }
-        else { (ent.yaw_deg, ent.pitch_deg) }
+        else { (if turns_body(ent.entity_type) { ent.y_rot } else { ent.yaw_deg }, ent.pitch_deg) }
     world.entity_lerps.insert(entity_id, EntityLerpTarget { tx: fx + dx, ty: fy + dy, tz: fz + dz, tyaw: yaw, tpitch: pitch, steps_left: 3u8 })
     world.entities_dirty = true
 }
 
 pub fn VoxelWorld.rotate_entity(mut world: VoxelWorld, entity_id: i32, yaw_deg: f32, pitch_deg: f32) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
-    ent.yaw_deg = yaw_deg
+    if turns_body(ent.entity_type) { ent.y_rot = yaw_deg } else { ent.yaw_deg = yaw_deg }
     ent.pitch_deg = pitch_deg
     world.entities.insert(entity_id, ent)
     world.entities_dirty = true
@@ -1156,7 +1160,8 @@ pub fn VoxelWorld.teleport_entity(
         world.entities_dirty = true
         return
     }
-    ent.x = x; ent.y = y; ent.z = z; ent.yaw_deg = yaw_deg; ent.pitch_deg = pitch_deg
+    ent.x = x; ent.y = y; ent.z = z; ent.pitch_deg = pitch_deg
+    if turns_body(ent.entity_type) { ent.y_rot = yaw_deg } else { ent.yaw_deg = yaw_deg }
     let _ = world.entity_lerps.remove(entity_id)
     world.entities.insert(entity_id, ent)
     world.entities_dirty = true
