@@ -52,6 +52,25 @@ priv fn effect_words(st: MobEffectsState) -> str {
     said
 }
 
+/// Each packet queued to go back, its id and body as hex.
+priv fn sent_back(tx: [u8], threshold: i32) -> Vec<str> {
+    let digits: [u8] = "0123456789abcdef"
+    let said: Vec<str> = []
+    let at = 0u64
+    while at < tx.len() {
+        let .Ok(.Some(frame)) = try try_decode_mc_frame(tx[at..tx.len()], threshold) else { break }
+        let whole = std.bytes.Bytes.with_capacity(frame.payload.len() + 5u64)
+        mc_write_varint(mut whole, frame.packet_id)
+        for i in 0u64..frame.payload.len() { whole.push_byte(frame.payload[i]) }
+        let bytes = whole.view_of()
+        let hex: Vec<u8> = []
+        for i in 0u64..bytes.len() { hex.push(digits[(bytes[i] / 16u8).to_u64()]); hex.push(digits[(bytes[i] % 16u8).to_u64()]) }
+        said.push("reply ${std.text.from_utf8_lossy(hex.view_of())}")
+        at += frame.consumed
+    }
+    said
+}
+
 /// The values the client holds that the packet `name` says, as words.
 priv fn held_after(name: str, conn: McClientConn, world: VoxelWorld) -> Vec<str> {
     let c = conn.combat
@@ -112,6 +131,17 @@ priv fn held_entity(world: VoxelWorld, id: i32) -> Vec<str> {
     ["present 1", "type ${e.entity_type}", "at ${part_of(e.x)} ${part_of(e.y)} ${part_of(e.z)}", "yaw ${turn}", "pitch ${((e.pitch_deg.to_f64() + 540.5f64).to_i64()) % 360i64 - 180i64}"]
 }
 
+/// Where an entity is being taken: the lerp's end while one runs, else where it is.
+priv fn held_going(world: VoxelWorld, id: i32) -> Vec<str> {
+    let .Some(e) = world.entities.lookup(id) else { return ["to nowhere"] }
+    let x = e.x; let y = e.y; let z = e.z
+    let yaw = if turns_body(e.entity_type) { e.y_rot } else { e.yaw_deg }
+    let pitch = e.pitch_deg
+    if world.entity_lerps.lookup(id) is .Some(lt) && lt.steps_left > 0u8 { x = lt.tx; y = lt.ty; z = lt.tz; yaw = lt.tyaw; pitch = lt.tpitch }
+    let head = if e.head_steps > 0u8 { e.head_to } else { e.head_yaw_deg }
+    ["to ${part_of(x)} ${part_of(y)} ${part_of(z)}", "turn ${((yaw.to_f64() + 360.5f64).to_i64()) % 360i64}", "tip ${((pitch.to_f64() + 540.5f64).to_i64()) % 360i64 - 180i64}", "head ${((head.to_f64() + 360.5f64).to_i64()) % 360i64}"]
+}
+
 priv fn held_cooldown(conn: McClientConn, item: i32) -> Vec<str> {
     for i in 0u64..conn.combat.cooldowns.len() {
         let c = conn.combat.cooldowns[i]
@@ -136,14 +166,17 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         let about: Vec<i32> = []
         for _ in 0u8..q.byte() { about.push(q.int()) }
         conn.apply_play_packet(mut world, raw[0u64].to_i32(), body.view_of())
-        let lines = if name == "game_event" { held_after_event(raw.view_of(), conn) }
+        let lines: Vec<str> = if name == "game_event" { held_after_event(raw.view_of(), conn) }
             else if name == "block_update" || name == "section_blocks_update" || name == "forget_level_chunk" {
                 let one: Vec<str> = [held_cells(world, about.view_of())]
                 one
             }
+            else if about.len() == 1u64 && about[0u64] >= 500i32 && about[0u64] < 503i32 { held_going(world, about[0u64]) }
             else if name == "add_entity" || name == "remove_entities" { held_entity(world, about[0u64]) }
             else if name == "cooldown" { held_cooldown(conn, about[0u64]) }
             else { held_after(name.clone(), conn, world) }
+        let replies = sent_back(conn.tx.view_of(), conn.threshold)
+        for i in 0u64..replies.len() { lines.push(replies[i].clone()) }
         out.push_byte(lines.len().to_u32().to_u8())
         for i in 0u64..lines.len() {
             let bytes: [u8] = lines[i]
