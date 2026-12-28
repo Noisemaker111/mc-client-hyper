@@ -9,7 +9,8 @@ game=${MC_GAME:-$HOME/.mmt/game/1.21.1}
 [ -x "$game/jdk/bin/javac" ] && PATH="$game/jdk/bin:$PATH"
 classes=$(mktemp -d /var/tmp/ask.XXXXXX); trap 'rm -rf "$classes"' EXIT
 javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
-out=$here/../recordings/numbers; mkdir -p "$out"
+out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
 for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//')}; do
-  java -Xmx3g -cp "$classes:$game/client-named.jar:$game/libs/*" "Ask$ask" "$out" 2>&1 | grep -v '^WARNING\|^$'
+  # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
+  (cd "$classes" && java -Xmx3g -cp "$classes:$game/client-named.jar:$game/libs/*" "Ask$ask" "$out" 2>&1) | grep -v '^WARNING\|^$'
 done
