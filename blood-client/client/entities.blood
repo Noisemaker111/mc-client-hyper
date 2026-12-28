@@ -612,56 +612,29 @@ pub fn emit_still_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: Layer
     render_layer_definition(mut verts, mut inds, layer, root, MobAnimPose {}, sx, sy, sky8, blk8, false)
 }
 
-/// `BreezeModel.createBodyLayer` without the wind: head (the eyes layer draws it again) and three rods,
-/// posed by `setupAnim` at `age` ticks.
-/// @derived net/minecraft/client/model/BreezeModel.createBodyLayer & setupAnim
-priv fn breeze_body_layer(age: f32, rods: bool) -> LayerDefinition {
-    let sway = age * -0.31415927f32
-    let spin = age * 0.31415927f32
-    let parts: Vec<PartDefinition> = Vec.new()
-    parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(0.0f32, 4.0f32 + std.f32.cos(sway) * 0.25f32, 0.0f32), cubes: [
-        vbox(4.0f32, 24.0f32, -5.0f32, -5.0f32, -4.2f32, 10.0f32, 3.0f32, 4.0f32, 0.0f32),
-        vbox(0.0f32, 0.0f32, -4.0f32, -8.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32),
-    ] })
-    if !rods { return LayerDefinition { uv_scale: 1.0f32, parts } }
-    parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, 8.0f32, 0.0f32, 0.0f32, spin, 0.0f32), cubes: [] })
-    let poses: [PartPose; 3] = [
-        PartPose.offset_rot(2.5981f32, -3.0f32, 1.5f32, -2.7489f32, -1.0472f32, 3.1416f32),
-        PartPose.offset_rot(-2.5981f32, -3.0f32, 1.5f32, -2.7489f32, 1.0472f32, 3.1416f32),
-        PartPose.offset_rot(0.0f32, -3.0f32, -3.0f32, 0.3927f32, 0.0f32, 0.0f32),
-    ]
-    for i in 0u64..3u64 {
-        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 1, pose: poses[i], cubes: [
-            vbox(0.0f32, 17.0f32, -1.0f32, 0.0f32, -3.0f32, 2.0f32, 8.0f32, 2.0f32, 0.0f32),
-        ] })
-    }
-    LayerDefinition { uv_scale: 1.0f32, parts }
-}
-
-/// The three nested funnels of `wind_body`, each swaying on its own phase.
-/// @derived net/minecraft/client/model/BreezeModel.createBodyLayer & setupAnim
-priv fn breeze_wind_layer(age: f32) -> LayerDefinition {
+/// `BreezeModel.setupAnim`: the funnels circle each on its own phase, the head bobs, the rods turn, and the pose
+/// plays its keyframes.
+/// @derived net/minecraft/client/model/BreezeModel.setupAnim & world/entity/monster/breeze/Breeze.onSyncedDataUpdated
+priv fn breeze_poses(l: u64, ent: RemoteEntity, age: f32) -> Vec<ModelPose> {
+    let poses = model_poses(l)
     let a = age * -0.31415927f32
-    let c = std.f32.cos(a)
-    let s = std.f32.sin(a)
-    LayerDefinition {
-        uv_scale: 1.0f32,
-        parts: [
-            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(c * -0.25f32, 24.0f32, s * -0.25f32), cubes: [
-                vbox(1.0f32, 83.0f32, -2.5f32, -7.0f32, -2.5f32, 5.0f32, 7.0f32, 5.0f32, 0.0f32),
-            ] },
-            PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset(s * 0.4f32, -7.0f32, c * 0.8f32), cubes: [
-                vbox(74.0f32, 28.0f32, -6.0f32, -6.0f32, -6.0f32, 12.0f32, 6.0f32, 12.0f32, 0.0f32),
-                vbox(78.0f32, 32.0f32, -4.0f32, -6.0f32, -4.0f32, 8.0f32, 6.0f32, 8.0f32, 0.0f32),
-                vbox(49.0f32, 71.0f32, -2.5f32, -6.0f32, -2.5f32, 5.0f32, 6.0f32, 5.0f32, 0.0f32),
-            ] },
-            PartDefinition { role: PART_ROLE_STATIC, parent: 1, pose: PartPose.offset(c * 0.6f32, -6.0f32, s * 0.6f32), cubes: [
-                vbox(0.0f32, 0.0f32, -9.0f32, -8.0f32, -9.0f32, 18.0f32, 8.0f32, 18.0f32, 0.0f32),
-                vbox(6.0f32, 6.0f32, -6.0f32, -8.0f32, -6.0f32, 12.0f32, 8.0f32, 12.0f32, 0.0f32),
-                vbox(105.0f32, 57.0f32, -2.5f32, -8.0f32, -2.5f32, 5.0f32, 8.0f32, 5.0f32, 0.0f32),
-            ] },
-        ],
+    let c = std.f32.cos(a); let n = std.f32.sin(a)
+    for (name, x, z) in [("wind_top", c * 0.6f32, n * 0.6f32), ("wind_mid", n * 0.4f32, c * 0.8f32), ("wind_bottom", c * -0.25f32, n * -0.25f32)] {
+        let p = poses[model_part(l, name)]
+        place_part(l, mut poses, name, x, p.y, z)
     }
+    let head = poses[model_part(l, "head")]
+    place_part(l, mut poses, "head", head.x, 4.0f32 + c / 4.0f32, head.z)
+    turn_part(l, mut poses, "rods", 0.0f32, age * 0.31415927f32, 0.0f32)
+    let since = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
+    // Sliding (15), long jumping (6) and shooting (16); one that stops sliding slides back.
+    if ent.pose == 16u8 { animate_model(l, mut poses, ANIM_SHOOT, since, 1.0f32) }
+    else if ent.pose == 15u8 { animate_model(l, mut poses, ANIM_SLIDE, since, 1.0f32) }
+    else if ent.pose == 6u8 { animate_model(l, mut poses, ANIM_JUMP, since, 1.0f32) }
+    if ent.slid_at != 0u32 && ent.pose != 15u8 {
+        animate_model(l, mut poses, ANIM_SLIDE_BACK, (ent.age + 1u32 - ent.slid_at).to_f32() * 0.05f32, 1.0f32)
+    }
+    poses
 }
 
 /// Breezes: head and rods with their fullbright eyes go on the entity mesh, the wind on the translucent one.
@@ -678,15 +651,22 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
         let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
-        let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
-        let anim = MobAnimPose {}
-        let q = render_layer_definition(mut mesh.vertices, mut mesh.indices, breeze_body_layer(age, true), root, anim, ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, sky8, blk8, false)
-        q += render_layer_definition(mut mesh.vertices, mut mesh.indices, breeze_body_layer(age, false), root, anim, ENTITY_SHEET_BREEZE_EYES_X, ENTITY_SHEET_BREEZE_EYES_Y, sky8, blk8, true)
+        let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+        // `BreezeRenderer.enable`: the body shows head and rods, the eyes layer head and eyes, the wind layer the wind.
+        let poses = breeze_poses(MODEL_BREEZE, ent, age)
+        hide_part(MODEL_BREEZE, mut poses, "eyes"); hide_part(MODEL_BREEZE, mut poses, "wind_body")
+        let q = render_model(mut mesh.vertices, mut mesh.indices, MODEL_BREEZE, root, poses, model_sheet(ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, 32u32, 32u32), sky8, blk8)
+        let eyes = breeze_poses(MODEL_BREEZE, ent, age)
+        hide_part(MODEL_BREEZE, mut eyes, "rods"); hide_part(MODEL_BREEZE, mut eyes, "wind_body")
+        q += render_model(mut mesh.vertices, mut mesh.indices, MODEL_BREEZE, root, eyes, model_sheet(ENTITY_SHEET_BREEZE_EYES_X, ENTITY_SHEET_BREEZE_EYES_Y, 32u32, 32u32), 255u8, 255u8)
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
 
         let first = translucent.vertices.len()
-        let w = render_layer_definition(mut translucent.vertices, mut translucent.indices, breeze_wind_layer(age), root, anim, ENTITY_SHEET_BREEZE_WIND_X, ENTITY_SHEET_BREEZE_WIND_Y, sky8, blk8, false)
+        let wind = breeze_poses(MODEL_BREEZE_WIND, ent, age)
+        hide_part(MODEL_BREEZE_WIND, mut wind, "head"); hide_part(MODEL_BREEZE_WIND, mut wind, "rods")
+        let w = render_model(mut translucent.vertices, mut translucent.indices, MODEL_BREEZE_WIND, root, wind, model_sheet(ENTITY_SHEET_BREEZE_WIND_X, ENTITY_SHEET_BREEZE_WIND_Y, 128u32, 128u32), sky8, blk8)
+        mark_see_through(mut translucent.vertices, first)
         let turns = age * 0.02f32
         let shift = (turns - turns.to_u32().to_f32()) * 128.0f32
         let added = scroll_wrapped_quads(mut translucent.vertices, mut translucent.indices, first, ENTITY_SHEET_BREEZE_WIND_X, 128u32, shift)
