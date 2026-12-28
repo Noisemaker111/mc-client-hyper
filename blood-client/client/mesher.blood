@@ -657,7 +657,7 @@ priv fn rotate_local_point(el: BakedElement, px: f32, py: f32, pz: f32) -> (f32,
         // JOML's `rotationAxis` quaternion turned into a matrix, rounded as `f32` rounds it: the rounding decides which
         // way a face turned exactly 45 degrees counts as looking.
         let half = el.rot_angle * 0.017453292f32 / 2.0f32
-        let qs = std.f32.sin(half)
+        let qs = std.f64.sin(half.to_f64()).to_f32()
         let qw = std.f32.sqrt(1.0f32 - qs * qs)
         let c = qw * qw - qs * qs
         let s = qs * qw + qs * qw
@@ -683,44 +683,21 @@ priv fn rotate_local_point(el: BakedElement, px: f32, py: f32, pz: f32) -> (f32,
         }
     }
 
-    // 2. Blockstate variant / multipart X rotation (`BlockModelRotation.<init>`: `rotateYXZ(-y, -x, 0)`).
+    // 2. Blockstate variant / multipart rotation about X, then Y (`BlockModelRotation.<init>`: `rotateYXZ(-y, -x, 0)`).
     let rx = ((el.bs_rot_x / 90) % 4 + 4) % 4
-    if rx != 0 {
-        let dy = y - 0.5f32
-        let dz = z - 0.5f32
-        if rx == 1 {
-            // -90 deg around +X: +Y -> -Z, +Z -> +Y
-            y = 0.5f32 + dz
-            z = 0.5f32 - dy
-        } else if rx == 2 {
-            y = 0.5f32 - dy
-            z = 0.5f32 - dz
-        } else {
-            // -270 (+90) deg around +X: +Y -> +Z, +Z -> -Y
-            y = 0.5f32 - dz
-            z = 0.5f32 + dy
-        }
-    }
-
-    // 3. Blockstate variant / multipart Y rotation (clockwise around +Y about (0.5, 0.5, 0.5)).
     let ry = ((el.bs_rot_y / 90) % 4 + 4) % 4
-    if ry != 0 {
-        let dx = x - 0.5f32
-        let dz = z - 0.5f32
-        if ry == 1 {
-            // North(-Z) -> East(+X), East(+X) -> South(+Z): (x', z') = (-dz, dx)
-            x = 0.5f32 - dz
-            z = 0.5f32 + dx
-        } else if ry == 2 {
-            x = 0.5f32 - dx
-            z = 0.5f32 - dz
-        } else {
-            x = 0.5f32 + dz
-            z = 0.5f32 - dx
-        }
-    }
-
-    (x, y, z)
+    // Vanilla turns by a quaternion made into a matrix. Each odd quarter leaves its ones a rounding step short of 1, which
+    // decides whether a turned face still reaches its cell's side and which way a slanted one counts as looking.
+    let odd = (rx & 1) + (ry & 1)
+    let one = if odd == 0 { 1.0f32 } else if odd == 1 { 0.99999994f32 } else { 0.9999999f32 }
+    if rx == 0 && ry == 0 { return (x, y, z) }
+    let dx = (x - 0.5f32) * one
+    let dy = (y - 0.5f32) * one
+    let dz = (z - 0.5f32) * one
+    // About X first (90: up turns north), then about Y (90: north turns east).
+    let (ay, az) = if rx == 0 { (dy, dz) } else if rx == 1 { (dz, -dy) } else if rx == 2 { (-dy, -dz) } else { (-dz, dy) }
+    let (cx, cz) = if ry == 0 { (dx, az) } else if ry == 1 { (-az, dx) } else if ry == 2 { (-dx, -az) } else { (az, -dx) }
+    (0.5f32 + cx, 0.5f32 + ay, 0.5f32 + cz)
 }
 
 priv fn transform_elem_pt(el: BakedElement, wx: f32, wy: f32, wz: f32, lx: f32, ly: f32, lz: f32) -> (f32, f32, f32) {
@@ -853,14 +830,15 @@ priv fn quad_facing(p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32
     let nx = ay * bz - az * by
     let ny = az * bx - ax * bz
     let nz = ax * by - ay * bx
-    let length = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
-    if length < 0.000001f32 { return 0u32 }
+    let length = std.f32.sqrt(nx * nx + (ny * ny + nz * nz))
+    if length == 0.0f32 { return 0u32 }
+    let whole = 1.0f32 / length
     let dots: [f32; 6] = [-ny, ny, -nz, nz, -nx, nx]
     let dirs: [u32; 6] = [1u32, 0u32, 5u32, 4u32, 3u32, 2u32]
     let best: f32 = 0.0f32
     let facing: u32 = 0u32
     for i in 0u64..6u64 {
-        let d = dots[i] / length
+        let d = dots[i] * whole
         if d > best {
             best = d
             facing = dirs[i]
