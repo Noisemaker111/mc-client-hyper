@@ -142,6 +142,57 @@ priv fn held_going(world: VoxelWorld, id: i32) -> Vec<str> {
     ["to ${part_of(x)} ${part_of(y)} ${part_of(z)}", "turn ${((yaw.to_f64() + 360.5f64).to_i64()) % 360i64}", "tip ${((pitch.to_f64() + 540.5f64).to_i64()) % 360i64 - 180i64}", "head ${((head.to_f64() + 360.5f64).to_i64()) % 360i64}"]
 }
 
+/// Everyone the tab list holds, in the order of their lines.
+priv fn held_listed(conn: McClientConn) -> Vec<str> {
+    let said: Vec<str> = []
+    let keys = conn.player_names_by_uuid.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(name) = conn.player_names_by_uuid.lookup(keys[i].clone()) else { continue }
+        let .Some(st) = conn.player_status_by_uuid.lookup(keys[i].clone()) else { continue }
+        said.push("who ${if st.shown.is_empty() { name } else { st.shown.clone() }} ${st.game_mode} ${st.ping} ${flag_of(st.listed)}")
+    }
+    sorted_words(said)
+}
+
+priv fn comes_before(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    for i in 0u64..x.len() {
+        if i >= y.len() { return false }
+        if x[i] != y[i] { return x[i] < y[i] }
+    }
+    x.len() < y.len()
+}
+
+priv fn sorted_words(said: Vec<str>) -> Vec<str> {
+    let out = said.clone()
+    for i in 1u64..out.len() {
+        let k = i
+        while k > 0u64 && comes_before(out[k], out[k - 1u64]) {
+            let held = out[k].clone()
+            out[k] = out[k - 1u64].clone()
+            out[k - 1u64] = held
+            k -= 1u64
+        }
+    }
+    out
+}
+
+priv fn held_figures(conn: McClientConn) -> Vec<str> {
+    let said: Vec<str> = []
+    let keys = conn.combat.stats.keys_view()
+    for i in 0u64..keys.len() {
+        if conn.combat.stats.lookup(keys[i].clone()) is .Some(v) { said.push("stat ${keys[i]} ${v}") }
+    }
+    sorted_words(said)
+}
+
+priv fn held_struck(name: str, world: VoxelWorld, id: i32) -> Vec<str> {
+    let .Some(e) = world.entities.lookup(id) else { return ["hurt nobody"] }
+    if name == "hurt_animation" { return ["hurt ${e.hurt_ticks}"] }
+    ["hurt ${e.hurt_ticks}", "kick ${part_of(e.walk_speed.to_f64())}"]
+}
+
 priv fn held_cooldown(conn: McClientConn, item: i32) -> Vec<str> {
     for i in 0u64..conn.combat.cooldowns.len() {
         let c = conn.combat.cooldowns[i]
@@ -170,6 +221,13 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
             else if name == "block_update" || name == "section_blocks_update" || name == "forget_level_chunk" {
                 let one: Vec<str> = [held_cells(world, about.view_of())]
                 one
+            }
+            else if name == "player_info_update" || name == "player_info_remove" { held_listed(conn) }
+            else if name == "award_stats" { held_figures(conn) }
+            else if name == "hurt_animation" || name == "damage_event" { held_struck(name.clone(), world, about[0u64]) }
+            else if name == "add_entity" && about[0u64] >= 600i32 && about[0u64] < 602i32 {
+                let none: Vec<str> = []
+                none
             }
             else if about.len() == 1u64 && about[0u64] >= 500i32 && about[0u64] < 503i32 { held_going(world, about[0u64]) }
             else if name == "add_entity" || name == "remove_entities" { held_entity(world, about[0u64]) }
