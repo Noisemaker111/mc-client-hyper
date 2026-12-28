@@ -1,0 +1,103 @@
+namespace voxel_client
+
+/// How many pixels of two frames are further apart than `by` in some channel.
+priv fn apart(a: [u8], b: [u8], by: u8) -> u64 {
+    let n = 0u64
+    for i in 0u64..a.len() / 4u64 {
+        let off = false
+        for c in 0u64..3u64 {
+            let x = a[i * 4u64 + c]
+            let y = b[i * 4u64 + c]
+            if (if x > y { x - y } else { y - x }) > by { off = true }
+        }
+        if off { n += 1u64 }
+    }
+    n
+}
+
+test "the ground drawn by the game's own shaders looks as it does drawn by the client's own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost } {
+        let .Some(jar_path) = discover_mc_1211_jar("") else { return }
+        let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+        assert assets.terrain.len() == 8u64
+        let (w, h) = (320u32, 180u32)
+        assert init_wgpu_renderer(w, h) == 0
+        assert WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h) == 0
+
+        // Every kind of the terrain's quads: greedy faces, grass's tinted sides, leaves, glass, crosses, a torch,
+        // stairs, a light of its own, water.
+        let chunk = Chunk.new_empty()
+        for z in 0i64..12i64 { for x in 0i64..16i64 { chunk.set(x, 0, z, if x < 8i64 { STATE_GRASS_BLOCK } else { STATE_STONE }) } }
+        let stood: [u16; 8] = [STATE_OAK_LEAVES, STATE_GLASS, STATE_SHORT_GRASS, STATE_TORCH, STATE_OAK_STAIRS, STATE_GLOWSTONE, STATE_WATER, STATE_POPPY]
+        for i in 0u64..8u64 { chunk.set(i.to_i64() * 2i64, 1, 6, stood[i]) }
+        for x in 0i64..16i64 { chunk.set(x, 2, 10, STATE_OAK_PLANKS) }
+        let meshes = mesh_section_job(SectionMeshJob.alone(chunk), assets.registry)
+        upload_or_clear_slot(0u32, meshes.opaque)
+        upload_or_clear_slot(1u32, meshes.cutout)
+        upload_or_clear_slot(2u32, meshes.translucent)
+        for pass in 0u32..3u32 {
+            let list: [u8; 4] = [pass.to_u8(), 0u8, 0u8, 0u8]
+            assert WgpuHost.set_pass_draw_list(pass, list, 1u32) == 0
+        }
+
+        // A mesh in a slot that is not a chunk's, as an entity's is: never the terrain shaders' to draw.
+        let other = Chunk.new_empty()
+        other.set(8, 4, 8, STATE_BRICKS)
+        upload_or_clear_slot(AVATAR_GPU_SLOT, mesh_section_job(SectionMeshJob.alone(other), assets.registry).opaque)
+        let cut: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        cut.push_u32_le(1u32)
+        cut.push_u32_le(AVATAR_GPU_SLOT)
+        assert WgpuHost.set_pass_draw_list(1u32, cut.view_of(), 2u32) == 0
+
+        let cam = Camera.from_angles(math.Vec3.new(8.0f32, 4.0f32, -1.0f32), 0.0f32, 20.0f32, w, h)
+        let noon = SkyMoment.clear_noon()
+        let uni = frame_uniforms(cam, noon, frame_sky(cam, noon), 0.0f32)
+        let bytes = w.to_u64() * h.to_u64() * 4u64
+        let own: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
+        assert WgpuHost.render_frame(uni.view_of(), 0u32, mut own.items.slice_mut(0u64, bytes), w * 4u32) == 0
+        assert use_terrain_shaders(assets.terrain.view_of())
+        let games: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
+        assert WgpuHost.render_frame(uni.view_of(), 0u32, mut games.items.slice_mut(0u64, bytes), w * 4u32) == 0
+        // The jar's own shaders draw what the client's did, to a few levels, but for a score of pixels.
+        assert apart(own.view_of(), games.view_of(), 3u8) <= 20u64
+
+        // A pack's fragment shader in place of the jar's: all the ground turns green, and nothing else changes.
+        let changed: Vec<str> = []
+        let green = "#version 150\nout vec4 fragColor;\nvoid main() { fragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n"
+        let vertex = "#version 150\nin vec3 Position;\nuniform mat4 ModelViewMat;\nuniform mat4 ProjMat;\nuniform vec3 ChunkOffset;\nvoid main() { gl_Position = ProjMat * ModelViewMat * vec4(Position + ChunkOffset, 1.0); }\n"
+        for i in 0u64..4u64 {
+            let .Some((v, f)) = terrain_program(vertex, green, i) else { assert false; return }
+            changed.push(move v)
+            changed.push(move f)
+        }
+        assert use_terrain_shaders(changed.view_of())
+        let packed: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
+        assert WgpuHost.render_frame(uni.view_of(), 0u32, mut packed.items.slice_mut(0u64, bytes), w * 4u32) == 0
+        let greens = 0u64
+        let kept = 0u64
+        for i in 0u64..(w * h).to_u64() {
+            if packed[i * 4u64] == 0u8 && packed[i * 4u64 + 1u64] == 255u8 && packed[i * 4u64 + 2u64] == 0u8 { greens += 1u64 }
+            else if apart(own.items.slice(i * 4u64, i * 4u64 + 4u64), packed.items.slice(i * 4u64, i * 4u64 + 4u64), 0u8) == 0u64 { kept += 1u64 }
+        }
+        assert greens * 4u64 > (w * h).to_u64()
+        // A pack's broken shader is refused and the client goes on.
+        changed[1u64] = "#version 450\nvoid main() { nothing(); }\n"
+        assert !use_terrain_shaders(changed.view_of())
+        // What is neither is what showed through the ground before: leaves' holes and glass, now green behind.
+        assert (greens + kept) * 20u64 > (w * h).to_u64() * 19u64
+        assert WgpuHost.shutdown() == 0
+
+        // As the game starts: built beside its own pipelines, the first frame is already vanilla's shaders'.
+        assert init_wgpu_renderer_with(w, h, assets.terrain.view_of()) == 0
+        assert WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h) == 0
+        upload_or_clear_slot(0u32, meshes.opaque)
+        let first: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        assert WgpuHost.set_pass_draw_list(0u32, first, 1u32) == 0
+        let started: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
+        assert WgpuHost.render_frame(uni.view_of(), 0u32, mut started.items.slice_mut(0u64, bytes), w * 4u32) == 0
+        let drawn = false
+        for i in 0u64..(w * h).to_u64() { if started[i * 4u64] != started[0u64] { drawn = true } }
+        assert drawn
+        assert WgpuHost.shutdown() == 0
+    }
+}
