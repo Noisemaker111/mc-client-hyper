@@ -372,6 +372,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
 
     let world = VoxelWorld.new()
+    world.learn_colliders(assets.registry)
     let wait_budget_ns: u64 = if min_chunks > 200u64 { 90_000_000_000u64 } else { 25_000_000_000u64 }
     let deadline_ns = std.sys.Clock.now() + wait_budget_ns
     let ready_since_ns: u64 = 0u64
@@ -833,7 +834,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     // teleport interpolation and fly projectiles from their spawn velocity.
     for _ in 0u32..20u32 {
         step_entity_lerps(mut world, 0.05f32)
-        step_projectiles(mut world, assets.registry)
     }
     // Items were dropped as the place was built, long enough ago to have come to rest.
     for _ in 0u32..100u32 { step_dropped_items(mut world, assets.registry) }
@@ -1293,6 +1293,7 @@ priv fn run_interactive_window_client(
     }
 
     let world = VoxelWorld.new()
+    world.learn_colliders(assets.registry)
     world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), 0.0f32, 0.0f32, 192.33f32, 0.0f32)
     let phys = PlayerPhysics.new(math.Vec3.new(0.5f32, 72.0f32, 0.5f32), false)
     let cam = Camera.look_at(phys.eye_pos(), math.Vec3.new(8.5f32, 72.0f32, 8.5f32), width, height)
@@ -1330,7 +1331,7 @@ priv fn run_interactive_window_client(
 
     loop {
         let st = poll_win32_window()
-        if !st.open { break }; if (paused && st.drop_pressed) || (!connected && placed_from_server) { conn.close(); paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.connect(nh, np, username)) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new() } else { return 0u8 } }
+        if !st.open { break }; if (paused && st.drop_pressed) || (!connected && placed_from_server) { conn.close(); paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.connect(nh, np, username)) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.learn_colliders(assets.registry) } else { return 0u8 } }
         if st.resized && st.width > 0u32 && st.height > 0u32 {
             let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
         }
@@ -1385,7 +1386,7 @@ priv fn run_interactive_window_client(
         cam.roll_rad = conn.combat.step_hurt_tilt(dt); cam.step_sprint_fov(phys.sprinting, dt); world.items_bob_apart = true; step_entity_lerps(mut world, dt)
         ease_axolotls(mut world, anim_time_sec * 20.0f32)
         tick_accum_sec += dt
-        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; step_projectiles(mut world, assets.registry); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true }
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true }
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
         if conn.combat.has_break_burst {
             if sound_bank.dig_stone_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_stone_wav.view_of()) }

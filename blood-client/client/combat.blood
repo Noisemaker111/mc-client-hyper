@@ -341,10 +341,28 @@ pub fn record_xp_update(
     }
 }
 
+priv fn stops_flight(world: VoxelWorld, state: u16) -> bool {
+    state.to_u64() < world.colliders.len() && world.colliders[state.to_u64()]
+}
+
+/// Notes which block states stop a thing in flight, once for a world.
+pub fn VoxelWorld.learn_colliders(mut world: VoxelWorld, reg: BakedRegistry) {
+    world.colliders = Vec.with_capacity(30_000u64)
+    for state in 0u16..30_000u16 { world.colliders.push(reg.is_solid_collider(state)) }
+}
+
+priv fn touches_solid(world: VoxelWorld, x: f64, y: f64, z: f64) -> bool {
+    let ways: [(f64, f64, f64); 6] = [(0.06, 0.0, 0.0), (-0.06, 0.0, 0.0), (0.0, 0.06, 0.0), (0.0, -0.06, 0.0), (0.0, 0.0, 0.06), (0.0, 0.0, -0.06)]
+    for (dx, dy, dz) in ways {
+        if stops_flight(world, world.get_block(floor_f32_to_i32((x + dx).to_f32()), floor_f32_to_i32((y + dy).to_f32()), floor_f32_to_i32((z + dz).to_f32()))) { return true }
+    }
+    false
+}
+
 /// One client tick of every flying projectile: move, drag, gravity, and stay
 /// where it first strikes a solid block. Projectiles face along their velocity.
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
-pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
+pub fn step_projectiles(mut world: VoxelWorld) {
     if world.projectile_motion.len() == 0u64 { return }
     let eids: Vec<i32> = []
     let kview = world.projectile_motion.keys_view()
@@ -353,6 +371,12 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
         let eid = eids[i]
         let .Some(m) = world.projectile_motion.lookup(eid) else { continue }
         let .Some(ent) = world.entities.lookup(eid) else { let _ = world.projectile_motion.remove(eid); continue }
+        // `AbstractArrow.shouldFall`: one at rest with a block within 0.06 of it stays stuck there.
+        let arrow = ent.entity_type == ENTITY_TYPE_ARROW || ent.entity_type == ENTITY_TYPE_SPECTRAL_ARROW
+        if arrow && m.vx == 0.0 && m.vy == 0.0 && m.vz == 0.0 && touches_solid(world, ent.x, ent.y, ent.z) {
+            let _ = world.projectile_motion.remove(eid)
+            continue
+        }
         let flat = std.f32.sqrt((m.vx * m.vx + m.vz * m.vz).to_f32())
         ent.yaw_deg = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
         ent.pitch_deg = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
@@ -363,7 +387,7 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
             let ny = ent.y + m.vy * f
             let nz = ent.z + m.vz * f
             let st = world.get_block(floor_f32_to_i32(nx.to_f32()), floor_f32_to_i32(ny.to_f32()), floor_f32_to_i32(nz.to_f32()))
-            if reg.is_solid_collider(st) {
+            if stops_flight(world, st) {
                 ent.x = nx; ent.z = nz
                 ent.y = ny
                 struck = true
@@ -391,6 +415,7 @@ pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
     while world.entity_tick_accum >= 0.0499f32 {
         world.entity_tick_accum -= 0.05f32
         tick_entities(mut world)
+        step_projectiles(mut world)
     }
 }
 
