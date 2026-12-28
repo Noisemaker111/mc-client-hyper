@@ -525,7 +525,12 @@ pub struct SectionMeshJob {
     pub loaded: u32
     /// One biome for all of it, or one for each block `blend_biome_tint` may ask for.
     pub biomes: Vec<u8>
+    /// Hand out a model's faces side by side, as vanilla does.
+    pub by_side: bool = false
 }
+
+/// The faces some neighbour can hide, whichever.
+priv const SIDE_ANY: i8 = -2i8
 
 @inline
 priv fn job_index(x: i64, y: i64, z: i64) -> u64 {
@@ -584,7 +589,7 @@ pub fn SectionMeshJob.alone(chunk: Chunk) -> SectionMeshJob {
     copy_section_into(mut states, mut light, chunk, 0, 0, 0)
     SectionMeshJob {
         key: SectionKey { cx: 0, sy: 0, cz: 0 }, cull_buried_dark_caves: false,
-        states, light, loaded: 16u32, biomes: [BIOME_PLAINS],
+        states, light, loaded: 16u32, biomes: [BIOME_PLAINS], by_side: true,
     }
 }
 
@@ -833,7 +838,7 @@ priv fn emit_baked_element(
     wx: f32, wy: f32, wz: f32,
     render_pass: u8,
     emissive: u8,
-    culled: bool,
+    side: i8,
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
     mut raw_faces: u64,
@@ -850,7 +855,7 @@ priv fn emit_baked_element(
     for oi in 0u64..6u64 {
         let fdir = order[oi]
         let bf = faces[fdir.to_u64()]
-        if !bf.present || (bf.cull_dir >= 0i8) != culled { continue }
+        if !bf.present || (if side == SIDE_ANY { bf.cull_dir < 0i8 } else { bf.cull_dir != side }) { continue }
 
         let rot_dir = rotate_face_dir(fdir, el.bs_rot_x, el.bs_rot_y)
         if bf.cull_dir >= 0i8 {
@@ -1006,9 +1011,13 @@ priv fn emit_element_slice_to_pass(
     mut tr_verts: Vec<Vertex>, mut tr_inds: Vec<u32>, mut tr_raw: u64, mut tr_quads: u64,
 ) {
     let end = start + count
-    // `SimpleBakedModel` hands out the faces a neighbour can hide ahead of those nothing hides.
-    for turn in 0u64..count * 2u64 {
-        let culled = turn < count
+    // `SimpleBakedModel` hands out the faces a neighbour can hide ahead of those nothing hides, and those side by side:
+    // which side matters only where two elements lie on each other, so the world's sections leave it.
+    let sides: [i8; 7] = [1i8, 0i8, 5i8, 4i8, 3i8, 2i8, -1i8]
+    let rounds: u64 = if job.by_side && count > 1u64 { 7u64 } else { 2u64 }
+    for turn in 0u64..count * rounds {
+        let round = turn / count
+        let side = if round + 1u64 == rounds { -1i8 } else if rounds == 2u64 { SIDE_ANY } else { sides[round] }
         let ei = start + turn % count
         if ei >= reg.elements.len() { break }
         let el = reg.elements[ei]
@@ -1021,11 +1030,11 @@ priv fn emit_element_slice_to_pass(
             if pick < el.pick_from || pick >= el.pick_to { continue }
         }
         if render_pass == PASS_OPAQUE {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_OPAQUE, emissive, culled, mut op_verts, mut op_inds, mut op_raw, mut op_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_OPAQUE, emissive, side, mut op_verts, mut op_inds, mut op_raw, mut op_quads)
         } else if render_pass == PASS_TRANSLUCENT {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_TRANSLUCENT, emissive, culled, mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_TRANSLUCENT, emissive, side, mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads)
         } else {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, emissive, culled, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, emissive, side, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
         }
     }
 }
@@ -1064,8 +1073,11 @@ pub fn append_posed_item_block(
 priv fn append_single_block(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, at: (i64, i64, i64), sky8: u8, blk8: u8,
 ) -> u64 {
-    if reg.model_for_state(state_id).shape_kind == SHAPE_BLOCK_ENTITY {
-        return emit_block_entity(mut verts, mut inds, state_id, pose, 0.0f32, BlockMotion.still(), BlockEntityData {}, sky8, blk8)
+    // `renderSingleBlock` and `ItemRenderer` both show these as the item does, with no level to say how they stand:
+    // a chest faces south, whatever its state says.
+    let (bname, _) = vanilla_state_to_name_and_variant(state_id)
+    if bname == "chest" || bname == "trapped_chest" || bname == "ender_chest" || reg.model_for_state(state_id).shape_kind == SHAPE_BLOCK_ENTITY {
+        return emit_item_block_entity(mut verts, mut inds, state_id, pose, sky8, blk8)
     }
     let chunk = Chunk.new_empty()
     chunk.set(at.0, at.1, at.2, state_id)
@@ -1078,7 +1090,10 @@ priv fn append_single_block(
         // as, in place of the block's own face shades.
         for q in 0u64..parts[pi].vertices.len() / 4u64 {
             let a = parts[pi].vertices[q * 4u64]; let b = parts[pi].vertices[q * 4u64 + 1u64]; let c = parts[pi].vertices[q * 4u64 + 2u64]
-            let facing = quad_facing((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z))
+            // The side the face counted as while its corners were still its cell's own: moved to `at` they are rounded,
+            // and a face turned exactly 45 degrees can fall to its other side.
+            let marked = a.packed_meta & 7u32
+            let facing = if marked < 6u32 { marked } else { quad_facing((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z)) }
             let lit = (pose.face_light(facing) * 255.0f32 + 0.5f32).to_u32()
             for k in q * 4u64..q * 4u64 + 4u64 {
                 let v = parts[pi].vertices[k]

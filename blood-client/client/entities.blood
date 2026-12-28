@@ -1646,6 +1646,8 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     for slot in 0u32..4u32 {
         let material = ((ent.gear >> (slot.to_u16() * 4u16)) & 0x000fu16).to_u32()
         if material == ARMOR_NONE || trader && material != ARMOR_PUMPKIN { continue }
+        let shimmers = ent.foils & (1u8 << (FOIL_BOOTS + slot.to_u8())) != 0u8
+        let first = verts.len()
         if material == ARMOR_PUMPKIN {
             // `CustomHeadLayer.translateToHead`, a villager's a little lower.
             let pose = root.apply_model_part(0.0f32, if stand { 1.0f32 } else { 0.0f32 }, 0.0f32, anim.head_x, anim.head_y, 0.0f32)
@@ -1655,6 +1657,8 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
                 .mul(Pose4.translation(0.0f32, if et == ENTITY_TYPE_VILLAGER { 0.1875f32 } else { 0.0f32 }, 0.0f32))
                 .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
             q += append_posed_block_model(mut verts, mut inds, reg, 5_866u16, pose, sky8, blk8)
+            if shimmers { glint_over(mut verts, first, TILE_GLINT) }
+            continue
         } else if material == ARMOR_ELYTRA {
             q += render_layer_definition(mut verts, mut inds, elytra_layer_definition(), root, anim, ELYTRA_SHEET_X, ARMOR_SHEETS_Y, sky8, blk8, false)
         } else {
@@ -1669,6 +1673,7 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
                 q += emit_armor_piece(mut verts, mut inds, ent, slot, root, anim, LEATHER_OVERLAY_SHEET_X, sheet_y, sky8, blk8)
             }
         }
+        if shimmers { glint_over(mut verts, first, TILE_GLINT_ARMOR) }
     }
     q
 }
@@ -1736,8 +1741,14 @@ priv fn emit_hand_item(
     // `SkeletonModel.translateToHand`: a skeleton's arm is thin, so what it holds sits a pixel inwards.
     let thin = ent.entity_type == ENTITY_TYPE_SKELETON || ent.entity_type == ENTITY_TYPE_STRAY
         || ent.entity_type == ENTITY_TYPE_WITHER_SKELETON || ent.entity_type == ENTITY_TYPE_BOGGED
-    let at = biped_root_pose(ent)
-        .apply_model_part(if thin { arm.x + side } else { arm.x }, arm.y, arm.z, xr, yr, zr)
+    // `PlayerModel.translateToHand`: a slim arm holds half a pixel further out.
+    let slim = ent.entity_type == ENTITY_TYPE_PLAYER && ent.skin.to_u32() < 9u32
+    let shift: f32 = if thin { side } else if slim { 0.5f32 * side } else { 0.0f32 }
+    let illager = ent.entity_type == ENTITY_TYPE_PILLAGER || ent.entity_type == ENTITY_TYPE_VINDICATOR
+        || ent.entity_type == ENTITY_TYPE_EVOKER || ent.entity_type == ENTITY_TYPE_ILLUSIONER
+    // An illager's arms are its own model's, which does not breathe as a man's do.
+    let at = if illager { illager_hand_frame(ent, left) }
+        else { biped_root_pose(ent).apply_model_part(arm.x + shift, arm.y, arm.z, xr, yr, zr) }
     emit_item_from_hand(mut verts, mut inds, at, item, left, reg, sky8, blk8)
 }
 
@@ -1817,8 +1828,13 @@ priv fn emit_item_shown(
 /// Both hands of one biped. A skeleton's bow is emitted with its body.
 pub fn emit_held_items(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
     let main: u16 = if ent.entity_type == ENTITY_TYPE_SKELETON && ent.main_item == 801u16 { 0u16 } else { ent.main_item }
-    emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
-        + emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+    let first = verts.len()
+    let q = emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
+    if reg.entity_foil(ent.foils, FOIL_MAIN, main.to_i32()) { glint_over(mut verts, first, item_glint_tile(main.to_i32())) }
+    let other = verts.len()
+    q += emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+    if reg.entity_foil(ent.foils, FOIL_OFF, ent.off_item.to_i32()) { glint_over(mut verts, other, item_glint_tile(ent.off_item.to_i32())) }
+    q
 }
 
 pub const ITEM_ID_SHIELD: i32 = 1_162
@@ -1867,12 +1883,17 @@ priv fn emit_item_frame(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteE
         .mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32))
     let sky = if glow { 255u8 } else { sky8 }
     let lit = if glow { 255u8 } else { blk8 }
+    let first = verts.len()
+    let shimmers = reg.entity_foil(ent.foils, FOIL_OWN, ent.item_state.to_i32())
     if tile > 0u32 {
         let pose = held.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-        return q + emit_item_model_generator_mesh(pose, tile, sky, lit, reg, mut verts, mut inds)
+        q += emit_item_model_generator_mesh(pose, tile, sky, lit, reg, mut verts, mut inds)
+    } else {
+        let pose = held.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        q += append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
     }
-    let pose = held.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    q + append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
+    if shimmers { glint_over(mut verts, first, TILE_GLINT) }
+    q
 }
 
 // -----------------------------------------------------------------------------
@@ -1886,13 +1907,12 @@ priv fn emit_end_crystal_entity(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
     ent: RemoteEntity,
-    anim_time_sec: f32,
+    t: f32,
     sky8: u8,
     blk8: u8,
 ) -> u64 {
     let sx = ENTITY_SHEET_END_CRYSTAL_X
     let sy = ENTITY_SHEET_END_CRYSTAL_Y
-    let t = anim_time_sec * 20.0f32 + ent.entity_id.to_f32() * 9.1f32
     let s_bob = std.f32.sin(t * 0.2f32) * 0.5f32 + 0.5f32
     let bob_y = (s_bob * s_bob + s_bob) * 0.4f32 - 1.4f32
     let spin_rad = (t * 3.0f32) * 0.0174532925f32
@@ -2081,7 +2101,12 @@ priv fn emit_entity_fire_overlay(
 ) -> u64 {
     let fire_0 = reg.model_for_state(2_391u16).face_tile(2u32)
     let fire_1 = if reg.tile_fire_1 != 0u32 { reg.tile_fire_1 } else { fire_0 }
-    let (half_bb, bb_h) = vanilla_entity_hitbox_size(ent.entity_type)
+    let (half_full, full_h) = vanilla_entity_hitbox_size(ent.entity_type)
+    // `Pufferfish.getDefaultDimensions`: half, seven tenths or all of its size as it swells.
+    let swollen: f32 = if ent.entity_type != ENTITY_TYPE_PUFFERFISH { 1.0f32 }
+        else { let puff = ent.villager_prof & 3u8; if puff == 0u8 { 0.5f32 } else if puff == 1u8 { 0.7f32 } else { 1.0f32 } }
+    let half_bb = half_full * swollen
+    let bb_h = full_h * swollen
     let unit: f32 = half_bb * 2.0f32 * 1.4f32
     if unit <= 0.0f32 { return 0u64 }
     let yaw = view_yaw_deg * 0.0174532925f32
@@ -2265,7 +2290,10 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
     } else if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON {
         quads += emit_ender_dragon(mut vertices, mut indices, world, ent, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_END_CRYSTAL {
-        quads += emit_end_crystal_entity(mut vertices, mut indices, ent, anim_time_sec, sky8, blk8)
+        // `EndCrystal.time` counts from a number each client draws for itself, so crystals do not turn in step.
+        let start = if world.items_bob_apart { item_bob_start(ent.entity_id) * 20.0f32 } else { 0.0f32 }
+        let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        quads += emit_end_crystal_entity(mut vertices, mut indices, ent, age + start, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_TNT {
         quads += emit_primed_tnt_entity(mut vertices, mut indices, ent, reg, sky8, blk8)
     } else {
@@ -2470,7 +2498,8 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
 
     for i in 0u64..count {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        if (ent.villager_prof & 0x40u8) != 0u8 {
+        // `Blaze.isOnFire`: while it is charged, whatever else says.
+        if (ent.villager_prof & 0x40u8) != 0u8 || (ent.entity_type == ENTITY_TYPE_BLAZE && (ent.mob_flags & 0x01u8) != 0u8) {
             quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world.view_yaw_deg)
         }
         if ent.entity_type == ENTITY_TYPE_VEX || ent.entity_type == ENTITY_TYPE_ALLAY || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) && thrown_item(ent.entity_type) is .None && !is_drawn_projectile(ent.entity_type) && ent.entity_type != ENTITY_TYPE_OMINOUS_ITEM_SPAWNER { continue }

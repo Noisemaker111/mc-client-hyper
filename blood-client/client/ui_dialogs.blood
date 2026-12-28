@@ -1,0 +1,118 @@
+/// Screens that ask or tell one thing: confirm, alert, disconnected, and the server address forms.
+namespace voxel_client
+
+/// `MultiLineLabel`: `text` broken into lines of at most `width` GUI pixels, at spaces and newlines.
+priv fn wrap_lines(text: str, width: i32, reg: BakedRegistry) -> Vec<str> {
+    let lines: Vec<str> = []
+    let paragraphs = text.split("\n")
+    for p in 0u64..paragraphs.len() {
+        let words = paragraphs[p].split(" ")
+        let line = ""
+        for i in 0u64..words.len() {
+            let longer = if line.is_empty() { words[i].clone() } else { "${line} ${words[i]}" }
+            if !line.is_empty() && mc_text_width(longer, 1.0f32, reg) > width.to_f32() {
+                lines.push(line.clone())
+                line = words[i].clone()
+            } else {
+                line = longer
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn centred(out_y: i32, gui_w: i32, text: str) -> UiWidget {
+    UiWidget { kind: WIDGET_TEXT, x: 0, y: out_y, w: gui_w, h: 9, text: text.clone() }
+}
+
+priv fn grey_label(x: i32, y: i32, text: str) -> UiWidget {
+    UiWidget { kind: WIDGET_PLAIN_TEXT, x, y, w: 0, h: 9, text: text.clone(), active: false }
+}
+
+priv fn edit_box(x: i32, y: i32, value: str, focused: bool) -> UiWidget {
+    UiWidget { kind: WIDGET_EDIT_BOX, x, y, w: 200, h: 20, text: value.clone(), value: if focused { 1.0f32 } else { 0.0f32 } }
+}
+
+priv fn plain_button(x: i32, y: i32, w: i32, text: str, active: bool) -> UiWidget {
+    UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), active }
+}
+
+priv fn dialog_clamp(v: i32, low: i32, high: i32) -> i32 {
+    if v < low { low } else if v > high { high } else { v }
+}
+
+priv fn word(words: [str], i: u64) -> str {
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+/// The widgets of a dialog, from the texts its constructor is handed; `.None` for any other screen.
+/// @derived net/minecraft/client/gui/screens/ConfirmScreen.init & AlertScreen.init & DisconnectedScreen.init & DirectJoinServerScreen.init & EditServerScreen.init
+pub fn dialog_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    if name == "ConfirmScreen" {
+        let lines = wrap_lines(word(words, 1u64), gui_w - 50, reg)
+        let tall = lines.len().to_u32().to_i32() * 9
+        let title_top = dialog_clamp((gui_h - tall) / 2 - 20 - 9, 10, 80)
+        out.push(centred(title_top, gui_w, word(words, 0u64)))
+        for i in 0u64..lines.len() { out.push(centred(title_top + 20 + i.to_u32().to_i32() * 9, gui_w, lines[i])) }
+        let y = dialog_clamp(title_top + 20 + tall + 20, gui_h / 6 + 96, gui_h - 24)
+        out.push(plain_button(cx - 155, y, 150, ui_lang(reg, "gui.yes"), true))
+        out.push(plain_button(cx + 5, y, 150, ui_lang(reg, "gui.no"), true))
+    } else if name == "AlertScreen" {
+        let lines = wrap_lines(word(words, 1u64), gui_w - 50, reg)
+        let tall = lines.len().to_u32().to_i32() * 9
+        out.push(centred(70, gui_w, word(words, 0u64)))
+        for i in 0u64..lines.len() { out.push(centred(90 + i.to_u32().to_i32() * 9, gui_w, lines[i])) }
+        out.push(plain_button((gui_w - 150) / 2, dialog_clamp(tall + 90 + 12, gui_h / 6 + 96, gui_h - 24), 150, ui_lang(reg, "gui.back"), true))
+    } else if name == "DisconnectedScreen" {
+        // A centred column: title and reason padded by 10, the button by 2.
+        let lines = wrap_lines(word(words, 1u64), gui_w - 50, reg)
+        let tall = lines.len().to_u32().to_i32() * 9
+        let top = (gui_h - (29 + tall + 20 + 24)) / 2
+        out.push(centred(top + 10, gui_w, word(words, 0u64)))
+        for i in 0u64..lines.len() { out.push(centred(top + 39 + i.to_u32().to_i32() * 9, gui_w, lines[i])) }
+        out.push(plain_button(cx - 100, top + 29 + tall + 20 + 2, 200, ui_lang(reg, "gui.toMenu"), true))
+    } else if name == "DirectJoinServerScreen" {
+        out.push(centred(20, gui_w, ui_lang(reg, "selectServer.direct")))
+        out.push(grey_label(cx - 99, 100, ui_lang(reg, "addServer.enterIp")))
+        out.push(edit_box(cx - 100, 116, "", true))
+        out.push(plain_button(cx - 100, gui_h / 4 + 108, 200, ui_lang(reg, "selectServer.select"), false))
+        out.push(plain_button(cx - 100, gui_h / 4 + 132, 200, ui_lang(reg, "gui.cancel"), true))
+    } else if name == "EditServerScreen" {
+        out.push(centred(17, gui_w, ui_lang(reg, "addServer.title")))
+        out.push(grey_label(cx - 99, 53, ui_lang(reg, "addServer.enterName")))
+        out.push(edit_box(cx - 100, 66, ui_lang(reg, "selectServer.defaultName"), true))
+        out.push(grey_label(cx - 99, 94, ui_lang(reg, "addServer.enterIp")))
+        out.push(edit_box(cx - 100, 106, "", false))
+        out.push(plain_button(cx - 100, gui_h / 4 + 72, 200, "${ui_lang(reg, "addServer.resourcePack")}: ${ui_lang(reg, "addServer.resourcePack.prompt")}", true))
+        out.push(plain_button(cx - 100, gui_h / 4 + 114, 200, ui_lang(reg, "addServer.add"), false))
+        out.push(plain_button(cx - 100, gui_h / 4 + 138, 200, ui_lang(reg, "gui.cancel"), true))
+    } else if name == "JoinMultiplayerScreen" {
+        // Nothing saved yet: the list holds only the search for games on the local network.
+        out.push(centred(20, gui_w, ui_lang(reg, "multiplayer.title")))
+        out.push(centred(36 + 32 / 2 - 9 / 2, gui_w, ui_lang(reg, "lanServer.scanning")))
+        out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 36 + 32 / 2 - 9 / 2 + 9, w: gui_w, h: 9, text: "O o o", active: false })
+        let top = gui_h - 54
+        out.push(plain_button(cx - 154, top, 100, ui_lang(reg, "selectServer.select"), false))
+        out.push(plain_button(cx - 50, top, 100, ui_lang(reg, "selectServer.direct"), true))
+        out.push(plain_button(cx + 54, top, 100, ui_lang(reg, "selectServer.add"), true))
+        out.push(plain_button(cx - 154, top + 24, 74, ui_lang(reg, "selectServer.edit"), false))
+        out.push(plain_button(cx - 76, top + 24, 74, ui_lang(reg, "selectServer.delete"), false))
+        out.push(plain_button(cx + 2, top + 24, 74, ui_lang(reg, "selectServer.refresh"), true))
+        out.push(plain_button(cx + 80, top + 24, 74, ui_lang(reg, "gui.back"), true))
+    } else if name == "SelectWorldScreen" {
+        out.push(centred(8, gui_w, ui_lang(reg, "selectWorld.title")))
+        out.push(edit_box(cx - 100, 22, "", true))
+        out.push(plain_button(cx - 154, gui_h - 52, 150, ui_lang(reg, "selectWorld.select"), false))
+        out.push(plain_button(cx + 4, gui_h - 52, 150, ui_lang(reg, "selectWorld.create"), true))
+        out.push(plain_button(cx - 154, gui_h - 28, 72, ui_lang(reg, "selectWorld.edit"), false))
+        out.push(plain_button(cx - 76, gui_h - 28, 72, ui_lang(reg, "selectWorld.delete"), false))
+        out.push(plain_button(cx + 4, gui_h - 28, 72, ui_lang(reg, "selectWorld.recreate"), false))
+        out.push(plain_button(cx + 82, gui_h - 28, 72, ui_lang(reg, "gui.back"), true))
+    } else {
+        return .None
+    }
+    .Some(out)
+}

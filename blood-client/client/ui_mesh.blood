@@ -53,6 +53,11 @@ pub fn hud_state_from_play(conn: McClientConn, world: VoxelWorld, width: u32, he
         xp_level: conn.xp_level,
         vehicle_hearts: mount_hearts, vehicle_health: mount_hp, jump_bar: mount_jumps,
         chat_lines: conn.chat_messages.clone(),
+        chat_ages: conn.combat.chat_ages.clone(),
+        players: tab_entries(conn.player_names_by_uuid, conn.player_status_by_uuid),
+        tab_header: conn.tab_header.clone(), tab_footer: conn.tab_footer.clone(),
+        title: conn.combat.title.clone(), subtitle: conn.combat.subtitle.clone(), title_alpha: conn.combat.title_alpha(),
+        action_bar: conn.combat.action_bar.clone(), action_bar_alpha: conn.combat.action_bar_alpha(),
         slot_tool_tiles: [],
         container: conn.container.clone_snapshot(),
         boss_bar: conn.boss_bar.clone_snapshot(),
@@ -83,17 +88,51 @@ priv fn ui_is_container_screen(name: str) -> bool {
         || name == "SmokerScreen" || name == "CartographyTableScreen" || name == "StonecutterScreen"
 }
 
+/// Runs the clicks and wheel turns of `acts` on the menus, from `screen`. `.None` once one does
+/// something this function cannot show yet (a setting changing, a key, typing, leaving the menus).
+priv fn ui_menu_after(screen: str, words: [str], acts: [UiAct], in_world: bool, reg: BakedRegistry) -> Option<(str, i32)> {
+    let (gui_w, gui_h) = ((UI_WIDTH / 2u32).to_i32(), (UI_HEIGHT / 2u32).to_i32())
+    let name = screen.clone()
+    let scroll: i32 = 0
+    for i in 0u64..acts.len() {
+        let act = acts[i]
+        let .Some(widgets) = menu_widgets(name, words, gui_w, gui_h, scroll, reg) else { return .None }
+        if act.kind == 1u8 {
+            // Half a 25-pixel row a notch.
+            scroll -= act.by * 25 / 2
+            if scroll < 0 { scroll = 0 }
+        } else if act.kind == 0u8 {
+            let (action, opens) = menu_click(widgets.view_of(), act.x, act.y)
+            if action == ACTION_OPEN { name = opens; scroll = 0 }
+            else if action == ACTION_DONE { name = menu_parent(name, in_world); scroll = 0 }
+            else { return .None }
+        } else {
+            return .None
+        }
+    }
+    .Some((name, scroll))
+}
+
 /// The quads for `q` on a 1280 x 720 window at GUI scale 2, or `.None` for a screen this client does
 /// not have yet.
 pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
-    // No screen takes clicks or keys through this function yet.
-    if q.acts.len() > 0u64 { return .None }
     let (gui_w, gui_h) = ((UI_WIDTH / 2u32).to_i32(), (UI_HEIGHT / 2u32).to_i32())
     if q.packets.len() == 0u64 {
-        let .Some(widgets) = menu_widgets(q.screen, gui_w, gui_h, reg) else { return .None }
+        let .Some((name, scroll)) = ui_menu_after(q.screen, q.words.view_of(), q.acts.view_of(), false, reg) else { return .None }
+        let .Some(widgets) = menu_widgets(name, q.words.view_of(), gui_w, gui_h, scroll, reg) else { return .None }
         let mesh = HudMesh { vertices: [], indices: [] }
-        draw_menu(mut mesh, q.screen, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, false, reg)
+        draw_menu(mut mesh, name, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, false, reg)
         return .Some(mesh)
+    }
+    // In a world only the menus take clicks yet.
+    let menu: str = ""
+    let scroll: i32 = 0
+    if q.screen == "PauseScreen" || q.screen == "OptionsScreen" || !options_title_key(q.screen).is_empty() {
+        let .Some((name, at)) = ui_menu_after(q.screen, q.words.view_of(), q.acts.view_of(), true, reg) else { return .None }
+        menu = name
+        scroll = at
+    } else if q.acts.len() > 0u64 {
+        return .None
     }
 
     let conn = McClientConn.offline()
@@ -104,9 +143,17 @@ pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
             conn.apply_play_packet(mut world, id, packet[at..packet.len()])
         }
     }
-    let mesh = ui_mesh_of_play(q, mut conn, world, reg)
+    for _ in 0i32..q.ticks { conn.combat.tick_titles(); conn.combat.tick_chat(conn.chat_messages.view_of()) }
+    let drawn = ui_mesh_of_play(q, mut conn, world, reg)
     conn.discard()
-    mesh
+    let .Some(under) = drawn else { return .None }
+    let mesh = under
+    if !menu.is_empty() {
+        if menu_widgets(menu, q.words.view_of(), gui_w, gui_h, scroll, reg) is .Some(widgets) {
+            draw_menu(mut mesh, menu, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, true, reg)
+        }
+    }
+    .Some(mesh)
 }
 
 priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld, reg: BakedRegistry) -> Option<HudMesh> {
@@ -118,7 +165,7 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
         if !conn.container.is_open() { return .None }
     } else if q.screen == "DeathScreen" {
         if !dead { return .None }
-    } else if !q.screen.is_empty() && !chat_open && q.screen != "PauseScreen" && q.screen != "OptionsScreen" {
+    } else if !q.screen.is_empty() && !chat_open && q.screen != "PauseScreen" && q.screen != "OptionsScreen" && options_title_key(q.screen).is_empty() {
         return .None
     }
 
@@ -152,10 +199,5 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
 
     let scoping = conn.self_using_item && conn.container.hotbar_item(selected).item_id == 933
     let glow = HudMesh { vertices: [], indices: [] }
-    let mesh = build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette_strength_at(world, eye), reg, glow, water)
-    let (gui_w, gui_h) = ((UI_WIDTH / 2u32).to_i32(), (UI_HEIGHT / 2u32).to_i32())
-    if menu_widgets(q.screen, gui_w, gui_h, reg) is .Some(widgets) {
-        draw_menu(mut mesh, q.screen, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, true, reg)
-    }
-    .Some(mesh)
+    .Some(build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette_strength_at(world, eye), reg, glow, water))
 }

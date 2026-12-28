@@ -45,6 +45,7 @@ pub const S2C_SET_EXPERIENCE: i32 = 0x5c
 pub const S2C_SET_HEALTH: i32 = 0x5d
 pub const S2C_SET_TIME: i32 = 0x64
 pub const S2C_SYSTEM_CHAT: i32 = 0x6c
+pub const S2C_TAB_LIST: i32 = 0x6d
 pub const S2C_TELEPORT_ENTITY: i32 = 0x70
 pub const S2C_UPDATE_ATTRIBUTES: i32 = 0x75
 
@@ -208,6 +209,9 @@ pub linear struct McClientConn {
     pub combat: CombatSyncState = CombatSyncState.new()
     pub connect_ns: u64
     pub started_ns: u64
+    pub player_status_by_uuid: Map<str, PlayerStatus> = Map.new()
+    pub tab_header: str = ""
+    pub tab_footer: str = ""
     pub last_error: Option<NetError>
 }
 
@@ -1677,6 +1681,34 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `Wolf.DATA_COLLAR_COLOR` (20) and `Cat.DATA_COLLAR_COLOR` (22).
+        if (etype == ENTITY_TYPE_WOLF && idx == 20u8 || etype == ENTITY_TYPE_CAT && idx == 22u8) && ser == 1 {
+            let .Ok((dye, p2)) = try mc_read_varint(payload, p1) else { break }
+            let .Some(pet) = world.entities.lookup(eid) else { break }
+            pet.collar = (dye & 15).to_u8()
+            world.upsert_entity(pet)
+            applied = true
+            cur = p2
+            continue
+        }
+        // `Pig.DATA_SADDLE_ID` (17).
+        if etype == ENTITY_TYPE_PIG && idx == 17u8 && ser == 8 && p1 < payload.len() {
+            let .Some(pig) = world.entities.lookup(eid) else { break }
+            pig.mob_flags = payload[p1] & 0x01u8
+            world.upsert_entity(pig)
+            applied = true
+            cur = p1 + 1u64
+            continue
+        }
+        // `Blaze.DATA_FLAGS_ID` (16): a charged blaze is on fire.
+        if etype == ENTITY_TYPE_BLAZE && idx == 16u8 && ser == 0 && p1 < payload.len() {
+            let .Some(blaze) = world.entities.lookup(eid) else { break }
+            blaze.mob_flags = payload[p1] & 0x01u8
+            world.upsert_entity(blaze)
+            applied = true
+            cur = p1 + 1u64
+            continue
+        }
         // `VehicleEntity.DATA_ID_HURT`, `HURTDIR` and `DAMAGE`.
         if rocks(etype) && ((idx == 8u8 || idx == 9u8) && ser == 1 || idx == 10u8 && ser == 3) {
             let .Some(cart) = world.entities.lookup(eid) else { break }
@@ -1737,6 +1769,13 @@ pub fn apply_set_entity_data_packet(
             }
             break
         }
+        // `ThrownTrident.ID_FOIL`.
+        if etype == ENTITY_TYPE_TRIDENT && idx == 11u8 && ser == 8 && p1 < payload.len() {
+            let .Ok((on, p2)) = try mc_read_varint(payload, p1) else { break }
+            world.set_entity_foil(eid, if on != 0 { 1u8 << FOIL_OWN } else { 0u8 })
+            cur = p2
+            continue
+        }
         // `FireworkRocketEntity`: what it is attached to (9, an optional id) and whether it was shot at an angle (10).
         if etype == ENTITY_TYPE_FIREWORK_ROCKET && ((idx == 9u8 && ser == 20) || (idx == 10u8 && ser == 8)) && p1 < payload.len() {
             let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
@@ -1753,6 +1792,7 @@ pub fn apply_set_entity_data_packet(
             let .Ok((cnt, p2)) = try mc_read_varint(payload, p1) else { break }
             if cnt > 0 {
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
+                world.set_entity_foil(eid, stack_foils(payload, p1))
                 let st: u16 = if item_id > 0 && item_id < 25_536 { (40_000 + item_id).to_u16() } else { STATE_AIR }
                 world.set_entity_variant(eid, shown_item_count(cnt))
                 world.set_entity_item_state(eid, st)
@@ -1767,6 +1807,7 @@ pub fn apply_set_entity_data_packet(
             if cnt > 0 {
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
                 if item_id > 0 && item_id <= 65_535 {
+                    world.set_entity_foil(eid, stack_foils(payload, p1))
                     world.set_entity_item_state(eid, item_id.to_u16())
                     return true
                 }
@@ -2675,6 +2716,18 @@ pub fn apply_player_info_update_packet(
     player_entity_by_uuid: Map<str, i32>,
     mut world: VoxelWorld,
 ) -> u64 fails { NetError } {
+    let statuses: Map<str, PlayerStatus> = Map.new()
+    apply_player_listing_packet(payload, mut player_names_by_uuid, player_entity_by_uuid, mut world, mut statuses)?
+}
+
+/// `apply_player_info_update_packet`, also keeping what the player list shows of each player.
+pub fn apply_player_listing_packet(
+    payload: [u8],
+    mut player_names_by_uuid: Map<str, str>,
+    player_entity_by_uuid: Map<str, i32>,
+    mut world: VoxelWorld,
+    mut player_status_by_uuid: Map<str, PlayerStatus>,
+) -> u64 fails { NetError } {
     let (actions, p1) = mc_read_u8(payload, 0u64)?
     let (cnt, cur) = mc_read_varint(payload, p1)?
     if cnt < 0 || cnt > 1024 { fail .InvalidLength }
@@ -2721,18 +2774,23 @@ pub fn apply_player_info_update_packet(
                 cur = k2 + ks_len.to_u64()
             }
         }
+        let status = match player_status_by_uuid.lookup(uuid_hex) { .Some(known) => known, .None => PlayerStatus { game_mode: 0, ping: 0, listed: (actions & 0x08u8) == 0u8 } }
         if (actions & 0x04u8) != 0u8 {
-            let (_gm, n1) = mc_read_varint(payload, cur)?
+            let (mode, n1) = mc_read_varint(payload, cur)?
+            status.game_mode = mode
             cur = n1
         }
         if (actions & 0x08u8) != 0u8 {
-            let (_listed, n1) = mc_read_u8(payload, cur)?
+            let (listed, n1) = mc_read_u8(payload, cur)?
+            status.listed = listed != 0u8
             cur = n1
         }
         if (actions & 0x10u8) != 0u8 {
-            let (_ping, n1) = mc_read_varint(payload, cur)?
+            let (ping, n1) = mc_read_varint(payload, cur)?
+            status.ping = ping
             cur = n1
         }
+        player_status_by_uuid.insert(uuid_hex.clone(), status)
         if (actions & 0x20u8) != 0u8 {
             let (has_dn, n1) = mc_read_u8(payload, cur)?
             cur = n1
@@ -2817,6 +2875,7 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (qpitch, p7) = mc_read_u8(payload, p6)?
         let (qyaw, p8) = mc_read_u8(payload, p7)?
         let (qhead, _p9) = mc_read_u8(payload, p8)?
+        if etype == ENTITY_TYPE_FISHING_BOBBER && (try mc_read_varint(payload, p8 + 1u64)) is .Ok((owner, _)) && owner == self_entity_id { world.own_bobber = eid }
         if eid != self_entity_id {
             // `DefaultPlayerSkin.get`: `floorMod(UUID.hashCode(), 18)`.
             let (hi, _) = mc_read_u64_be(payload, p1)?
@@ -3546,6 +3605,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if raw.len() >= 4u64 {
             let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
             conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim; world.biome_zoom_seed = seed
+            if (try login_spawn_info(raw)) is .Ok(at) && (try read_last_death(raw, at)) is .Ok(death) { world.needles.death = death }
             if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
         }
     } else if packet_id == S2C_RESPAWN {
@@ -3561,6 +3621,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             conn.boss_bar.extra_bars.clear()
             world.reset_for_dimension(new_dim)
             world.biome_zoom_seed = seed
+            world.needles.spawn = (8i32, 64i32, 8i32)
+            if (try read_last_death(raw, 0u64)) is .Ok(death) { world.needles.death = death }
         }
     } else if packet_id == S2C_BOSS_EVENT {
         let _ = apply_boss_event_packet(raw, mut conn.boss_bar)
@@ -3640,17 +3702,10 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if (try decode_disguised_chat_packet(raw)) is .Ok(txt) {
             push_chat_message(mut conn.chat_messages, txt)
         }
-    } else if packet_id == S2C_SET_TITLE_TEXT {
-        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _)) {
-            if !txt.is_empty() { push_chat_message(mut conn.chat_messages, "[Title] ${txt}") }
-        }
-    } else if packet_id == S2C_SET_SUBTITLE_TEXT {
-        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _)) {
-            if !txt.is_empty() { push_chat_message(mut conn.chat_messages, "[Subtitle] ${txt}") }
-        }
-    } else if packet_id == S2C_SET_ACTION_BAR_TEXT {
-        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _)) {
-            if !txt.is_empty() { push_chat_message(mut conn.chat_messages, "[Action] ${txt}") }
+    } else if packet_id == S2C_TAB_LIST {
+        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((header, at)) {
+            conn.tab_header = header
+            if (try extract_network_nbt_text(raw, at)) is .Ok((footer, _)) { conn.tab_footer = footer }
         }
     } else if packet_id == S2C_BLOCK_DESTRUCTION {
         if (try decode_block_destruction_packet(raw)) is .Ok((_beid, bx, by, bz, stage)) {
@@ -3717,6 +3772,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         mc_write_f64_be(mut mv, px); mc_write_f64_be(mut mv, py); mc_write_f64_be(mut mv, pz)
         mc_write_f32_be(mut mv, pyaw); mc_write_f32_be(mut mv, ppitch); mc_write_bool(mut mv, true)
         queue_packet(mut conn.tx, C2S_MOVE_PLAYER_POS_ROT, mv.view_of(), conn.threshold, mut conn.packets_out)
+    } else if packet_id == S2C_MAP_ITEM_DATA {
+        let _ = try world.maps.read(raw)
     } else if packet_id == S2C_LEVEL_PARTICLES {
         if world.particle_packets.len() < 4_096u64 {
             let body: Vec<u8> = Vec.with_capacity(raw.len())
@@ -3751,7 +3808,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let _ = world.unload_chunk(fcx, fcz)
     } else if apply_combat_play_packet(packet_id, raw, conn.entity_id, mut conn.view_distance, mut conn.combat, mut conn.chat_messages, mut world) {
     } else if packet_id == S2C_PLAYER_INFO_UPDATE {
-        let _ = try apply_player_info_update_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world)
+        let _ = try apply_player_listing_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world, mut conn.player_status_by_uuid)
     } else if packet_id == S2C_PLAYER_INFO_REMOVE {
         let _ = try apply_player_info_remove_packet(raw, mut conn.player_names_by_uuid, mut conn.player_entity_by_uuid)
     } else if packet_id == S2C_ADD_ENTITY || packet_id == S2C_MOVE_ENTITY_POS || packet_id == S2C_MOVE_ENTITY_POS_ROT || packet_id == S2C_MOVE_ENTITY_ROT || packet_id == S2C_TELEPORT_ENTITY || packet_id == S2C_ROTATE_HEAD || packet_id == S2C_REMOVE_ENTITIES {
@@ -4036,4 +4093,18 @@ pub fn join_mc_world_live(
         fail e
     }
     (world, summary)
+}
+
+/// The shimmer of the stack starting at `at`, as `RemoteEntity.foils` keeps it.
+priv fn stack_foils(payload: [u8], at: u64) -> u8 {
+    if (try mc_read_wire_slot_1211(payload, at)) is .Ok((item, _)) { stack_foil_bit(item, FOIL_OWN) } else { 0u8 }
+}
+
+priv fn VoxelWorld.set_entity_foil(mut world: VoxelWorld, entity_id: i32, foils: u8) {
+    if world.entities.lookup(entity_id) is .Some(ent) {
+        if ent.foils == foils { return }
+        let next = ent
+        next.foils = foils
+        world.upsert_entity(next)
+    }
 }
