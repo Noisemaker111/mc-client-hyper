@@ -34,21 +34,183 @@ priv fn joined_words(under: [u8], over: [u8]) -> Vec<u8> {
     out
 }
 
-/// `base` with `packs` over it, lowest first, as one zip. A pack that cannot be read is left out.
+/// What a pack's `pack.mcmeta` says about it.
+priv struct PackCard {
+    listed: bool = false
+    /// Folders of the pack laid over it for this version, in the order named.
+    overlays: Vec<str> = []
+    /// Files of the packs below that this one takes away: a pattern of name space and one of path.
+    blocks: Vec<(str, str)> = []
+}
+
+/// `PackType.CLIENT_RESOURCES`' format for 1.21.1.
+priv const PACK_FORMAT: f64 = 34.0f64
+
+priv fn pack_card(raw: [u8]) -> PackCard {
+    let card = PackCard {}
+    let _ = try read_card(raw, mut card)
+    card
+}
+
+/// @derived net/minecraft/server/packs/repository/Pack.readPackMetadata
+priv fn read_card(raw: [u8], mut card: PackCard) fails { std.json.Bad } {
+    let top = std.json.Cursor.new(raw)
+    while top.next_field()? is .Some(section) {
+        if section.key_eq("pack") {
+            let inner = section.value
+            let version = false
+            let said = false
+            while inner.next_field()? is .Some(field) {
+                if field.key_eq("pack_format") { let _ = field.value.as_f64()?; version = true }
+                else if field.key_eq("description") { said = true }
+            }
+            card.listed = version && said
+        } else if section.key_eq("overlays") {
+            let inner = section.value
+            while inner.next_field()? is .Some(field) {
+                if !field.key_eq("entries") { continue }
+                let entries = field.value
+                while entries.next_elem()? is .Some(entry) {
+                    let one = entry
+                    let (low, high, dir) = (0.0f64, -1.0f64, "")
+                    while one.next_field()? is .Some(part) {
+                        if part.key_eq("directory") { dir = part.value.as_str()? }
+                        else if part.key_eq("formats") { let range = format_range(part.value)
+                            low = range.0
+                            high = range.1
+                        }
+                    }
+                    if low <= PACK_FORMAT && PACK_FORMAT <= high && !dir.is_empty() { card.overlays.push(dir.clone()) }
+                }
+            }
+        } else if section.key_eq("filter") {
+            let inner = section.value
+            while inner.next_field()? is .Some(field) {
+                if !field.key_eq("block") { continue }
+                let entries = field.value
+                while entries.next_elem()? is .Some(entry) {
+                    let one = entry
+                    let (space, path) = ("", "")
+                    while one.next_field()? is .Some(part) {
+                        if part.key_eq("namespace") { space = part.value.as_str()? }
+                        else if part.key_eq("path") { path = part.value.as_str()? }
+                    }
+                    card.blocks.push((space.clone(), path.clone()))
+                }
+            }
+        }
+    }
+}
+
+/// `InclusiveRange`: one number, `[low, high]` or `{min_inclusive, max_inclusive}`.
+priv fn format_range(c: std.json.Cursor) -> (f64, f64) {
+    if (try c.as_f64()) is .Ok(one) { return (one, one) }
+    let (low, high) = (0.0f64, -1.0f64)
+    let list = c
+    let at = 0u32
+    while (try list.next_elem()) is .Ok(.Some(v)) {
+        if (try v.as_f64()) is .Ok(n) { if at == 0u32 { low = n } else { high = n } }
+        at += 1u32
+    }
+    if at > 0u32 { return (low, high) }
+    let named = c
+    while (try named.next_field()) is .Ok(.Some(f)) {
+        if (try f.value.as_f64()) is .Ok(n) {
+            if f.key_eq("min_inclusive") { low = n } else if f.key_eq("max_inclusive") { high = n }
+        }
+    }
+    (low, high)
+}
+
+/// Whether `pattern` matches somewhere in `text`, as far as filters are written: letters, `\x`, `.`,
+/// `x*`, `^` and `$`.
+priv fn pattern_found(pattern: str, text: str) -> bool {
+    if !pattern.is_empty() && pattern.byte(0u64) == 94u8 { return pattern_here(pattern, 1u64, text, 0u64) }
+    for from in 0u64..text.len() + 1u64 { if pattern_here(pattern, 0u64, text, from) { return true } }
+    false
+}
+
+priv fn pattern_here(pattern: str, p: u64, text: str, t: u64) -> bool {
+    let n = pattern.len()
+    if p == n { return true }
+    let first = pattern.byte(p)
+    if first == 36u8 && p + 1u64 == n { return t == text.len() }
+    let escaped = first == 92u8 && p + 1u64 < n
+    let want = if escaped { pattern.byte(p + 1u64) } else { first }
+    let any = !escaped && first == 46u8
+    let after = p + (if escaped { 2u64 } else { 1u64 })
+    if after < n && pattern.byte(after) == 42u8 {
+        let at = t
+        loop {
+            if pattern_here(pattern, after + 1u64, text, at) { return true }
+            if at >= text.len() || !(any || text.byte(at) == want) { return false }
+            at += 1u64
+        }
+    }
+    t < text.len() && (any || text.byte(t) == want) && pattern_here(pattern, after, text, t + 1u64)
+}
+
+/// `ResourceLocation.isValidPath`: a file named otherwise is left out.
+priv fn valid_path(path: str) -> bool {
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8) { return false }
+    }
+    true
+}
+
+/// Takes away what `blocks` names from the files below.
+/// @derived net/minecraft/server/packs/resources/FallbackResourceManager.pushFilterOnly
+priv fn take_away(mut whole: zip.Archive, blocks: [(str, str)]) {
+    if blocks.len() == 0u64 { return }
+    let gone: Vec<str> = []
+    for i in 0u64..whole.entries().len() {
+        let path = whole.entries()[i].path.clone()
+        let parts = path.split("/")
+        if parts.len() < 3u64 || parts[0u64] != "assets" { continue }
+        let rest = path[parts[0u64].len() + parts[1u64].len() + 2u64..path.len()].clone()
+        for b in 0u64..blocks.len() {
+            if pattern_found(blocks[b].0, parts[1u64].clone()) && pattern_found(blocks[b].1, rest) { gone.push(path.clone()); break }
+        }
+    }
+    for i in 0u64..gone.len() { let _ = whole.remove(gone[i]) }
+}
+
+/// `base` with `packs` over it, lowest first, as one zip. A pack vanilla would not list is left out.
 pub fn stacked_packs(base: [u8], packs: [Vec<u8>]) -> Option<Vec<u8>> {
     let opts = jar_zip_options()
     let .Ok(whole) = try zip.Archive.from_bytes_with(base, opts) else { return .None }
     for p in 0u64..packs.len() {
         let .Ok(pack) = try zip.Archive.from_bytes_with(packs[p].view_of(), opts) else { continue }
-        // Vanilla does not list a pack without one.
-        if (try pack.bytes("pack.mcmeta", opts)) is .Err(_) { continue }
-        let count = pack.entries().len()
-        for i in 0u64..count {
-            let path = pack.entries()[i].path.clone()
-            if !path.starts_with("assets/") || path.ends_with("/") { continue }
-            let .Ok(plain) = try pack.bytes_at(i, opts) else { continue }
+        let .Ok(said) = try pack.bytes("pack.mcmeta", opts) else { continue }
+        let card = pack_card(said.view_of())
+        if !card.listed { continue }
+        // Each file the pack has for this version: a later overlay's stands for an earlier one's.
+        let files: Map<str, u64> = Map.new()
+        let paths: Vec<str> = []
+        let roots: Vec<str> = [""]
+        for i in 0u64..card.overlays.len() { roots.push("${card.overlays[i]}/") }
+        for r in 0u64..roots.len() {
+            let under = "${roots[r]}assets/"
+            for i in 0u64..pack.entries().len() {
+                let path = pack.entries()[i].path.clone()
+                if !path.starts_with(under) || path.ends_with("/") { continue }
+                let real = path[roots[r].len()..path.len()].clone()
+                if !valid_path(real) { continue }
+                if files.lookup(real).is_none() { paths.push(real.clone()) }
+                files.insert(real.clone(), i)
+            }
+        }
+        take_away(mut whole, card.blocks.view_of())
+        for i in 0u64..paths.len() {
+            let path = paths[i].clone()
+            let .Some(at) = files.lookup(path) else { continue }
+            let .Ok(plain) = try pack.bytes_at(at, opts) else { continue }
             let text = plain
             if is_words(path) && (try whole.bytes(path, opts)) is .Ok(under) { text = joined_words(under.view_of(), text.view_of()) }
+            // How a picture moves or stretches counts only from its own pack or one above.
+            let card_of = "$path.mcmeta"
+            if path.ends_with(".png") && files.lookup(card_of).is_none() { let _ = whole.remove(card_of) }
             let _ = try whole.put(path, text.view_of(), .Stored)
         }
     }
@@ -102,7 +264,7 @@ priv fn read_words(raw: [u8], mut out: Vec<(str, str)>) fails { std.json.Bad } {
 /// The folders of `assets/minecraft` this client reads anything from.
 priv fn is_read(kind: str) -> bool {
     match kind {
-        "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "sounds" => true,
+        "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "sounds" | "texts" => true,
         "textures/block" | "textures/colormap" | "textures/entity" | "textures/environment" | "textures/font" | "textures/gui" => true,
         "textures/item" | "textures/map" | "textures/misc" | "textures/mob_effect" | "textures/models" | "textures/painting" | "textures/particle" => true,
         _ => false,
