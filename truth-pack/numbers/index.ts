@@ -67,7 +67,7 @@ export function addAnswerer(clientCopy: string) {
   const routes = NUMBER_FAMILIES.map((name) => `    if args[2u64] == "${name}" { return route_${name.replaceAll("-", "_")}(args, raw, mut q, mut out, reg, packer) }`);
   fs.writeFileSync(path.join(clientCopy, "client", "answer_dispatch.blood"), `namespace voxel_client
 
-fn answer_family(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+fn answer_family(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
 ${routes.join("\n")}
     7u8
 }
