@@ -1,0 +1,151 @@
+namespace voxel_client
+
+// How a living entity stands and moves: the angles `setupAnim` gives its parts, and the pose
+// `LivingEntityRenderer.render` draws it under.
+
+const RADIANS: f32 = 0.0174532925f32
+const PI: f32 = 3.14159265f32
+pub const ITEM_ID_BOW: u16 = 801u16
+pub const ENTITY_TYPE_GIANT: i32 = 46
+
+/// Per-frame animated rotations applied by `setupAnim` onto `PartDefinition` roles.
+@derive(Copy, Eq)
+pub struct MobAnimPose {
+    pub head_x: f32 = 0.0f32
+    pub head_y: f32 = 0.0f32
+    pub body_y: f32 = 0.0f32
+    pub r_arm_x: f32 = 0.0f32
+    pub r_arm_y: f32 = 0.0f32
+    pub r_arm_z: f32 = 0.0f32
+    pub l_arm_x: f32 = 0.0f32
+    pub l_arm_y: f32 = 0.0f32
+    pub l_arm_z: f32 = 0.0f32
+    /// How far a turned body carries the shoulders inwards and back, in model pixels.
+    pub arm_in: f32 = 0.0f32
+    pub arm_back: f32 = 0.0f32
+    pub r_leg_x: f32 = 0.0f32
+    pub l_leg_x: f32 = 0.0f32
+    pub rf_leg_x: f32 = 0.0f32
+    pub lf_leg_x: f32 = 0.0f32
+    /// The right leg's yaw and roll; the left's are its opposite.
+    pub leg_twist: f32 = 0.0f32
+    pub tail_x: f32 = 0.0f32
+    pub baby: bool = false
+}
+
+/// `Mth.wrapDegrees`.
+pub fn wrap_degrees(a: f32) -> f32 {
+    let r = a % 360.0f32
+    if r >= 180.0f32 { r - 360.0f32 } else if r < -180.0f32 { r + 360.0f32 } else { r }
+}
+
+/// The head where the entity looks, and `QuadrupedModel.setupAnim`'s diagonal gait.
+/// @derived net/minecraft/client/model/QuadrupedModel.setupAnim
+pub fn mob_anim(ent: RemoteEntity) -> MobAnimPose {
+    let at = (if ent.baby { ent.walk_phase * 3.0f32 } else { ent.walk_phase }) * 0.6662f32
+    let amount = if ent.dead { 0.0f32 } else if ent.walk_speed > 1.0f32 { 1.0f32 } else { ent.walk_speed }
+    let even = std.f32.cos(at) * 1.4f32 * amount
+    let odd = std.f32.cos(at + PI) * 1.4f32 * amount
+    MobAnimPose {
+        head_x: ent.pitch_deg * RADIANS,
+        head_y: wrap_degrees(ent.head_yaw_deg - ent.yaw_deg) * RADIANS,
+        r_arm_x: std.f32.cos(at + PI) * amount,
+        l_arm_x: std.f32.cos(at) * amount,
+        r_leg_x: even,
+        l_leg_x: odd,
+        rf_leg_x: odd,
+        lf_leg_x: even,
+        baby: ent.baby,
+    }
+}
+
+/// `HumanoidModel.setupAnim` of every two-armed mob, shared by its body and what it wears:
+/// walking, the arm pose, the swing, and the idle arm bob.
+/// @derived net/minecraft/client/model/HumanoidModel.setupAnim & AnimationUtils
+pub fn humanoid_anim(ent: RemoteEntity) -> MobAnimPose {
+    let et = ent.entity_type
+    let anim = mob_anim(ent)
+    // Armour stand limbs are posed by the model itself.
+    if et == ENTITY_TYPE_ARMOR_STAND { return MobAnimPose {} }
+    anim.leg_twist = 0.005f32
+    let aggressive = (ent.villager_prof & 0x04u8) != 0u8
+    let skeleton = et == ENTITY_TYPE_SKELETON || et == ENTITY_TYPE_STRAY || et == ENTITY_TYPE_BOGGED || et == ENTITY_TYPE_WITHER_SKELETON
+    let zombie = et == ENTITY_TYPE_ZOMBIE || et == ENTITY_TYPE_HUSK || et == ENTITY_TYPE_DROWNED || et == ENTITY_TYPE_ZOMBIE_VILLAGER
+        || et == ENTITY_TYPE_GIANT || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN
+    // `ArmPose.ITEM`.
+    if et == ENTITY_TYPE_PLAYER {
+        if ent.main_item != 0u16 { anim.r_arm_x = anim.r_arm_x * 0.5f32 - PI / 10.0f32 }
+        if ent.off_item != 0u16 { anim.l_arm_x = anim.l_arm_x * 0.5f32 - PI / 10.0f32 }
+    }
+    // `LivingEntity.getAttackAnim` after `updateSwingTime`.
+    let swung: f32 = if ent.swinging && ent.swing_tick > 0u8 { (ent.swing_tick.to_u32().to_f32() - 1.0f32) / 6.0f32 } else { 0.0f32 }
+    let attack = if swung < 1.0f32 { swung } else { 0.0f32 }
+    if attack > 0.0f32 {
+        // `setupAttackAnim`: the body turns into the blow and carries the shoulders.
+        let turn = std.f32.sin(std.f32.sqrt(attack) * PI * 2.0f32) * 0.2f32
+        anim.body_y = turn
+        anim.arm_in = 5.0f32 - std.f32.cos(turn) * 5.0f32
+        anim.arm_back = std.f32.sin(turn) * 5.0f32
+        anim.r_arm_y += turn
+        anim.l_arm_y += turn
+        anim.l_arm_x += turn
+        let left = 1.0f32 - attack
+        let ease = std.f32.sin((1.0f32 - left * left * left * left) * PI)
+        let lift = std.f32.sin(attack * PI) * -(anim.head_x - 0.7f32) * 0.75f32
+        anim.r_arm_x -= ease * 1.2f32 + lift
+        anim.r_arm_y += turn * 2.0f32
+        anim.r_arm_z += std.f32.sin(attack * PI) * -0.4f32
+    }
+    let f = std.f32.sin(attack * PI)
+    let g = std.f32.sin((1.0f32 - (1.0f32 - attack) * (1.0f32 - attack)) * PI)
+    if zombie {
+        // `animateZombieArms`.
+        let reach = -PI / (if aggressive { 1.5f32 } else { 2.25f32 }) + f * 1.2f32 - g * 0.4f32
+        anim.r_arm_x = reach; anim.l_arm_x = reach
+        anim.r_arm_y = -(0.1f32 - f * 0.6f32); anim.l_arm_y = 0.1f32 - f * 0.6f32
+        anim.r_arm_z = 0.0f32; anim.l_arm_z = 0.0f32
+    } else if skeleton && aggressive {
+        if ent.main_item == ITEM_ID_BOW {
+            // `ArmPose.BOW_AND_ARROW`.
+            anim.r_arm_x = -PI / 2.0f32 + anim.head_x; anim.l_arm_x = -PI / 2.0f32 + anim.head_x
+            anim.r_arm_y = -0.1f32 + anim.head_y; anim.l_arm_y = 0.5f32 + anim.head_y
+            anim.r_arm_z = 0.0f32; anim.l_arm_z = 0.0f32
+        } else {
+            let reach = -PI / 2.0f32 - f * 1.2f32 + g * 0.4f32
+            anim.r_arm_x = reach; anim.l_arm_x = reach
+            anim.r_arm_y = -(0.1f32 - f * 0.6f32); anim.l_arm_y = 0.1f32 - f * 0.6f32
+            anim.r_arm_z = 0.0f32; anim.l_arm_z = 0.0f32
+        }
+    } else if et == ENTITY_TYPE_PILLAGER && ent.main_item.to_u32().to_u64().to_i32() == ITEM_ID_CROSSBOW {
+        let (rx, ry, lx, ly) = crossbow_hold(anim.head_y, anim.head_x)
+        anim.r_arm_x = rx; anim.r_arm_y = ry; anim.r_arm_z = 0.0f32
+        anim.l_arm_x = lx; anim.l_arm_y = ly; anim.l_arm_z = 0.0f32
+    }
+    // `AnimationUtils.bobArms`, by the entity's own age.
+    let age = ent.age.to_f32() + 1.0f32
+    let roll = std.f32.cos(age * 0.09f32) * 0.05f32 + 0.05f32
+    let sway = std.f32.sin(age * 0.067f32) * 0.05f32
+    anim.r_arm_z += roll; anim.l_arm_z -= roll
+    anim.r_arm_x += sway; anim.l_arm_x -= sway
+    anim
+}
+
+/// `LivingEntityRenderer.setupRotations`: the body faces its yaw, and topples onto its side as it dies.
+/// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.setupRotations
+pub fn living_turn(ent: RemoteEntity, yaw_deg: f32) -> Pose4 {
+    let turned = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.rot_y((180.0f32 - yaw_deg) * RADIANS))
+    if ent.death_ticks > 0u8 {
+        let fall = std.f32.sqrt(ent.death_ticks.to_u32().to_f32() / 20.0f32 * 1.6f32)
+        turned = turned.mul(Pose4.rot_z((if fall > 1.0f32 { 1.0f32 } else { fall }) * PI / 2.0f32))
+    }
+    turned
+}
+
+/// `LivingEntityRenderer.render`: turned to the body's yaw, toppled by `setupRotations` while dying,
+/// flipped, scaled and dropped to the model's feet.
+/// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render & setupRotations
+pub fn living_root(ent: RemoteEntity, scale: f32) -> Pose4 {
+    let turned = living_turn(ent, ent.yaw_deg)
+    turned.mul(Pose4.scaling(-scale, -scale, scale)).mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+}
