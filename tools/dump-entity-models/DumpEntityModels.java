@@ -21,7 +21,7 @@ public final class DumpEntityModels {
         "tropical_fish_small#pattern", "tropical_fish_large#pattern",
         "allay", "enderman", "warden",
         "horse", "donkey", "skeleton_horse", "zombie_horse", "horse_armor",
-        "slime", "slime#outer", "parrot", "armor_stand", "axolotl", "bogged", "pufferfish_small", "pufferfish_medium", "pufferfish_big", "player", "player_slim", "frog", "bat", "sniffer", "creeper", "creeper#armor", "wind_charge", "breeze", "breeze_wind",
+        "slime", "slime#outer", "parrot", "armor_stand", "axolotl", "bogged", "pufferfish_small", "pufferfish_medium", "pufferfish_big", "player", "player_slim", "frog", "bat", "sniffer", "creeper", "creeper#armor", "ravager", "camel", "armadillo", "wind_charge", "breeze", "breeze_wind",
         "zombie#inner_armor", "zombie#outer_armor", "husk#inner_armor", "husk#outer_armor", "drowned#inner_armor", "drowned#outer_armor", "zombie_villager#inner_armor", "zombie_villager#outer_armor", "giant#inner_armor", "giant#outer_armor", "piglin#inner_armor", "piglin#outer_armor", "piglin_brute#inner_armor", "piglin_brute#outer_armor", "zombified_piglin#inner_armor", "zombified_piglin#outer_armor", "skeleton#inner_armor", "skeleton#outer_armor", "stray#inner_armor", "stray#outer_armor", "wither_skeleton#inner_armor", "wither_skeleton#outer_armor", "armor_stand#inner_armor", "armor_stand#outer_armor", "player#inner_armor", "player#outer_armor", "player_slim#inner_armor", "player_slim#outer_armor",
         "cow", "mooshroom", "pig", "sheep", "sheep#fur", "chicken", "polar_bear", "panda", "spider", "cave_spider", "iron_golem", "snow_golem",
     };
@@ -30,7 +30,7 @@ public final class DumpEntityModels {
     static final String[] ANIMATIONS = { "Frog.FROG_WALK", "Frog.FROG_SWIM", "Frog.FROG_IDLE_WATER",
         "Frog.FROG_JUMP", "Frog.FROG_CROAK", "Frog.FROG_TONGUE",
         "Sniffer.SNIFFER_SNIFF_SEARCH", "Sniffer.SNIFFER_DIG", "Sniffer.SNIFFER_LONGSNIFF", "Sniffer.SNIFFER_STAND_UP", "Sniffer.SNIFFER_HAPPY", "Sniffer.SNIFFER_SNIFFSNIFF",
-        "Breeze.SHOOT", "Breeze.SLIDE", "Breeze.SLIDE_BACK", "Breeze.JUMP", "Bat.BAT_FLYING", "Bat.BAT_RESTING", "Sniffer.SNIFFER_WALK", "Sniffer.BABY_TRANSFORM" };
+        "Breeze.SHOOT", "Breeze.SLIDE", "Breeze.SLIDE_BACK", "Breeze.JUMP", "Camel.CAMEL_WALK", "Camel.CAMEL_SIT", "Camel.CAMEL_SIT_POSE", "Camel.CAMEL_STANDUP", "Camel.CAMEL_DASH", "Armadillo.ARMADILLO_WALK", "Armadillo.ARMADILLO_ROLL_OUT", "Armadillo.ARMADILLO_ROLL_UP", "Bat.BAT_FLYING", "Bat.BAT_RESTING", "Sniffer.SNIFFER_WALK", "Sniffer.BABY_TRANSFORM" };
 
     static Object get(Object of, String name) throws Exception {
         Field f = of.getClass().getDeclaredField(name);
