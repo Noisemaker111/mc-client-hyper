@@ -2085,3 +2085,34 @@ test "a spawner's mob turns only near the player and ever faster, and keeps its 
     let .Some(again) = world.block_entities.lookup(at) else { assert false; return }
     assert again.spin == near.spin && again.delay == 2i64
 }
+
+test "a compass swings to where it points, a clock shows the hour, a cast rod shows its line" {
+    let n = Needles {}
+    let who = Holder { id: 1, x: 8.5, y: 65.0, z: 28.5, yaw_deg: 180.0f32, dimension: DIM_OVERWORLD, fishing: true }
+    let compass = ContainerSlotItem { item_id: ITEM_ID_COMPASS, count: 1 }
+    // Facing north with the spawn dead ahead, twenty blocks north: the needle settles pointing up, at 0 or a whole turn.
+    for _ in 0u32..200u32 { n.tick(who, 6_000i64, (0.25, 0.5, 0.0)) }
+    let ahead = n.turn(compass, who, 5)
+    assert ahead < 0.001f32 || ahead > 0.999f32
+    // Turned east, the spawn is on the left.
+    let east = who
+    east.yaw_deg = -90.0f32
+    for _ in 0u32..200u32 { n.tick(east, 6_000i64, (0.25, 0.5, 0.0)) }
+    assert std.f32.abs(n.turn(compass, east, 5) - 0.75f32) < 0.001f32
+    assert n.turn(ContainerSlotItem { item_id: ITEM_ID_CLOCK, count: 1 }, east, 0) < 0.001f32 || n.hour.turn > 0.999
+    assert n.turn(ContainerSlotItem { item_id: ITEM_ID_FISHING_ROD, count: 1 }, east, 0) == 1.0f32
+    // One whose lodestone is gone, or is in another world, points nowhere: two slots differ.
+    let lost = ContainerSlotItem { item_id: ITEM_ID_COMPASS, count: 1, lode: LODE_LOST }
+    assert n.turn(lost, east, 4) != n.turn(lost, east, 5)
+    lost.lode = LODE_IN + DIM_NETHER
+    assert n.turn(lost, east, 4) != n.turn(lost, east, 5)
+    let died = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_varint(mut died, 0)
+    mc_write_string(mut died, "minecraft:overworld")
+    mc_write_i64_be(mut died, 7i64)
+    for b in [0u8, 255u8, 0u8, 0u8, 1u8] { died.push_byte(b) }
+    mc_write_string(mut died, "minecraft:the_nether")
+    mc_write_i64_be(mut died, (12i64 << 38i64) | (5i64 << 12i64) | 70i64)
+    let .Ok(.Some(at)) = try read_last_death(died.view_of(), 0u64) else { assert false; return }
+    assert at.0 == DIM_NETHER && at.1 == 12 && at.2 == 70 && at.3 == 5
+}
