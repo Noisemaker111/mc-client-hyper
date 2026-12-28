@@ -183,6 +183,10 @@ final class AskSky {
             for (int s = 0; s < 16; s++) for (int b = 0; b < 16; b++) { int c = pixels.getPixelRGBA(b, s); o.writeByte(c); o.writeByte(c >> 8); o.writeByte(c >> 16); }
         }
         Path to = Path.of(args[0]);
+        // The last moment's boss and effects are over.
+        for (String f : new String[] { "darkenWorldAmount", "darkenWorldAmountO" }) Vanilla.set(renderer, GameRenderer.class, f, 0f);
+        me.getActiveEffectsMap().clear();
+        Vanilla.set(me, Entity.class, "fluidOnEyes", Set.of());
         Weather.ask(to, stages[0], biomes, light, pixels);
         AskEntities.write(to.resolve("sky.asked.gz"), asked); AskEntities.write(to.resolve("sky.said.gz"), said);
         System.out.println("sky moments " + moments.size() + ", raw " + said.size());
