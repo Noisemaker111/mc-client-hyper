@@ -110,12 +110,19 @@ pub struct MultipartWhenClause {
     pub down: str
 }
 
-/// One Mojang `multipart` entry (`when` OR-list + baked `apply` element slice).
+/// One model an `apply` may draw, picked by weight.
+@derive(Copy)
+pub struct MultipartChoice {
+    pub elem_start: u32
+    pub elem_count: u32
+    pub weight: i32
+}
+
+/// One Mojang `multipart` entry (`when` OR-list + the baked models `apply` picks between).
 pub struct MultipartPart {
     pub has_when: bool
     pub when_or: Vec<MultipartWhenClause>
-    pub elem_start: u32
-    pub elem_count: u32
+    pub choices: Vec<MultipartChoice>
 }
 
 /// Complete parsed Mojang `multipart` model (shared across all 32 or 324 state IDs of a block).
@@ -569,7 +576,12 @@ pub struct BlockstatePick {
 priv struct RawMultipartEntry {
     has_when: bool
     when_or: Vec<MultipartWhenClause>
-    apply: BlockstatePick
+    apply: Vec<WeightedPick>
+}
+
+priv struct WeightedPick {
+    pick: BlockstatePick
+    weight: i32
 }
 
 priv fn strip_mc_namespace(s: str) -> str {
@@ -825,6 +837,34 @@ priv fn parse_variant_model_obj(c: std.json.Cursor) -> Option<BlockstatePick> {
     .None
 }
 
+/// Every model of an `apply`, a single object or a weighted list.
+priv fn parse_weighted_picks(c: std.json.Cursor) -> Vec<WeightedPick> {
+    let out: Vec<WeightedPick> = []
+    let .Ok(kind) = try c.kind() else { return out }
+    if kind != std.json.Kind.Array {
+        if parse_variant_model_fields(c) is .Some(pick) { out.push(WeightedPick { pick, weight: 1 }) }
+        return out
+    }
+    let arr = c
+    loop {
+        let ne = try arr.next_elem()
+        let .Ok(eopt) = ne else { break }
+        let .Some(item) = eopt else { break }
+        let weight: i32 = 1
+        let fields = item
+        loop {
+            let nf = try fields.next_field()
+            let .Ok(opt) = nf else { break }
+            let .Some(fld) = opt else { break }
+            if fld.key_eq("weight") {
+                weight = try { fld.value.as_i64()?.to_i32() } catch { std.json.Bad { .. } => 1 }
+            }
+        }
+        if parse_variant_model_fields(item) is .Some(pick) { out.push(WeightedPick { pick, weight }) }
+    }
+    out
+}
+
 priv fn parse_json_prop_value(c: std.json.Cursor) -> str {
     if (try c.as_str()) is .Ok(s) { return s }
     if (try c.as_bool()) is .Ok(b) { return bool_prop_str(b) }
@@ -924,7 +964,7 @@ priv fn parse_blockstate_multipart_entries(raw: [u8]) -> Vec<RawMultipartEntry> 
                 let .Some(part_c) = mopt else { break }
                 let has_when = false
                 let when_or: Vec<MultipartWhenClause> = []
-                let apply_opt: Option<BlockstatePick> = .None
+                let apply: Vec<WeightedPick> = []
                 let pcur = part_c
                 loop {
                     let pnf = try pcur.next_field()
@@ -934,10 +974,10 @@ priv fn parse_blockstate_multipart_entries(raw: [u8]) -> Vec<RawMultipartEntry> 
                         has_when = true
                         when_or = parse_when_block(pf.value)
                     } else if pf.key_eq("apply") {
-                        apply_opt = parse_variant_model_obj(pf.value)
+                        apply = parse_weighted_picks(pf.value)
                     }
                 }
-                if apply_opt is .Some(apply) {
+                if apply.len() > 0u64 {
                     out.push(RawMultipartEntry { has_when, when_or, apply })
                 }
             }
@@ -1180,6 +1220,8 @@ priv fn vanilla_block_render_pass(block_name: str, shape_kind: u8, has_cutout_al
     if block_name == "air" || block_name == "cave_air" || block_name == "void_air" {
         return PASS_AIR
     }
+    // `ItemBlockRenderTypes` leaves these in the solid layer though their textures have holes or blend.
+    if block_name == "water_cauldron" || block_name == "respawn_anchor" { return PASS_OPAQUE }
     if block_name == "water"
         || block_name == "bubble_column"
         || block_name == "ice"
@@ -1228,6 +1270,7 @@ priv fn vanilla_block_render_pass(block_name: str, shape_kind: u8, has_cutout_al
         || block_name == "cactus"
         || block_name == "azalea"
         || block_name == "flowering_azalea"
+        || block_name == "frogspawn"
     {
         return PASS_CUTOUT
     }
@@ -1857,25 +1900,27 @@ priv fn bake_multipart_block(
     let icon_tile: u32 = 0u32
 
     for ei in 0u64..entries.len() {
-        let entry = entries[ei]
-        let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
-            archive, opts, mut scratch, mut raw_buf, mut model_cache, entry.apply.model_ref,
-        ) else { continue }
-        if raw_elems.len() == 0u64 { continue }
+        let has_when = entries[ei].has_when
+        let when_or = entries[ei].when_or.clone()
+        let choices: Vec<MultipartChoice> = []
+        for ci in 0u64..entries[ei].apply.len() {
+            let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
+                archive, opts, mut scratch, mut raw_buf, mut model_cache, entries[ei].apply[ci].pick.model_ref,
+            ) else { continue }
+            if raw_elems.len() == 0u64 { continue }
 
-        let (es, ec, it, hc, ht) = append_baked_elements(
-            archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y, entry.apply.uvlock, use_ao,
-        )
-        if hc { any_cut = true }
-        if ht { any_trans = true }
-        if icon_tile == 0u32 && it != 0u32 { icon_tile = it }
-        parts.push(MultipartPart {
-            has_when: entry.has_when,
-            when_or: entry.when_or,
-            elem_start: es,
-            elem_count: ec,
-        })
+            let (es, ec, it, hc, ht) = append_baked_elements(
+                archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
+                tex_map, raw_elems.view_of(), block_tint, entries[ei].apply[ci].pick.rot_x, entries[ei].apply[ci].pick.rot_y, entries[ei].apply[ci].pick.uvlock, use_ao,
+            )
+            if hc { any_cut = true }
+            if ht { any_trans = true }
+            if icon_tile == 0u32 && it != 0u32 { icon_tile = it }
+            choices.push(MultipartChoice { elem_start: es, elem_count: ec, weight: entries[ei].apply[ci].weight })
+        }
+        if choices.len() > 0u64 {
+            parts.push(MultipartPart { has_when, when_or, choices })
+        }
     }
 
     if parts.len() == 0u64 {
@@ -4388,12 +4433,12 @@ pub fn build_vanilla_registry_with_packer(
                 }
             }
         }
-        if bname == "respawn_anchor" || bname == "chorus_flower" {
+        if bname == "respawn_anchor" || bname == "chorus_flower" || bname == "frosted_ice" {
             let bs_path = "assets/minecraft/blockstates/${bname}.json"
             raw_buf.clear()
             if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
                 let vmap = parse_blockstate_all_variants(raw_buf.view_of())
-                let max_n: u64 = if bname == "respawn_anchor" { 5u64 } else { 6u64 }
+                let max_n: u64 = if bname == "respawn_anchor" { 5u64 } else if bname == "frosted_ice" { 4u64 } else { 6u64 }
                 let prop = if bname == "respawn_anchor" { "charges" } else { "age" }
                 let any_ok = false
                 let def_mid: u16 = 0u16

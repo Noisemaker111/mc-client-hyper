@@ -161,16 +161,38 @@ priv fn vanilla_weighted_variant_index(wx: i32, wy: i32, wz: i32, total_weight: 
     let z_term: i64 = wz.to_i64().wrapping_mul(116_129_781i64)
     let h0: i64 = x_term ^ z_term ^ wy.to_i64()
     let h1: i64 = h0.wrapping_mul(h0).wrapping_mul(42_317_861i64).wrapping_add(h0.wrapping_mul(11i64))
-    let seed_in: u64 = (h1 >> 16i64).to_u64()
+    weighted_from_seed((h1 >> 16i64).to_u64(), total_weight).to_u8()
+}
+
+/// The first `nextLong` of a random seeded with a block's position, which `MultiPartBakedModel`
+/// hands to every part as its own seed.
+/// @derived net/minecraft/client/resources/model/MultiPartBakedModel.getQuads
+priv fn multipart_seed(wx: i32, wy: i32, wz: i32) -> u64 {
+    let x_term: i64 = (wx.wrapping_mul(3_129_871)).to_i64()
+    let z_term: i64 = wz.to_i64().wrapping_mul(116_129_781i64)
+    let h0: i64 = x_term ^ z_term ^ wy.to_i64()
+    let h1: i64 = h0.wrapping_mul(h0).wrapping_mul(42_317_861i64).wrapping_add(h0.wrapping_mul(11i64))
+    let mask48: u64 = 281_474_976_710_655u64
+    let mult: u64 = 25_214_903_917u64
+    let s0: u64 = ((h1 >> 16i64).to_u64() ^ mult) & mask48
+    let s1: u64 = (s0.wrapping_mul(mult).wrapping_add(11u64)) & mask48
+    let s2: u64 = (s1.wrapping_mul(mult).wrapping_add(11u64)) & mask48
+    let hi: i64 = (s1 >> 16u64).to_u32().to_i32().to_i64()
+    let lo: i64 = (s2 >> 16u64).to_u32().to_i32().to_i64()
+    (hi.wrapping_mul(4_294_967_296i64).wrapping_add(lo)).to_u64()
+}
+
+/// `Math.abs((int)random.nextLong()) % total_weight` of a random seeded with `seed_in`.
+priv fn weighted_from_seed(seed_in: u64, total_weight: i32) -> i32 {
     let mask48: u64 = 281_474_976_710_655u64
     let mult: u64 = 25_214_903_917u64
     let s0: u64 = (seed_in ^ mult) & mask48
     let s1: u64 = (s0.wrapping_mul(mult).wrapping_add(11u64)) & mask48
     let s2: u64 = (s1.wrapping_mul(mult).wrapping_add(11u64)) & mask48
     let lo: i32 = (s2 >> 16u64).to_u32().to_i32()
-    if lo == -2_147_483_648i32 { return 0u8 }
+    if lo == -2_147_483_648i32 { return 0 }
     let mag: i32 = if lo < 0 { -lo } else { lo }
-    (mag % total_weight).to_u8()
+    mag % total_weight
 }
 
 /// Exact Vanilla 1.21.1 `BlockBehaviour$BlockStateBase.getOffset` (`OffsetType.XZ` & `OffsetType.XYZ`)
@@ -331,6 +353,7 @@ priv fn push_lit_quad_uv4_ao(
     ao0: f32, ao1: f32, ao2: f32, ao3: f32,
     s0: u8, s1: u8, s2: u8, s3: u8,
     b0: u8, b1: u8, b2: u8, b3: u8,
+    fixed_split: bool,
 ) {
     let base: u32 = verts.len().to_u32()
     let shade = if shade_on { face_directional_shade(face_dir) } else { 1.00f32 }
@@ -342,7 +365,7 @@ priv fn push_lit_quad_uv4_ao(
     verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: uv1.0, v: uv1.1, tile_id, packed_color: c1, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s1, b1) })
     verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: uv2.0, v: uv2.1, tile_id, packed_color: c2, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s2, b2) })
     verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: uv3.0, v: uv3.1, tile_id, packed_color: c3, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s3, b3) })
-    if ao0 + ao2 < ao1 + ao3 {
+    if !fixed_split && ao0 + ao2 < ao1 + ao3 {
         inds.push(base + 1u32); inds.push(base + 2u32); inds.push(base + 3u32)
         inds.push(base + 1u32); inds.push(base + 3u32); inds.push(base)
     } else {
@@ -392,7 +415,7 @@ priv fn emit_lectern_book(
             reg.lectern_book_tiles[fi], 1u32, PASS_CUTOUT, false,
             255u8, 255u8, 255u8,
             l, l, l, l,
-            sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8,
+            sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8, false
         )
     }
 }
@@ -957,24 +980,265 @@ priv fn neighbor_offset_for_dir(dir: u32) -> (i64, i64, i64) {
     (0, 0, -1)
 }
 
-/// Evaluates Vanilla 1.21.1 `IronBarsBlock.attachsTo` / `FenceBlock.connectsTo` / `WallBlock.connectsTo`
-/// against horizontal neighbor blocks when a multipart block is stored in its unconnected default state
-/// (e.g. `BLOCK_IRON_BARS` placed without pre-baked side bits), while preserving explicit stored properties.
-/// @derived net/minecraft/world/level/block/IronBarsBlock.attachsTo & net/minecraft/world/level/block/FenceBlock.connectsTo & net/minecraft/world/level/block/WallBlock.connectsTo
-priv fn multipart_connects_to_neighbor(self_kind: u8, nb_m: BakedBlockModel) -> bool {
-    if nb_m.is_opaque_occluder {
-        return true
+/// A box of a block's occlusion shape, in pixels.
+@derive(Copy)
+priv struct OccluderBox {
+    lo: [u8; 3]
+    hi: [u8; 3]
+}
+
+/// The occlusion shape of a fence (post 4 wide, rails 2 wide from 6 to 15) or a wall (post 8 wide,
+/// sides 6 wide, 14 or 16 tall); empty for any other block.
+/// @derived net/minecraft/world/level/block/FenceBlock, WallBlock & CrossCollisionBlock.makeShapes
+priv fn post_block_boxes(m: BakedBlockModel, state: u16) -> Vec<OccluderBox> {
+    let out: Vec<OccluderBox> = []
+    if m.multipart_kind != MP_FENCE && m.multipart_kind != MP_WALL { return out }
+    let p = decode_multipart_props(m, state)
+    let wall = m.multipart_kind == MP_WALL
+    let post: u8 = if wall { 4u8 } else { 2u8 }
+    let arm: u8 = if wall { 3u8 } else { 1u8 }
+    let base: u8 = if wall { 0u8 } else { 6u8 }
+    if !wall || p.up == "true" {
+        out.push(OccluderBox { lo: [8u8 - post, 0u8, 8u8 - post], hi: [8u8 + post, 16u8, 8u8 + post] })
     }
-    if self_kind == MP_PANE_OR_BARS {
-        return nb_m.multipart_kind == MP_PANE_OR_BARS || nb_m.multipart_kind == MP_WALL
+    let sides: [str; 4] = [p.north, p.south, p.west, p.east]
+    for i in 0u64..4u64 {
+        let side = sides[i]
+        if side == "false" || side == "none" { continue }
+        let top: u8 = if !wall { 15u8 } else if side == "tall" { 16u8 } else { 14u8 }
+        let from: u8 = if i == 0u64 || i == 2u64 { 0u8 } else { 8u8 - arm }
+        let to: u8 = if i == 0u64 || i == 2u64 { 8u8 + arm } else { 16u8 }
+        if i < 2u64 {
+            out.push(OccluderBox { lo: [8u8 - arm, base, from], hi: [8u8 + arm, top, to] })
+        } else {
+            out.push(OccluderBox { lo: [from, base, 8u8 - arm], hi: [to, top, 8u8 + arm] })
+        }
     }
-    if self_kind == MP_FENCE {
-        return nb_m.multipart_kind == MP_FENCE
+    out
+}
+
+/// `Block.shouldRenderFace` between fences and walls: the face is hidden when the neighbour's side
+/// covers all this block has on its own side.
+/// @derived net/minecraft/world/level/block/Block.shouldRenderFace
+priv fn posts_hide_face(reg: BakedRegistry, own: u16, other: u16, dir: u32) -> bool {
+    let mine = post_block_boxes(reg.model_for_state(own), own)
+    if mine.len() == 0u64 { return false }
+    let theirs = post_block_boxes(reg.model_for_state(other), other)
+    if theirs.len() == 0u64 { return false }
+    let axis: u64 = if dir < 2u32 { 1u64 } else if dir < 4u32 { 0u64 } else { 2u64 }
+    let u: u64 = if axis == 0u64 { 1u64 } else { 0u64 }
+    let v: u64 = if axis == 2u64 { 1u64 } else { 2u64 }
+    let outward = dir == 0u32 || dir == 2u32 || dir == 4u32
+    for i in 0u64..mine.len() {
+        let a = mine[i]
+        let touches = if outward { a.hi[axis] == 16u8 } else { a.lo[axis] == 0u8 }
+        if !touches { continue }
+        let covered = false
+        for j in 0u64..theirs.len() {
+            let b = theirs[j]
+            let meets = if outward { b.lo[axis] == 0u8 } else { b.hi[axis] == 16u8 }
+            if meets && b.lo[u] <= a.lo[u] && b.hi[u] >= a.hi[u] && b.lo[v] <= a.lo[v] && b.hi[v] >= a.hi[v] { covered = true }
+        }
+        if !covered { return false }
     }
-    if self_kind == MP_WALL {
-        return nb_m.multipart_kind == MP_WALL || nb_m.multipart_kind == MP_PANE_OR_BARS
+    true
+}
+
+/// `IronBarsBlock.skipRendering`: the same pane above or below, or joined to this one sideways.
+/// @derived net/minecraft/world/level/block/IronBarsBlock.skipRendering
+priv fn panes_hide_face(reg: BakedRegistry, own: u16, other: u16, dir: u32) -> bool {
+    let m = reg.model_for_state(own)
+    let n = reg.model_for_state(other)
+    if n.multipart_kind != MP_PANE_OR_BARS || n.base_state_id != m.base_state_id { return false }
+    if dir < 2u32 { return true }
+    let a = decode_multipart_props(m, own)
+    let b = decode_multipart_props(n, other)
+    if dir == 2u32 { return a.east == "true" && b.west == "true" }
+    if dir == 3u32 { return a.west == "true" && b.east == "true" }
+    if dir == 4u32 { return a.south == "true" && b.north == "true" }
+    a.north == "true" && b.south == "true"
+}
+
+priv fn quad_low(a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32), d: (f32, f32, f32)) -> (f32, f32, f32) {
+    (least(least(a.0, b.0), least(c.0, d.0)), least(least(a.1, b.1), least(c.1, d.1)), least(least(a.2, b.2), least(c.2, d.2)))
+}
+
+priv fn quad_high(a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32), d: (f32, f32, f32)) -> (f32, f32, f32) {
+    (most(most(a.0, b.0), most(c.0, d.0)), most(most(a.1, b.1), most(c.1, d.1)), most(most(a.2, b.2), most(c.2, d.2)))
+}
+
+priv fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+priv fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+priv fn axis_of(p: (f32, f32, f32), dir: u32) -> f32 {
+    if dir < 2u32 { p.1 } else if dir < 4u32 { p.0 } else { p.2 }
+}
+
+priv fn on_side(at: f32, outward: bool) -> bool {
+    if outward { at > 0.9999f32 } else { at < 0.0001f32 }
+}
+
+/// Which of the four corners `FaceInfo` lists first for a face turned `dir`.
+/// @derived net/minecraft/client/renderer/FaceInfo & net/minecraft/client/renderer/block/model/FaceBakery.recalculateWinding
+priv fn face_info_first(q0: (f32, f32, f32), q1: (f32, f32, f32), q2: (f32, f32, f32), q3: (f32, f32, f32), low: (f32, f32, f32), high: (f32, f32, f32), dir: u32) -> u32 {
+    let x = if dir == 2u32 || dir == 5u32 { high.0 } else { low.0 }
+    let y = if dir == 1u32 { low.1 } else { high.1 }
+    let z = if dir == 1u32 || dir == 2u32 || dir == 4u32 { high.2 } else { low.2 }
+    let at = (x, y, z)
+    let best = 0u32
+    let near = corner_distance(q0, at)
+    if corner_distance(q1, at) < near { best = 1u32; near = corner_distance(q1, at) }
+    if corner_distance(q2, at) < near { best = 2u32; near = corner_distance(q2, at) }
+    if corner_distance(q3, at) < near { best = 3u32 }
+    best
+}
+
+priv fn corner_distance(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+    let x = a.0 - b.0
+    let y = a.1 - b.1
+    let z = a.2 - b.2
+    x * x + y * y + z * z
+}
+
+/// What `AmbientOcclusionFace` reads at one cell: light in 1/16 levels, shade brightness, and
+/// whether light passes it.
+@derive(Copy)
+priv struct LightSample {
+    sky: u32
+    blk: u32
+    shade: f32
+    clear: bool
+}
+
+priv fn light_sample(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64) -> LightSample {
+    let st = section_job_get_state(job, x, y, z)
+    let m = reg.model_for_state(st)
+    let (sky, blk) = section_job_get_light(job, x, y, z)
+    let lit = if m.light_emission > blk { m.light_emission } else { blk }
+    LightSample {
+        sky: sky.to_u32() * 16u32,
+        blk: lit.to_u32() * 16u32,
+        shade: if block_casts_ao_shade(reg, st) { 0.2f32 } else { 1.0f32 },
+        clear: !m.is_opaque_occluder,
     }
-    false
+}
+
+/// `AmbientOcclusionFace.blend`: a corner that is wholly dark takes the centre's light.
+priv fn blend_light(a: LightSample, b: LightSample, c: LightSample, d: LightSample) -> (u32, u32) {
+    let sky = 0u32
+    let blk = 0u32
+    for s in [a, b, c, d] {
+        let dark = s.sky == 0u32 && s.blk == 0u32
+        sky += if dark { d.sky } else { s.sky }
+        blk += if dark { d.blk } else { s.blk }
+    }
+    (sky >> 2u32, blk >> 2u32)
+}
+
+/// A face's four corners, indexed `2 * a + b` by its two axes.
+@derive(Copy)
+priv struct FaceLight {
+    shade: [f32; 4]
+    sky: [u32; 4]
+    blk: [u32; 4]
+}
+
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer$AmbientOcclusionFace.calculate
+priv fn face_light(job: SectionMeshJob, reg: BakedRegistry, bx: i64, by: i64, bz: i64, dir: u32, cubic: bool) -> FaceLight {
+    let (nx, ny, nz) = neighbor_offset_for_dir(dir)
+    let (px, py, pz) = if cubic { (bx + nx, by + ny, bz + nz) } else { (bx, by, bz) }
+    // The first axis is that of vanilla's `corners[0]`, whose sample stands in for a hidden diagonal.
+    let (ax, ay, az): (i64, i64, i64) = if dir < 2u32 || dir == 4u32 { (1, 0, 0) } else { (0, 1, 0) }
+    let (cx, cy, cz): (i64, i64, i64) = if dir < 2u32 { (0, 0, 1) } else if dir < 4u32 { (0, 0, 1) } else if dir == 4u32 { (0, 1, 0) } else { (1, 0, 0) }
+    let own = light_sample(job, reg, bx, by, bz)
+    let beyond = light_sample(job, reg, bx + nx, by + ny, bz + nz)
+    let base = light_sample(job, reg, px, py, pz)
+    let center = LightSample {
+        sky: if cubic || beyond.clear { beyond.sky } else { own.sky },
+        blk: if cubic || beyond.clear { beyond.blk } else { own.blk },
+        shade: base.shade,
+        clear: true,
+    }
+    let out = FaceLight { shade: [1.0f32; 4], sky: [0u32; 4], blk: [0u32; 4] }
+    for i in 0u64..2u64 {
+        let si: i64 = if i == 0u64 { -1 } else { 1 }
+        let first = light_sample(job, reg, px + ax * si, py + ay * si, pz + az * si)
+        let first_clear = light_sample(job, reg, px + ax * si + nx, py + ay * si + ny, pz + az * si + nz).clear
+        for j in 0u64..2u64 {
+            let sj: i64 = if j == 0u64 { -1 } else { 1 }
+            let second = light_sample(job, reg, px + cx * sj, py + cy * sj, pz + cz * sj)
+            let second_clear = light_sample(job, reg, px + cx * sj + nx, py + cy * sj + ny, pz + cz * sj + nz).clear
+            let diag = if first_clear || second_clear {
+                light_sample(job, reg, px + ax * si + cx * sj, py + ay * si + cy * sj, pz + az * si + cz * sj)
+            } else { first }
+            let k = i * 2u64 + j
+            let (sky, blk) = blend_light(first, second, diag, center)
+            out.shade[k] = (first.shade + second.shade + diag.shade + center.shade) * 0.25f32
+            out.sky[k] = sky
+            out.blk[k] = blk
+        }
+    }
+    out
+}
+
+/// One vertex's shade and light, weighted by where it lies on the face.
+priv fn lit_vertex(lit: FaceLight, p: (f32, f32, f32), wx: f32, wy: f32, wz: f32, dir: u32) -> (f32, u8, u8) {
+    let rx = unit(p.0 - wx)
+    let ry = unit(p.1 - wy)
+    let rz = unit(p.2 - wz)
+    let (a, b) = if dir < 2u32 { (rx, rz) } else if dir < 4u32 { (ry, rz) } else if dir == 4u32 { (rx, ry) } else { (ry, rx) }
+    let w: [f32; 4] = [(1.0f32 - a) * (1.0f32 - b), (1.0f32 - a) * b, a * (1.0f32 - b), a * b]
+    let shade = 0.0f32
+    let sky = 0.0f32
+    let blk = 0.0f32
+    for k in 0u64..4u64 {
+        shade += w[k] * lit.shade[k]
+        sky += w[k] * lit.sky[k].to_f32()
+        blk += w[k] * lit.blk[k].to_f32()
+    }
+    (shade, vanilla_light_to_u8(sky.to_u32().to_f32() / 16.0f32), vanilla_light_to_u8(blk.to_u32().to_f32() / 16.0f32))
+}
+
+priv fn unit(v: f32) -> f32 { if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v } }
+
+/// The point of a face that vanilla's default texture frame puts at `(u, v)`; the inverse of
+/// `uvlock_corner_uv`.
+priv fn face_uv_point(dir: u32, u: f32, v: f32) -> (f32, f32, f32) {
+    if dir == 0u32 { return (u, 1.0f32, v) }
+    if dir == 1u32 { return (u, 0.0f32, 1.0f32 - v) }
+    if dir == 2u32 { return (1.0f32, 1.0f32 - v, 1.0f32 - u) }
+    if dir == 3u32 { return (0.0f32, 1.0f32 - v, u) }
+    if dir == 4u32 { return (u, 1.0f32 - v, 1.0f32) }
+    (1.0f32 - u, 1.0f32 - v, 0.0f32)
+}
+
+/// Where `uvlock` moves one texture point: from the face's own frame, through the blockstate's
+/// rotation, into the frame of the side it now faces.
+/// @derived net/minecraft/core/BlockMath.getUVLockTransform
+priv fn locked_point(el: BakedElement, fdir: u32, rot_dir: u32, u: f32, v: f32) -> (f32, f32) {
+    let turned = el
+    turned.has_rot = false
+    let p = face_uv_point(fdir, u, v)
+    uvlock_corner_uv(rotate_local_point(turned, p.0, p.1, p.2), 0.0f32, 0.0f32, 0.0f32, rot_dir)
+}
+
+/// @derived net/minecraft/client/renderer/block/model/FaceBakery.recomputeUVs
+priv fn locked_face_uv(el: BakedElement, bf: BakedFace, fdir: u32, rot_dir: u32, turn: u8) -> (f32, f32, f32, f32, u8) {
+    let a = locked_point(el, fdir, rot_dir, bf.u0, bf.v0)
+    let b = locked_point(el, fdir, rot_dir, bf.u1, bf.v1)
+    let same_u = (bf.u1 - bf.u0 > 0.0f32) == (b.0 - a.0 > 0.0f32)
+    let same_v = (bf.v1 - bf.v0 > 0.0f32) == (b.1 - a.1 > 0.0f32)
+    let (u0, u1) = if same_u { (a.0, b.0) } else { (b.0, a.0) }
+    let (v0, v1) = if same_v { (a.1, b.1) } else { (b.1, a.1) }
+    // The face's own quarter turns, as a direction carried through the same map.
+    let (dx, dy): (f32, f32) = if turn == 0u8 { (0.25f32, 0.0f32) } else if turn == 1u8 { (0.0f32, 0.25f32) } else if turn == 2u8 { (-0.25f32, 0.0f32) } else { (0.0f32, -0.25f32) }
+    let from = locked_point(el, fdir, rot_dir, 0.5f32, 0.5f32)
+    let to = locked_point(el, fdir, rot_dir, 0.5f32 + dx, 0.5f32 + dy)
+    let x = to.0 - from.0
+    let y = to.1 - from.1
+    let quarter: u8 = if x > 0.1f32 { 0u8 } else if y > 0.1f32 { 1u8 } else if x < -0.1f32 { 2u8 } else { 3u8 }
+    (u0, v0, u1, v1, (4u8 - quarter) % 4u8)
 }
 
 /// Emits one Mojang JSON `BakedElement` cuboid with full element-level & blockstate `(x, y)`
@@ -1008,19 +1272,11 @@ priv fn emit_baked_element(
         let rot_dir = rotate_face_dir(fdir, el.bs_rot_x, el.bs_rot_y)
         if bf.cull_dir >= 0i8 {
             let (cdx, cdy, cdz) = neighbor_offset_for_dir(bf.cull_dir.to_u32())
-            let cnb_m = reg.model_for_state(section_job_get_state(job, bx + cdx, by + cdy, bz + cdz))
-            if cnb_m.is_opaque_occluder || (self_mp_kind == MP_PANE_OR_BARS && cnb_m.multipart_kind == MP_PANE_OR_BARS) {
-                continue
-            }
-        }
-        // Vanilla `IronBarsBlock.skipRendering`: cull touching top/bottom cap plates between stacked vertical bars/panes.
-        if self_mp_kind == MP_PANE_OR_BARS {
-            if rot_dir == 0u32 && y1 >= 0.99f32 && reg.model_for_state(section_job_get_state(job, bx, by + 1, bz)).multipart_kind == MP_PANE_OR_BARS {
-                continue
-            }
-            if rot_dir == 1u32 && y0 <= 0.01f32 && reg.model_for_state(section_job_get_state(job, bx, by - 1, bz)).multipart_kind == MP_PANE_OR_BARS {
-                continue
-            }
+            let cnb_st = section_job_get_state(job, bx + cdx, by + cdy, bz + cdz)
+            let cnb_m = reg.model_for_state(cnb_st)
+            if cnb_m.is_opaque_occluder { continue }
+            if posts_hide_face(reg, section_job_get_state(job, bx, by, bz), cnb_st, bf.cull_dir.to_u32()) { continue }
+            if self_mp_kind == MP_PANE_OR_BARS && panes_hide_face(reg, section_job_get_state(job, bx, by, bz), cnb_st, bf.cull_dir.to_u32()) { continue }
         }
 
         let (ndx, ndy, ndz) = neighbor_offset_for_dir(rot_dir)
@@ -1031,17 +1287,6 @@ priv fn emit_baked_element(
             else if fdir == 4u32 { z1 >= 0.99f32 }
             else { z0 <= 0.01f32 }
 
-        let (ns, nb) = if on_boundary {
-            section_job_get_light(job, bx + ndx, by + ndy, bz + ndz)
-        } else {
-            let (nbs, nbb) = section_job_get_light(job, bx + ndx, by + ndy, bz + ndz)
-            let os = if nbs > loc_sky { nbs } else { loc_sky }
-            let ob = if nbb > eff_blk { nbb } else { eff_blk }
-            (os, ob)
-        }
-        let sb = if emissive > nb { emissive } else { nb }
-        let s8 = vanilla_light_to_u8(ns.to_f32())
-        let b8 = vanilla_light_to_u8(sb.to_f32())
         let uv_rot = (bf.tint_mode >> 6u8) & 3u8
         let tm_low = bf.tint_mode & 0x3fu8
         let (tr, tg, tb) = if tm_low == TINT_REDSTONE {
@@ -1114,78 +1359,79 @@ priv fn emit_baked_element(
             )
         }
 
-        let (q0, q1, q2, q3, uv0, uv1, uv2, uv3) = if (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0) && uv_rot == 0u8 {
-            (
-                p0, p1, p2, p3,
-                uvlock_corner_uv(p0, wx, wy, wz, rot_dir),
-                uvlock_corner_uv(p1, wx, wy, wz, rot_dir),
-                uvlock_corner_uv(p2, wx, wy, wz, rot_dir),
-                uvlock_corner_uv(p3, wx, wy, wz, rot_dir),
-            )
+        // Exact Vanilla `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` (`bc 18..41`).
+        let locked = (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0)
+        let (u0, v0, u1, v1, turn) = if locked { locked_face_uv(el, bf, fdir, rot_dir, uv_rot) } else { (bf.u0, bf.v0, bf.u1, bf.v1, uv_rot) }
+        let (q0, q1, q2, q3) = if turn == 1u8 {
+            (p3, p0, p1, p2)
+        } else if turn == 2u8 {
+            (p2, p3, p0, p1)
+        } else if turn == 3u8 {
+            (p1, p2, p3, p0)
         } else {
-            // Exact Vanilla `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` (`bc 18..41`).
-            let (r0, r1, r2, r3) = if uv_rot == 1u8 {
-                (p3, p0, p1, p2)
-            } else if uv_rot == 2u8 {
-                (p2, p3, p0, p1)
-            } else if uv_rot == 3u8 {
-                (p1, p2, p3, p0)
-            } else {
-                (p0, p1, p2, p3)
-            }
-            (r0, r1, r2, r3, (bf.u0, bf.v0), (bf.u0, bf.v1), (bf.u1, bf.v1), (bf.u1, bf.v0))
+            (p0, p1, p2, p3)
         }
+        let (uv0, uv1, uv2, uv3) = ((u0, v0), (u0, v1), (u1, v1), (u1, v0))
 
-        // Exact Vanilla `ModelBlockRenderer.tesselateBlock` (`bc 0..27`): use smooth AO only when
-        // `emissive == 0`, `el.shade`, AND `BakedModel.useAmbientOcclusion()` (`(rot_axis & 0x20) == 0`).
-        let use_ao = (el.rot_axis & 0x20u8) == 0u8
-        if (on_boundary || render_pass != PASS_TRANSLUCENT) && emissive == 0u8 && el.shade && use_ao {
-            let (ux, uy, uz, vx, vy, vz): (i64, i64, i64, i64, i64, i64) = if rot_dir == 0u32 || rot_dir == 1u32 {
-                (1, 0, 0, 0, 0, 1)
-            } else if rot_dir == 2u32 || rot_dir == 3u32 {
-                (0, 0, 1, 0, 1, 0)
-            } else {
-                (1, 0, 0, 0, 1, 0)
-            }
-            let nx = if on_boundary { bx + ndx } else { bx }
-            let ny = if on_boundary { by + ndy } else { by }
-            let nz = if on_boundary { bz + ndz } else { bz }
-            let (ac00, sc00, bc00) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz, -vx, -vy, -vz)
-            let (ac01, sc01, bc01) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz,  vx,  vy,  vz)
-            let (ac10, sc10, bc10) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz, -vx, -vy, -vz)
-            let (ac11, sc11, bc11) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz,  vx,  vy,  vz)
-            let a00 = ao_factor(ac00); let a01 = ao_factor(ac01); let a10 = ao_factor(ac10); let a11 = ao_factor(ac11)
-            let s00 = if sc00 > s8 || on_boundary { sc00.to_f32() } else { s8.to_f32() }
-            let s01 = if sc01 > s8 || on_boundary { sc01.to_f32() } else { s8.to_f32() }
-            let s10 = if sc10 > s8 || on_boundary { sc10.to_f32() } else { s8.to_f32() }
-            let s11 = if sc11 > s8 || on_boundary { sc11.to_f32() } else { s8.to_f32() }
-            let b00 = if bc00 > b8 || on_boundary { bc00.to_f32() } else { b8.to_f32() }
-            let b01 = if bc01 > b8 || on_boundary { bc01.to_f32() } else { b8.to_f32() }
-            let b10 = if bc10 > b8 || on_boundary { bc10.to_f32() } else { b8.to_f32() }
-            let b11 = if bc11 > b8 || on_boundary { bc11.to_f32() } else { b8.to_f32() }
-            let (su0, sv0) = elem_corner_uv_st(q0, wx, wy, wz, rot_dir)
-            let (su1, sv1) = elem_corner_uv_st(q1, wx, wy, wz, rot_dir)
-            let (su2, sv2) = elem_corner_uv_st(q2, wx, wy, wz, rot_dir)
-            let (su3, sv3) = elem_corner_uv_st(q3, wx, wy, wz, rot_dir)
-            let (fa0, fs0, fb0) = bilerp_ao_light(su0, sv0, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
-            let (fa1, fs1, fb1) = bilerp_ao_light(su1, sv1, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
-            let (fa2, fs2, fb2) = bilerp_ao_light(su2, sv2, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
-            let (fa3, fs3, fb3) = bilerp_ao_light(su3, sv3, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
+        // `ModelBlockRenderer`: smooth light for a block that gives none and whose model asks for it.
+        let low = quad_low(q0, q1, q2, q3)
+        let high = quad_high(q0, q1, q2, q3)
+        let axis_lo = axis_of(low, rot_dir) - axis_of((wx, wy, wz), rot_dir)
+        let axis_hi = axis_of(high, rot_dir) - axis_of((wx, wy, wz), rot_dir)
+        let outward = rot_dir == 0u32 || rot_dir == 2u32 || rot_dir == 4u32
+        // `faceCubic`: a flat quad on the block's own side, or anywhere inside a full block.
+        let cubic = axis_hi - axis_lo < 0.0001f32 && (on_side(axis_lo, outward) || block_casts_ao_shade(reg, section_job_get_state(job, bx, by, bz)))
+        // Vanilla starts each quad at its `FaceInfo` corner and always splits 0-2.
+        let first = if el.has_rot { 0u32 } else { face_info_first(q0, q1, q2, q3, low, high, rot_dir) }
+        let (o0, o1, o2, o3) = if first == 1u32 { (q1, q2, q3, q0) } else if first == 2u32 { (q2, q3, q0, q1) } else if first == 3u32 { (q3, q0, q1, q2) } else { (q0, q1, q2, q3) }
+        let (t0, t1, t2, t3) = if first == 1u32 { (uv1, uv2, uv3, uv0) } else if first == 2u32 { (uv2, uv3, uv0, uv1) } else if first == 3u32 { (uv3, uv0, uv1, uv2) } else { (uv0, uv1, uv2, uv3) }
+        if emissive == 0u8 && (el.rot_axis & 0x20u8) == 0u8 {
+            let lit = face_light(job, reg, bx, by, bz, rot_dir, cubic)
+            let (a0, s0, b0) = lit_vertex(lit, o0, wx, wy, wz, rot_dir)
+            let (a1, s1, b1) = lit_vertex(lit, o1, wx, wy, wz, rot_dir)
+            let (a2, s2, b2) = lit_vertex(lit, o2, wx, wy, wz, rot_dir)
+            let (a3, s3, b3) = lit_vertex(lit, o3, wx, wy, wz, rot_dir)
             push_lit_quad_uv4_ao(
-                mut verts, mut inds, q0, q1, q2, q3, uv0, uv1, uv2, uv3,
+                mut verts, mut inds, o0, o1, o2, o3, t0, t1, t2, t3,
                 bf.tile_id, rot_dir, render_pass, el.shade,
-                tr, tg, tb, fa0, fa1, fa2, fa3, fs0, fs1, fs2, fs3, fb0, fb1, fb2, fb3,
+                tr, tg, tb, a0, a1, a2, a3, s0, s1, s2, s3, b0, b1, b2, b3, true,
             )
         } else {
+            // Flat: a culled face takes the light beyond it, any other the light where it lies.
+            let (ox, oy, oz) = if bf.cull_dir >= 0i8 { neighbor_offset_for_dir(bf.cull_dir.to_u32()) } else if cubic { (ndx, ndy, ndz) } else { (0i64, 0i64, 0i64) }
+            let (fs, fb) = section_job_get_light(job, bx + ox, by + oy, bz + oz)
+            let s8 = vanilla_light_to_u8(fs.to_f32())
+            let b8 = vanilla_light_to_u8((if emissive > fb { emissive } else { fb }).to_f32())
             push_lit_quad_uv4_ao(
-                mut verts, mut inds, q0, q1, q2, q3, uv0, uv1, uv2, uv3,
+                mut verts, mut inds, o0, o1, o2, o3, t0, t1, t2, t3,
                 bf.tile_id, rot_dir, render_pass, el.shade,
-                tr, tg, tb, 1.0f32, 1.0f32, 1.0f32, 1.0f32, s8, s8, s8, s8, b8, b8, b8, b8,
+                tr, tg, tb, 1.0f32, 1.0f32, 1.0f32, 1.0f32, s8, s8, s8, s8, b8, b8, b8, b8, true,
             )
         }
         raw_faces += 1u64
         quads += 1u64
     }
+}
+
+priv fn picked_choice(part: MultipartPart, wx: i32, wy: i32, wz: i32) -> MultipartChoice {
+    if part.choices.len() == 1u64 { return part.choices[0u64] }
+    let total = 0
+    for i in 0u64..part.choices.len() { total += part.choices[i].weight }
+    let left = weighted_from_seed(multipart_seed(wx, wy, wz), total)
+    for i in 0u64..part.choices.len() {
+        left -= part.choices[i].weight
+        if left < 0 { return part.choices[i] }
+    }
+    part.choices[0u64]
+}
+
+/// Glow lichen lights only while it has a face; with none set it draws all six, unlit.
+/// @derived net/minecraft/world/level/block/GlowLichenBlock.emission
+priv fn state_emission(m: BakedBlockModel, p: MultipartProps) -> u8 {
+    if m.multipart_kind == MP_MULTIFACE && p.north == "false" && p.south == "false" && p.east == "false" && p.west == "false" && p.up == "false" && p.down == "false" {
+        return 0u8
+    }
+    m.light_emission
 }
 
 priv fn emit_element_slice_to_pass(
@@ -1580,7 +1826,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                             tr, tg, tb,
                             ao_factor(cell.ao0), ao_factor(cell.ao1), ao_factor(cell.ao2), ao_factor(cell.ao3),
                             cell.sky0, cell.sky1, cell.sky2, cell.sky3,
-                            cell.blk0, cell.blk1, cell.blk2, cell.blk3,
+                            cell.blk0, cell.blk1, cell.blk2, cell.blk3, false
                         )
                         op_quads += 1u64
                     } else {
@@ -1967,11 +2213,11 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         let props = decode_multipart_props(m, raw_st)
                         let mp = reg.multiparts[mp_i]
                         for pi in 0u64..mp.parts.len() {
-                            let part = mp.parts[pi]
-                            if multipart_part_matches(part, props) {
+                            if multipart_part_matches(mp.parts[pi], props) {
+                                let choice = picked_choice(mp.parts[pi], job.key.cx * 16 + bx.to_i32(), job.key.sy * 16 + by.to_i32(), job.key.cz * 16 + bz.to_i32())
                                 emit_element_slice_to_pass(
-                                    job, reg, part.elem_start.to_u64(), part.elem_count.to_u64(),
-                                    bx, by, bz, wx, wy, wz, m.render_pass, m.light_emission, m.multipart_kind,
+                                    job, reg, choice.elem_start.to_u64(), choice.elem_count.to_u64(),
+                                    bx, by, bz, wx, wy, wz, m.render_pass, state_emission(m, props), m.multipart_kind,
                                     mut op_verts, mut op_inds, mut op_raw, mut op_quads,
                                     mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads,
                                     mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads,
