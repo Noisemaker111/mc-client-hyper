@@ -52,16 +52,16 @@ test "fast graphics draw leaves solid, face for face, and rain half as far" {
 test "video settings are written as vanilla writes them and read back the same" {
     let seen: u32 = 0u32
     for g in 0u8..2u8 { for c in 0u8..3u8 { for p in 0u8..3u8 {
-        let v = VideoOptions { graphics: g, clouds: c, particles: p }
+        let v = VideoOptions { graphics: g, clouds: c, particles: p, smooth: p != 1u8, blend: g * 3u8 + c + p }
         assert VideoOptions.read_lines(v.lines()) == v
         seen += 1u32
     } } }
     assert seen == 18u32
-    assert VideoOptions {}.lines() == "graphicsMode:1\nparticles:0\nrenderClouds:\"true\"\n"
+    assert VideoOptions {}.lines() == "ao:true\nbiomeBlendRadius:2\ngraphicsMode:1\nparticles:0\nrenderClouds:\"true\"\n"
     // A whole file of vanilla's, with fabulous graphics, Windows line ends, and values it would refuse.
-    let theirs = VideoOptions.read_lines("version:3955\r\nao:true\r\ngraphicsMode:2\r\nrenderClouds:\"fast\"\r\nparticles:2\r\n")
-    assert theirs == VideoOptions { graphics: GRAPHICS_FANCY, clouds: CLOUDS_FAST, particles: PARTICLES_MINIMAL }
-    assert VideoOptions.read_lines("graphicsMode:7\nparticles:many\nrenderClouds:\nnonsense") == VideoOptions {}
+    let theirs = VideoOptions.read_lines("version:3955\r\nao:false\r\nbiomeBlendRadius:7\r\ngraphicsMode:2\r\nrenderClouds:\"fast\"\r\nparticles:2\r\n")
+    assert theirs == VideoOptions { graphics: GRAPHICS_FANCY, clouds: CLOUDS_FAST, particles: PARTICLES_MINIMAL, smooth: false, blend: 7u8 }
+    assert VideoOptions.read_lines("graphicsMode:7\nao:maybe\nbiomeBlendRadius:8\nparticles:many\nrenderClouds:\nnonsense") == VideoOptions {}
 }
 
 test "video settings outlive the game" {
@@ -71,5 +71,46 @@ test "video settings outlive the game" {
         let chosen = VideoOptions { graphics: GRAPHICS_FAST, clouds: CLOUDS_OFF, particles: PARTICLES_DECREASED }
         assert chosen.keep_in(folder)
         assert VideoOptions.kept_in(folder) == chosen
+    }
+}
+
+test "biome blend is dragged through its eight values, and smooth lighting is a switch" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let video = VideoOptions {}
+    let .Some(widgets) = menu_widgets("VideoSettingsScreen", [], 640, 2_000, 0, reg, video) else { assert false; return }
+    // 310 wide from 165, four pixels of it kept at each end.
+    assert slider_at(widgets.view_of(), "options.biomeBlendRadius", 169) == .Some(0.0f32)
+    assert slider_at(widgets.view_of(), "options.biomeBlendRadius", 471) == .Some(1.0f32)
+    assert slider_at(widgets.view_of(), "options.biomeBlendRadius", 9_000) == .Some(1.0f32)
+    assert slider_at(widgets.view_of(), "options.gamma", 320) is .None
+    for r in 0u8..8u8 {
+        video.slide("options.biomeBlendRadius", (r.to_f32() + 0.5f32) / 8.0f32)
+        assert video.blend == r
+        let stood = video
+        stood.slide("options.biomeBlendRadius", video.slid("options.biomeBlendRadius"))
+        assert stood == video
+    }
+    assert video.shown("options.biomeBlendRadius") == "options.biomeBlendRadius.15"
+    video.press("options.ao")
+    assert !video.smooth && video.shown("options.ao") == "options.off"
+}
+
+test "a tint is mixed from as many columns as asked, across a section's edge too" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    for blend in 0i64..8i64 {
+        let across = (16i64 + 2i64 * blend).to_u64()
+        let cells: Vec<u8> = []
+        // Desert from the ninth column on, plains before it.
+        for _ in 0u64..16u64 * across { for x in 0i64..across.to_i64() { cells.push(if x - blend >= 8i64 { BIOME_DESERT } else { BIOME_PLAINS }) } }
+        let plains = reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_GRASS)
+        let desert = reg.biomes.tint_for_mode(BIOME_DESERT, TINT_GRASS)
+        assert blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 0, 4, 6, TINT_GRASS, blend) == plains
+        assert blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 15, 4, 6, TINT_GRASS, blend) == desert
+        // The last plains column sees `blend` columns of desert out of twice that and one.
+        let wide = (2i64 * blend + 1i64).to_u32()
+        let red = (plains.0.to_u32() * (blend.to_u32() + 1u32) + desert.0.to_u32() * blend.to_u32()) / wide
+        assert blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 7, 4, 6, TINT_GRASS, blend).0.to_u32() == red
     }
 }

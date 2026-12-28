@@ -58,33 +58,46 @@ test "slime takes its neighbours along but not honey, and a sticky piston pulls 
     assert world.get_block(4, 62, 5) == STATE_SLIME_BLOCK && world.get_block(4, 63, 5) == STATE_STONE && world.get_block(5, 62, 5) == STATE_AIR
 }
 
-test "a block a piston carries is shaded as the world shades it where it stands" {
+test "a block a piston carries is shaded and tinted as the world has it where it stands, whatever the settings" {
     let assets = make_test_assets()
-    let world = piston_yard()
-    let _ = world.set_block(5, 61, 5, STATE_COBBLESTONE)
-    let _ = world.set_block(6, 61, 6, STATE_STONE)
-    let _ = world.set_block(6, 62, 5, STATE_GLOWSTONE)
-    world.run_light_checks(assets.registry)
-    let .Some(job) = build_section_mesh_job(world.sections, SectionKey { cx: 0, sy: 3, cz: 0 }, false) else { assert false; return }
-    let there = mesh_section_job(job, assets.registry)
-    let carried = ChunkMesh.empty()
-    let layers = ChunkMesh.empty()
-    append_world_block_model(mut carried, mut layers, world, assets.registry, STATE_COBBLESTONE, (5, 61, 5), (5, 61, 5), (0.0f32, 0.0f32, 0.0f32))
-    assert carried.vertices.len() == 24u64
-    let tile = carried.vertices[0u64].tile_id
-    let same = 0u64
-    let asked = 0u64
-    for i in 0u64..there.opaque.vertices.len() {
-        let v = there.opaque.vertices[i]
-        if v.tile_id != tile { continue }
-        asked += 1u64
-        for k in 0u64..24u64 {
-            let c = carried.vertices[k]
-            if c.x == v.x && c.y == v.y && c.z == v.z && (c.packed_meta & 7u32) == (v.packed_meta & 7u32) {
-                assert (c.packed_color, c.packed_meta, c.u, c.v) == (v.packed_color, v.packed_meta, v.u, v.v)
-                same += 1u64
+    let key = SectionKey { cx: 0, sy: 3, cz: 0 }
+    let settings: [VideoOptions; 3] = [VideoOptions {}, VideoOptions { smooth: false }, VideoOptions { blend: 5u8 }]
+    for turn in 0u64..6u64 {
+        let video = settings[turn % 3u64]
+        let state = if turn < 3u64 { STATE_COBBLESTONE } else { STATE_OAK_LEAVES }
+        let world = piston_yard()
+        world.video = video
+        // A desert begins a few blocks east of it.
+        if world.sections.lookup(key) is .Some(sec) {
+            for y in 0u64..4u64 { for z in 0u64..4u64 { for x in 2u64..4u64 { sec.set_biome_quart(x, y, z, BIOME_DESERT) } } }
+            world.sections.insert(key, sec)
+        }
+        let _ = world.set_block(5, 61, 5, state)
+        let _ = world.set_block(6, 61, 6, STATE_STONE)
+        let _ = world.set_block(6, 62, 5, STATE_GLOWSTONE)
+        world.run_light_checks(assets.registry)
+        let .Some(job) = build_section_mesh_job(world.sections, key, false, world.biome_zoom_seed, false, !video.smooth, video.blend.to_i64()) else { assert false; return }
+        let there = mesh_section_job(job, assets.registry)
+        let part = if turn < 3u64 { there.opaque } else { there.cutout }
+        let carried = ChunkMesh.empty()
+        let layers = ChunkMesh.empty()
+        append_world_block_model(mut carried, mut layers, world, assets.registry, state, (5, 61, 5), (5, 61, 5), (0.0f32, 0.0f32, 0.0f32))
+        assert carried.vertices.len() == 24u64
+        let tile = carried.vertices[0u64].tile_id
+        let same = 0u64
+        let asked = 0u64
+        for i in 0u64..part.vertices.len() {
+            let v = part.vertices[i]
+            if v.tile_id != tile { continue }
+            asked += 1u64
+            for k in 0u64..24u64 {
+                let c = carried.vertices[k]
+                if c.x == v.x && c.y == v.y && c.z == v.z && (c.packed_meta & 7u32) == (v.packed_meta & 7u32) {
+                    assert (c.packed_color, c.packed_meta, c.u, c.v) == (v.packed_color, v.packed_meta, v.u, v.v)
+                    same += 1u64
+                }
             }
         }
+        assert asked >= 16u64 && same == asked
     }
-    assert asked >= 16u64 && same == asked
 }
