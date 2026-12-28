@@ -122,11 +122,81 @@ public class AskSends {
         for (String id : new String[] { "stone", "oak_planks", "diamond_pickaxe" }) for (boolean all : new boolean[] { false, true }) for (int w : new int[] { 1, 7 })
             say("play/place_recipe", new ServerboundPlaceRecipePacket(w, new net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.Recipe<?>>(ResourceLocation.withDefaultNamespace(id), null), all), w, "minecraft:" + id, all);
 
+        gameMode();
+
         String out = args[0];
         write(out + "/sends.asked.gz", askedBytes);
         write(out + "/sends.said.gz", saidBytes);
         System.out.println(cases + " packets");
         Runtime.getRuntime().halt(0);
+    }
+
+    static final List<Packet<?>> sent = new ArrayList<>();
+
+    /** What vanilla's game mode, which its own clicks and keys go through, puts on the wire for each thing done. */
+    static void gameMode() throws Exception {
+        var mc = Vanilla.minecraft;
+        var listener = net.minecraft.client.multiplayer.ClientPacketListener.class;
+        var level = (net.minecraft.client.multiplayer.ClientLevel) Vanilla.get(Stage.connection, listener, "level");
+        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.CLIENTBOUND) {
+            @Override public void send(Packet<?> packet) { sent.add(packet); }
+        });
+        Vanilla.set(Stage.connection, listener, "localGameProfile", new com.mojang.authlib.GameProfile(new UUID(0, 0), "Steve"));
+        var me = new net.minecraft.client.player.LocalPlayer(mc, level, Stage.connection, new net.minecraft.stats.StatsCounter(), new net.minecraft.client.ClientRecipeBook(), false, false);
+        me.input = new net.minecraft.client.player.Input();
+        var type = net.minecraft.client.multiplayer.MultiPlayerGameMode.class;
+        var mode = Vanilla.blank(type);
+        Vanilla.set(mode, type, "minecraft", mc);
+        Vanilla.set(mode, type, "connection", Stage.connection);
+        Vanilla.set(mode, type, "localPlayerMode", net.minecraft.world.level.GameType.SURVIVAL);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "player", me);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameMode", mode);
+
+        for (int w : new int[] { 1, 7, 100 }) for (int b : new int[] { 0, 2, 19 })
+            did("handleInventoryButtonClick", ServerboundContainerButtonClickPacket.class, () -> mode.handleInventoryButtonClick(w, b), w, b);
+        for (int slot : new int[] { 0, 9, 35 }) did("handlePickItem", ServerboundPickItemPacket.class, () -> mode.handlePickItem(slot), slot);
+        for (String id : new String[] { "stone", "oak_planks", "diamond_pickaxe" }) for (boolean all : new boolean[] { false, true }) for (int w : new int[] { 1, 7 })
+            did("handlePlaceRecipe", ServerboundPlaceRecipePacket.class, () -> mode.handlePlaceRecipe(w, new net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.Recipe<?>>(ResourceLocation.withDefaultNamespace(id), null), all), w, "minecraft:" + id, all);
+        did("releaseUsingItem", ServerboundPlayerActionPacket.class, () -> mode.releaseUsingItem(me), 0);
+        for (int slot : new int[] { 3, 8, 0 }) {
+            me.getInventory().selected = slot;
+            did("ensureHasSentCarriedItem", ServerboundSetCarriedItemPacket.class, () -> {
+                var m = type.getDeclaredMethod("ensureHasSentCarriedItem"); m.setAccessible(true); m.invoke(mode);
+            }, slot);
+        }
+        var entity = new net.minecraft.world.entity.item.ItemEntity(net.minecraft.world.entity.EntityType.ITEM, level);
+        entity.setPos(8.5, 65, 8.5);
+        for (int id : NUMBERS) for (boolean sneaks : new boolean[] { false, true }) {
+            entity.setId(id);
+            me.input.shiftKeyDown = sneaks;
+            did("attack", ServerboundInteractPacket.class, () -> mode.attack(me, entity), id, sneaks);
+            did("interact", ServerboundInteractPacket.class, () -> mode.interact(me, entity, InteractionHand.MAIN_HAND), id, sneaks);
+            for (float[] at : new float[][] { { 0f, 0f, 0f }, { 0.25f, 1.5f, -0.5f }, { -0.75f, 0.25f, 1.75f } })
+                did("interactAt", ServerboundInteractPacket.class, () -> mode.interactAt(me, entity, new net.minecraft.world.phys.EntityHitResult(entity, new Vec3(8.5 + at[0], 65 + at[1], 8.5 + at[2])), InteractionHand.MAIN_HAND), id, at[0], at[1], at[2], sneaks);
+        }
+        Vanilla.set(mode, type, "localPlayerMode", net.minecraft.world.level.GameType.CREATIVE);
+        for (String[] stack : new String[][] { { "stone", "1" }, { "diamond_sword", "1" }, { "egg", "16" } }) {
+            var item = BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(stack[0]));
+            int count = Integer.parseInt(stack[1]), number = BuiltInRegistries.ITEM.getId(item);
+            for (int slot : new int[] { 5, 36, 45 })
+                did("handleCreativeModeItemAdd", ServerboundSetCreativeModeSlotPacket.class, () -> mode.handleCreativeModeItemAdd(new ItemStack(item, count), slot), slot, number, count);
+            did("handleCreativeModeItemDrop", ServerboundSetCreativeModeSlotPacket.class, () -> mode.handleCreativeModeItemDrop(new ItemStack(item, count)), number, count);
+        }
+    }
+
+    interface Doing { void run() throws Exception; }
+
+    /** One thing done, and the packet of that kind it sent. What it goes on to do to the stand-in world is not asked. */
+    @SuppressWarnings("unchecked")
+    static void did(String method, Class<?> kind, Doing doing, Object... values) throws Exception {
+        sent.clear();
+        Throwable after = null;
+        try { doing.run(); } catch (Exception e) { after = e; }
+        for (var packet : sent) if (kind.isInstance(packet)) {
+            say("mode/" + method, (Packet<? super ServerGamePacketListener>) packet, values);
+            return;
+        }
+        throw new IllegalStateException(method + " sent no " + kind.getSimpleName(), after);
     }
 
     static Optional<net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect>> effect(String name) {
