@@ -1,6 +1,6 @@
-# Hyper MC client: 96664 of 97471 recorded features match
+# Hyper MC client: 97042 of 97471 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`6132d11f1`](https://github.com/Noisemaker111/mc-client-hyper/commit/6132d11f1a2499998ca79c6256935e176a57c63b), 2026-12-28 15:06 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`079456ba3`](https://github.com/Noisemaker111/mc-client-hyper/commit/079456ba3351701c910e55796a74b5d684c5edef), 2026-12-28 15:11 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -18,16 +18,12 @@ Written by the merge queue from the locked scorer's own output at [`6132d11f1`](
 | rainfall | 144 of 144 |
 | sounds | 461 of 461 |
 | light | 8490 of 8490 |
-| movement | 124 of 166 |
+| movement | 166 of 166 |
 | portals | 198 of 198 |
 | maps | 141 of 141 |
 | soundevents | 8011 of 8011 |
 | block-sounds | 17161 of 17161 |
-| pistons | 8069 of 8406 |
+| pistons | 8377 of 8406 |
 | textures | 1950 of 1950 |
-| ui | 6447 of 6871 |
+| ui | 6475 of 6871 |
 | options | 8260 of 8260 |
-
-Trunk is missing, and still expected to have:
-
-- a build that plays, since #501
