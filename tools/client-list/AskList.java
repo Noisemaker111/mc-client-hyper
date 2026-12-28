@@ -85,7 +85,8 @@ public class AskList {
         "sends play/cookie_response",
         "sends handshake/intention");
     /** What the sends family has the client's own senders say, to compare with vanilla's bytes. */
-    static final Set<String> SAID = Set.of("sends play/client_information",
+    static final Set<String> SAID = Set.of("sends play/configuration_acknowledged",
+        "sends play/client_information",
         "sends play/move_player_pos",
         "sends play/move_player_rot",
         "sends play/move_player_status_only",
@@ -138,6 +139,7 @@ public class AskList {
         "handles play/set_camera",
         "handles play/disconnect",
         "handles configuration/disconnect",
+        "handles play/level_chunk_with_light",
         "handles play/chunk_batch_start",
         "handles play/chunk_batch_finished",
         "handles play/player_combat_enter",
@@ -188,7 +190,8 @@ public class AskList {
         "sends play/accept_teleportation", "play/player_position", "sends play/move_player_pos_rot", "play/player_position",
         "sends play/chunk_batch_received", "play/chunk_batch_finished");
     /** Messages another family hands the client as the server sends them, and compares what comes of it. */
-    static final Map<String, String> SEEN = Map.ofEntries(Map.entry("handles play/open_screen", "^ui\\.ContainerScreen: generic_9x3/"),
+    static final Map<String, String> SEEN = Map.ofEntries(Map.entry("handles play/start_configuration", "^sends\\.sends play/configuration_acknowledged, "),
+        Map.entry("handles play/open_screen", "^ui\\.ContainerScreen: generic_9x3/"),
         Map.entry("handles play/merchant_offers", "^ui\\.MerchantScreen: merchant at"),
         Map.entry("handles play/horse_screen_open", "^ui\\.HorseInventoryScreen: horse/"),
         Map.entry("handles play/open_sign_editor", "^ui\\.SignEditScreen: \\w+ to write on/"),
