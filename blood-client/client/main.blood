@@ -667,20 +667,20 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let px_f = conn.player_x.to_f32()
     let pz_f = conn.player_z.to_f32()
     let ground_y = find_surface_y(world, assets.registry, floor_f32_to_i32(px_f), floor_f32_to_i32(conn.player_y.to_f32()), floor_f32_to_i32(pz_f))
-    let phys = PlayerPhysics.new(math.Vec3.new(px_f, ground_y + 1.5f32, pz_f), false)
+    let own = OwnPlayer.new([px_f.to_f64(), ground_y.to_f64() + 1.5, pz_f.to_f64()])
     for _ in 0u64..40u64 {
-        let tread = aabb_in_water(world, phys.feet_pos.x, phys.feet_pos.y, phys.feet_pos.z)
-        phys.step(world, assets.registry, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
-            forward: false, backward: false, left: false, right: false,
-            jump_up: tread, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.025f32,
-        })
+        let afloat = own.mover.in_water
+        own.tick(world, MoveKeys { jump: afloat })
     }
+    own.mover.gave.clear()
+    let feet = own.feet()
+    let own_eye = own.eye_at(1.0f32)
 
     let selected_slot: u32 = if conn.combat.has_forced_hotbar { conn.combat.forced_hotbar_slot % HOTBAR_SLOTS } else { selected_slot_in % HOTBAR_SLOTS }
     let local_broken: u64 = 0u64
     let local_placed: u64 = 0u64
     if demo_edit && alive {
-        let eye = phys.eye_pos()
+        let eye = own_eye
         let break_dir = math.Vec3.new(1.5f32, -1.7f32, 2.3f32).normalize_or_zero()
         if raycast_world(world, assets.registry, eye, break_dir, RAYCAST_REACH_BLOCKS) is .Some(bhit) {
             let _ = conn.send_start_dig(bhit.bx, bhit.by, bhit.bz, bhit.face_id)
@@ -694,7 +694,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
             let tx = phit.bx + phit.nx
             let ty = phit.by + phit.ny
             let tz = phit.bz + phit.nz
-            if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
+            if !player_aabb_intersects_block(feet, tx, ty, tz) {
                 let held_it = conn.container.hotbar_item(selected_slot)
                 if !held_it.is_empty() {
                     let (_tt, blk_st) = assets.registry.item_visual(held_it.item_id)
@@ -817,7 +817,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         let trace_cam = if parse_vec3_csv(eye_csv.clone()) is .Some(ev) && parse_vec3_csv(look_csv.clone()) is .Some(lv) {
             Camera.look_at(ev, lv, width, height)
         } else {
-            let eye = phys.eye_pos()
+            let eye = own_eye
             Camera.look_at(eye, math.Vec3.new(eye.x - 18.0f32, eye.y - 3.5f32, eye.z - 22.0f32), width, height)
         }
         run_input_trace_on_conn(mut conn, world, assets.registry, trace_cam, width, height, selected_slot, input_trace_path)
@@ -836,7 +836,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let cam = if parse_vec3_csv(eye_csv) is .Some(ev) && parse_vec3_csv(look_csv) is .Some(lv) {
         Camera.look_at(ev, lv, width, height)
     } else {
-        let eye = phys.eye_pos()
+        let eye = own_eye
         let tgt = math.Vec3.new(eye.x - 18.0f32, eye.y - 3.5f32, eye.z - 22.0f32)
         Camera.look_at(eye, tgt, width, height)
     }
@@ -933,7 +933,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     world.needles.show_all(mut live_container, holder, selected_slot.to_u64())
     let hand = HandMoment {
         main: live_container.hotbar_item(selected_slot), off: live_container.off_hand_item(), using: if live_using_item { 1u8 } else { 0u8 }, use_ticks: 20.0f32,
-        main_raised: 1.0f32, off_raised: 1.0f32, swing: vm_swing, walk_bob_phase: 0.0f32, walk_bob_amp: 0.0f32, slim_arms: player_is_slim,
+        main_raised: 1.0f32, off_raised: 1.0f32, swing: vm_swing, slim_arms: player_is_slim,
     }
     let vm_tris = upload_hand(cam, mut world, assets.registry, mut hand)
     if !live_player_dead && !is_scoping && (eye_in_water || eye_in_lava) {
@@ -976,7 +976,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let who = ParticlePlayer {
         eye: (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()),
         feet: (cam.position.x.to_f64(), cam.position.y.to_f64() - 1.62, cam.position.z.to_f64()),
-        motion: (0.0, 0.0, 0.0), sprinting: false, rain_level: live_rain_level, thunder_level: live_thunder_level,
+        rain_level: live_rain_level, thunder_level: live_thunder_level,
     }
     for _ in 0u32..40u32 { particles.tick(world, assets.registry, who) }
     let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
@@ -1019,7 +1019,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         loaded_chunks: world.loaded_chunks.len(),
         flying: false,
         sneaking: false,
-        on_ground: phys.on_ground,
+        on_ground: own.mover.on_ground,
         show_f3,
         show_survival_hud: show_surv_hud,
         ticks: world.anim_ticks.to_u64(),
@@ -1269,8 +1269,9 @@ priv fn run_interactive_window_client(
 
     let world = VoxelWorld.new(); world.video = VideoOptions.kept()
     world.learn_colliders(assets.registry)
-    let phys = PlayerPhysics.new(math.Vec3.new(0.5f32, 72.0f32, 0.5f32), false)
-    let cam = Camera.look_at(phys.eye_pos(), math.Vec3.new(8.5f32, 72.0f32, 8.5f32), width, height)
+    let own = OwnPlayer.new([0.5, 72.0, 0.5])
+    let lives: u64 = 0u64
+    let cam = Camera.look_at(own.eye_at(1.0f32), math.Vec3.new(8.5f32, 72.0f32, 8.5f32), width, height)
     let placed_from_server = false
     let selected_slot: u32 = 2u32
     let held_name_item: i32 = 0
@@ -1293,7 +1294,6 @@ priv fn run_interactive_window_client(
     let cur_h = height
     let display_fps: i64 = 0i64
     let last_frame_ns = std.sys.Clock.now()
-    let last_pos_send_ns = last_frame_ns
     let last_hud_ns = last_frame_ns
     let frames_in_window: u64 = 0u64
     let connected = true
@@ -1303,7 +1303,7 @@ priv fn run_interactive_window_client(
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let particles = ParticleGame.new(std.sys.Clock.now()); let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
-    let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now()); let portal = PortalEffect {}; let footsteps = Footsteps { last: phys.feet_pos }; let followers = EntitySounds {};
+    let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now()); let portal = PortalEffect {}; let followers = EntitySounds {};
     if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
@@ -1382,7 +1382,7 @@ priv fn run_interactive_window_client(
                 focus_press(widgets.view_of(), mut menu_focus, st.cursor_x / 2, st.cursor_y / 2)
                 if action == ACTION_BACK_TO_GAME { paused = false }
                 if action == ACTION_TURN {
-                    if is_world_setup_screen(menu_name) || is_block_editor(menu_name) || is_book_screen(menu_name) || is_report_screen(menu_name) { menu_turned.push(opens.clone()) }
+                    if is_world_setup_screen(menu_name) || is_block_editor(menu_name) || is_book_screen(menu_name) || menu_name == "EditServerScreen" || is_report_screen(menu_name) { menu_turned.push(opens.clone()) }
                     let video = world.video
                     video.press(opens)
                     if video != world.video && !video.keep() { write_line("the video settings could not be kept for next time") }
@@ -1448,21 +1448,17 @@ priv fn run_interactive_window_client(
             }
             if conn.pos_synced_from_server {
                 conn.pos_synced_from_server = false
-                let sx = conn.player_x.to_f32(); let sy = conn.player_y.to_f32(); let sz = conn.player_z.to_f32()
-                phys.feet_pos = math.Vec3.new(sx, sy, sz)
-                phys.vel = math.Vec3.ZERO
-                let yr = conn.player_yaw * 0.017453292f32
-                let pr = conn.player_pitch * 0.017453292f32
-                let cp = std.f32.cos(pr)
-                let look_dir = math.Vec3.new(-std.f32.sin(yr) * cp, -std.f32.sin(pr), std.f32.cos(yr) * cp)
-                cam = Camera.look_at(phys.eye_pos(), phys.eye_pos().add(look_dir), cur_w, cur_h)
+                own.put(conn.player_x, conn.player_y, conn.player_z, conn.move_kept)
+                cam.yaw_rad = conn.player_yaw * 0.017453292f32
+                cam.pitch_rad = conn.player_pitch * 0.017453292f32
+                cam.position = own.eye_at(1.0f32)
                 if !placed_from_server {
                     let _ = conn.send_set_held_item(selected_slot)
                     placed_from_server = true
                 }
             }
-            if conn.combat.has_pending_vel { phys.vel = conn.combat.pending_vel; conn.combat.has_pending_vel = false }
-            if conn.combat.abilities_synced { phys.flying = (conn.combat.abilities_flags & 2u8) != 0u8; conn.combat.abilities_synced = false }
+            if conn.respawn_count != lives { lives = conn.respawn_count; let at = own.mover.at; own.start_over(at) }
+            own.obey(mut conn)
             if conn.combat.has_forced_hotbar { selected_slot = conn.combat.forced_hotbar_slot; conn.combat.has_forced_hotbar = false }
         }
         let now = std.sys.Clock.now(); let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
@@ -1475,33 +1471,32 @@ priv fn run_interactive_window_client(
         if held_now != held_name_item { held_name_item = held_now; held_name_left = 2.0f32 } else if held_name_left > 0.0f32 { held_name_left -= dt }
         let held_name_alpha = if held_name_left >= 0.5f32 { 1.0f32 } else if held_name_left > 0.0f32 { held_name_left / 0.5f32 } else { 0.0f32 }
         anim_time_sec += dt
-        cam.roll_rad = conn.combat.step_hurt_tilt(dt); cam.step_sprint_fov(phys.sprinting, dt); world.items_bob_apart = true; step_entity_lerps(mut world, dt)
+        cam.roll_rad = conn.combat.step_hurt_tilt(dt); cam.step_sprint_fov(own.mover.sprinting, dt); world.items_bob_apart = true; step_entity_lerps(mut world, dt)
         ease_axolotls(mut world, anim_time_sec * 20.0f32)
-        tick_accum_sec += dt
-        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; needle_ticks += 1u32; vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
+        // Ten ticks at most are caught up with after a stall.
+        tick_accum_sec += if raw_dt > 0.5 { 0.5f32 } else { raw_dt.to_f32() }
+        let ui_open = conn.container.is_open() || chat_input.open || paused
+        let auto_jump = (setting_value(settings.view_of(), "autoJump") ?? "false") == "true"
+        let given: Vec<SoundCue> = []
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; needle_ticks += 1u32
+            let riding: Option<[f64; 3]> = if conn.combat.riding_vehicle_eid > 0 && world.entities.lookup(conn.combat.riding_vehicle_eid) is .Some(veh) { .Some([veh.x, veh.y + 0.5, veh.z]) } else { .None }
+            if connected { connected = tick_own(mut own, mut world, assets.registry, mut particles.engine, mut conn, mut followers, mut given, st, cam, riding, ui_open, auto_jump) }
+            vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
             let ears = Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() }
-            soundscape.tick(mut sounds, world, assets.registry.particle_art.facts, ears, Hearer { feet: phys.feet_pos, eye: phys.eye_pos(), game_mode: conn.game_mode, boss_music: conn.boss_bar.active && (conn.boss_bar.flags & 2u8) != 0u8 })
-            let in_portal = player_in_portal(world, phys.feet_pos)
+            soundscape.tick(mut sounds, world, assets.registry.particle_art.facts, ears, Hearer { feet: own.feet(), eye: own.eye_at(1.0f32), game_mode: conn.game_mode, boss_music: conn.boss_bar.active && (conn.boss_bar.flags & 2u8) != 0u8 })
+            let in_portal = own.mover.near_portal()
             // A portal shuts whatever screen is open over it.
             if in_portal && !paused {
                 chat_input.open = false
                 if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
             }
-            let queasy = conn.mob_effects.has(EFFECT_NAUSEA) && (conn.mob_effects.duration[8u64] < 0 || conn.mob_effects.duration[8u64] >= 60)
+            portal.intensity = own.mover.spin
             let swirl: Vec<SoundCue> = []
-            portal.tick(in_portal, queasy, mut sounds.dice, mut swirl)
-            footsteps.tick(world, Footing {
-                feet: phys.feet_pos, on_ground: phys.on_ground, flying: phys.flying, sneaking: phys.sneaking, fell: phys.landed_fall,
-                climbing: aabb_on_climbable(world, phys.feet_pos.x, phys.feet_pos.y, phys.feet_pos.z),
-            }, mut swirl)
-            phys.landed_fall = 0.0f32
-            let ears_under = is_water_state(world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z)))
-            followers.tick(mut world, Rider { vehicle: conn.combat.riding_vehicle_eid, underwater: ears_under }, mut swirl)
+            let v = own.mover.v
+            followers.tick(mut world, Rider { vehicle: conn.combat.riding_vehicle_eid, underwater: own.mover.under_water, gliding: own.mover.gliding, rush: (v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]).to_f32() }, mut swirl)
             while (try swirl.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         }
-        let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
-
-        let ui_open = conn.container.is_open() || chat_input.open || paused
+        while (try given.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         if conn.container.kind == CONTAINER_CREATIVE {
             let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
             let (at_x, at_y) = ((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32())
@@ -1551,31 +1546,19 @@ priv fn run_interactive_window_client(
             conn.container.recipes.typing = false; conn.container.recipes.button_focused = false
             cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32 })
 
-            if conn.combat.riding_vehicle_eid > 0 && world.entities.lookup(conn.combat.riding_vehicle_eid) is .Some(veh) {
-                phys.feet_pos = math.Vec3.new(veh.x.to_f32(), veh.y.to_f32() + 0.5f32, veh.z.to_f32()); phys.vel = math.Vec3.ZERO; cam.position = phys.eye_pos()
-                // Holding jump charges a saddled mount's bar; letting go sends the jump.
+            // Holding jump charges a saddled mount's bar; letting go sends the jump.
+            if conn.combat.riding_vehicle_eid > 0 {
                 if st.up { jump_held_sec += dt } else if jump_held_sec > 0.0f32 {
                     if connected { connected = conn.send_riding_jump(riding_jump_scale((jump_held_sec * 20.0f32).to_i64().to_i32())) }
                     jump_held_sec = 0.0f32
                 }
-                if connected && conn.phase == ClientPhase.Play && (st.down || st.up || st.forward || st.backward || st.left || st.right) {
-                    let sw = (if st.left { 1.0f32 } else { 0.0f32 }) - (if st.right { 1.0f32 } else { 0.0f32 })
-                    let fw = (if st.forward { 1.0f32 } else { 0.0f32 }) - (if st.backward { 1.0f32 } else { 0.0f32 })
-                    connected = conn.send_player_input(sw, fw, st.up, st.down)
-                }
-            } else if world.loaded_chunks.len() > 0u64 {
-                let was_fly = phys.flying; let was_snk = phys.sneaking; let was_spr = phys.sprinting
-                phys.step(world, assets.registry, cam.flat_forward(), cam.right(), PlayerControlInput { forward: st.forward, backward: st.backward, left: st.left, right: st.right, jump_up: st.up, sneak_down: st.down, sprint: st.sprint, toggle_fly: st.toggle_fly, dt_sec: dt })
-                if connected && conn.phase == ClientPhase.Play {
-                    if phys.flying != was_fly { connected = conn.send_player_abilities(phys.flying) }
-                    if phys.sneaking != was_snk { connected = conn.send_player_command(if phys.sneaking { PLAYER_CMD_PRESS_SHIFT } else { PLAYER_CMD_RELEASE_SHIFT }) }
-                    if phys.sprinting != was_spr { connected = conn.send_player_command(if phys.sprinting { PLAYER_CMD_START_SPRINTING } else { PLAYER_CMD_STOP_SPRINTING }) }
-                }
-                phys.feet_pos = conn.combat.clamp_to_world_border(phys.feet_pos); cam.position = phys.eye_pos()
             }
         }
-        let hspeed = std.f32.sqrt(phys.vel.x * phys.vel.x + phys.vel.z * phys.vel.z); mining.step_walk_bob(hspeed, phys.on_ground && !phys.flying, dt)
-        let (bob_x, bob_y) = compute_view_bob_offset(mining.walk_bob_phase, mining.walk_bob_amp); cam.position = phys.eye_pos().add(cam.right().scale(bob_x)).add(math.Vec3.new(0.0f32, bob_y, 0.0f32))
+        let part = tick_accum_sec * 20.0f32
+        cam.position = own.eye_at(part)
+        let (stride, swing) = own.stride(part)
+        cam.stride = stride
+        cam.swing = if (setting_value(settings.view_of(), "bobView") ?? "true") == "true" { swing } else { 0.0f32 }
 
         let hit_opt = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
         let ent_max_d = match hit_opt { .Some(h) => if h.dist < ENTITY_REACH_BLOCKS { h.dist } else { ENTITY_REACH_BLOCKS }, .None => ENTITY_REACH_BLOCKS }
@@ -1588,10 +1571,10 @@ priv fn run_interactive_window_client(
                 conn.combat.player_dead = false; connected = conn.send_respawn_request()
             } else if st.lmb_clicked && ent_hit is .Some(eh) {
                 mining.trigger_swing()
-                if connected && conn.phase == ClientPhase.Play { connected = conn.send_attack_entity(eh.entity_id, phys.sneaking) }
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_attack_entity(eh.entity_id, own.mover.keys.sneak) }
             } else if st.rmb_clicked && ent_hit is .Some(eh) {
                 mining.trigger_swing()
-                if connected && conn.phase == ClientPhase.Play { connected = conn.send_interact_entity(eh.entity_id, phys.sneaking) }
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_interact_entity(eh.entity_id, own.mover.keys.sneak) }
             } else if is_creative {
                 let _ = mining.step_dig(false, .None, dt)
                 if hit_opt is .Some(hit) && st.lmb_clicked {
@@ -1631,7 +1614,7 @@ priv fn run_interactive_window_client(
                     } else {
                         mining.trigger_swing()
                         let held_it = conn.container.hotbar_item(selected_slot)
-                        if !held_it.is_empty() && predict_place(mut world, held_it.item_id, hit, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), phys.sneaking, phys.feet_pos) is .Some(put) {
+                        if !held_it.is_empty() && predict_place(mut world, held_it.item_id, hit, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), own.mover.keys.sneak, own.feet()) is .Some(put) {
                             blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16_wrapping(), put.pos.x, put.pos.y, put.pos.z))
                         }
                         if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
@@ -1671,7 +1654,7 @@ priv fn run_interactive_window_client(
 
         let active_using_item = conn.self_using_item || local_using_item
         use_ticks = if active_using_item { use_ticks + dt * 20.0f32 } else { 0.0f32 }
-        let holder = Holder { id: conn.entity_id, x: phys.feet_pos.x.to_f64(), y: phys.feet_pos.y.to_f64(), z: phys.feet_pos.z.to_f64(), yaw_deg: cam.to_mc_yaw_deg(), dimension: world.dimension, fishing: world.entities.get_view(world.own_bobber) is .Some(_) }
+        let holder = Holder { id: conn.entity_id, x: own.mover.at[0u64], y: own.mover.at[1u64], z: own.mover.at[2u64], yaw_deg: cam.to_mc_yaw_deg(), dimension: world.dimension, fishing: world.entities.get_view(world.own_bobber) is .Some(_) }
         for _ in 0u32..needle_ticks {
             let luck = (particles.engine.random.double(), particles.engine.random.double(), particles.engine.random.double())
             world.needles.tick(holder, conn.time_of_day, luck)
@@ -1679,17 +1662,9 @@ priv fn run_interactive_window_client(
         needle_ticks = 0u32
         let hand = HandMoment {
             main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: if active_using_item { 1u8 } else { 0u8 }, use_ticks,
-            main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, walk_bob_phase: mining.walk_bob_phase, walk_bob_amp: mining.walk_bob_amp, slim_arms: conn.container.player_slim,
+            main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, slim_arms: conn.container.player_slim,
         }
         let _ = upload_hand(cam, mut world, assets.registry, mut hand)
-
-        if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
-            last_pos_send_ns = now
-            connected = conn.send_player_pos_rot(
-                phys.feet_pos.x.to_f64(), phys.feet_pos.y.to_f64(), phys.feet_pos.z.to_f64(),
-                cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), phys.on_ground,
-            )
-        }
 
         let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let rd_chunks = if conn.view_distance >= 2u8 && conn.view_distance <= 32u8 { conn.view_distance.to_u32() } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
@@ -1705,12 +1680,11 @@ priv fn run_interactive_window_client(
             dig_ticks = if mining.active { dig_ticks + 1u32 } else { 0u32 }
             if mining.active { particles.engine.crack_block(world, assets.registry, mining.bx, mining.by, mining.bz, mining.face_id.to_u32()) }
         }
-        let feet = phys.feet_pos
+        let feet = own.feet()
         let who = ParticlePlayer {
             eye: (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()),
             feet: (feet.x.to_f64(), feet.y.to_f64(), feet.z.to_f64()),
-            motion: (phys.vel.x.to_f64() / 20.0, phys.vel.y.to_f64() / 20.0, phys.vel.z.to_f64() / 20.0),
-            sprinting: phys.sprinting && phys.on_ground, rain_level: conn.rain_level, thunder_level: conn.thunder_level,
+            rain_level: conn.rain_level, thunder_level: conn.thunder_level,
         }
         let (pr, pu) = (cam.right(), cam.up())
         let heard: Vec<SoundCue> = []
@@ -1723,7 +1697,7 @@ priv fn run_interactive_window_client(
         if chat_input.open && st.scroll_delta != 0 { chat_scroll = if st.scroll_delta > 0 { chat_scroll + 1u64 } else if chat_scroll > 0u64 { chat_scroll - 1u64 } else { 0u64 } } else if !chat_input.open { chat_scroll = 0u64 }
         let chat_copy = slice_chat_history_window(conn.chat_messages.view_of(), chat_scroll, 12u64)
         let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
-        let feet_blk = world.get_block(floor_f32_to_i32(phys.feet_pos.x), floor_f32_to_i32(phys.feet_pos.y), floor_f32_to_i32(phys.feet_pos.z))
+        let feet_blk = world.get_block(floor_f32_to_i32(own.feet().x), floor_f32_to_i32(own.feet().y), floor_f32_to_i32(own.feet().z))
         let feet_in_fire = (feet_blk >= 2_360u16 && feet_blk <= 2_872u16) || is_lava_state(feet_blk)
         let is_uw = is_water_state(eye_blk) || conn.air < 300
         let win_nameplates = project_all_entity_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
@@ -1733,9 +1707,9 @@ priv fn run_interactive_window_client(
         world.needles.show_all(mut hud.container, holder, selected_slot.to_u64())
         hud.fps = display_fps
         hud.held_name_alpha = held_name_alpha
-        hud.pos_x = phys.feet_pos.x; hud.pos_y = phys.feet_pos.y; hud.pos_z = phys.feet_pos.z
+        hud.pos_x = feet.x; hud.pos_y = feet.y; hud.pos_z = feet.z
         hud.visible_chunks = vis_chunks
-        hud.flying = phys.flying; hud.sneaking = phys.sneaking; hud.on_ground = phys.on_ground
+        hud.flying = own.mover.flying; hud.sneaking = own.mover.crouching; hud.on_ground = own.mover.on_ground
         hud.show_f3 = show_f3
         hud.underwater = is_uw
         hud.jump_scale = riding_jump_scale((jump_held_sec * 20.0f32).to_i64().to_i32())
