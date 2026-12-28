@@ -13,6 +13,9 @@ pub const CONTAINER_ENCHANTING: u8 = 6u8
 pub const CONTAINER_DYNAMIC: u8 = 7u8
 
 // Exact Protocol 767 `net/minecraft/world/inventory/MenuType` registry IDs (verified via javap -c).
+pub const WINDOW_TYPE_GENERIC_9X1: i32 = 0
+pub const WINDOW_TYPE_BEACON: i32 = 9
+pub const WINDOW_TYPE_MERCHANT: i32 = 19
 pub const WINDOW_TYPE_GENERIC_9X3: i32 = 2
 pub const WINDOW_TYPE_GENERIC_9X6: i32 = 5
 pub const WINDOW_TYPE_GENERIC_3X3: i32 = 6
@@ -435,6 +438,22 @@ pub fn ContainerScreenState.open_server_window(
                 st.open_slots[n_top + i] = st.player_slots[9u64 + i]
             }
         }
+    } else if chest_rows(window_type) > 0u32 || window_type == WINDOW_TYPE_BEACON || window_type == WINDOW_TYPE_MERCHANT {
+        st.kind = CONTAINER_DYNAMIC
+        st.dynamic_wtype = window_type
+        st.dynamic_tex_path = ""
+        let rows = chest_rows(window_type)
+        let (n_top, ph) = if window_type == WINDOW_TYPE_BEACON { (1u64, 219u32) }
+            else if window_type == WINDOW_TYPE_MERCHANT { (3u64, 166u32) }
+            else { ((rows * 9u32).to_u64(), 114u32 + rows * 18u32) }
+        st.dynamic_panel_h = ph
+        st.title = if title.is_empty() { "Chest" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(n_top + 36u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[n_top + i] = st.player_slots[9u64 + i]
+            }
+        }
     } else {
         st.kind = CONTAINER_CHEST_27
         st.dynamic_tex_path = ""
@@ -447,6 +466,18 @@ pub fn ContainerScreenState.open_server_window(
             }
         }
     }
+}
+
+/// The rows of a generic chest window that has no kind of its own (9x1, 9x2, 9x4, 9x5); 0 for any other window.
+/// @derived net/minecraft/world/inventory/MenuType
+fn chest_rows(window_type: i32) -> u32 {
+    match window_type { 0 => 1u32, 1 => 2u32, 3 => 4u32, 4 => 5u32, _ => 0u32 }
+}
+
+/// `imageWidth` of a `CONTAINER_DYNAMIC` window.
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen & MerchantScreen
+fn dynamic_panel_w(window_type: i32) -> f32 {
+    if window_type == WINDOW_TYPE_BEACON { 230.0f32 } else if window_type == WINDOW_TYPE_MERCHANT { 276.0f32 } else { 176.0f32 }
 }
 
 pub fn ContainerScreenState.close(mut st: ContainerScreenState) {
@@ -804,7 +835,10 @@ pub fn container_slot_gui_pos(kind: u8, slot_idx: u64) -> Option<(f32, f32)> {
 /// Exact Vanilla 1.21.1 slot pixel offsets for all 10 `CONTAINER_DYNAMIC` menu types.
 /// @derived net/minecraft/world/inventory/BrewingStandMenu & LoomMenu & AnvilMenu & GrindstoneMenu & SmithingMenu & StonecutterMenu & CartographyTableMenu & HopperMenu & DispenserMenu & CrafterMenu
 pub fn dynamic_container_slot_gui_pos(wtype: i32, panel_h: u32, slot_idx: u64) -> Option<(f32, f32)> {
+    let rows = chest_rows(wtype)
     let n_top: u64 = match wtype {
+        WINDOW_TYPE_BEACON => 1u64,
+        WINDOW_TYPE_MERCHANT => 3u64,
         WINDOW_TYPE_BREWING_STAND => 5u64,
         WINDOW_TYPE_LOOM => 4u64,
         WINDOW_TYPE_ANVIL => 3u64,
@@ -816,7 +850,27 @@ pub fn dynamic_container_slot_gui_pos(wtype: i32, panel_h: u32, slot_idx: u64) -
         WINDOW_TYPE_GENERIC_3X3 => 9u64,
         WINDOW_TYPE_CRAFTER_3X3 => 10u64,
         WINDOW_TYPE_SHULKER_BOX => 27u64,
-        _ => 0u64,
+        _ => (rows * 9u32).to_u64(),
+    }
+    if wtype == WINDOW_TYPE_BEACON || wtype == WINDOW_TYPE_MERCHANT {
+        // `BeaconMenu` & `MerchantMenu`: the inventory's left edge and top, and the hotbar's top.
+        let (x, y, hot) = if wtype == WINDOW_TYPE_BEACON { (36.0f32, 137.0f32, 195.0f32) } else { (108.0f32, 84.0f32, 142.0f32) }
+        if slot_idx < n_top {
+            if wtype == WINDOW_TYPE_BEACON { return .Some((136.0f32, 110.0f32)) }
+            return .Some((if slot_idx == 0u64 { 136.0f32 } else if slot_idx == 1u64 { 162.0f32 } else { 220.0f32 }, 37.0f32))
+        }
+        let k = slot_idx - n_top
+        if k >= 36u64 { return .None }
+        return .Some((x + (k % 9u64).to_f32() * 18.0f32, if k < 27u64 { y + (k / 9u64).to_f32() * 18.0f32 } else { hot }))
+    }
+    if rows > 0u32 {
+        if slot_idx < n_top {
+            return .Some((8.0f32 + (slot_idx % 9u64).to_f32() * 18.0f32, 18.0f32 + (slot_idx / 9u64).to_f32() * 18.0f32))
+        }
+        let k = slot_idx - n_top
+        if k >= 36u64 { return .None }
+        let top = (31u32 + rows * 18u32).to_f32()
+        return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, if k < 27u64 { top + (k / 9u64).to_f32() * 18.0f32 } else { top + 58.0f32 }))
     }
     if slot_idx < n_top {
         if wtype == WINDOW_TYPE_SHULKER_BOX {
@@ -907,7 +961,8 @@ pub fn container_hit_test_slot(
     my: f32,
 ) -> i32 {
     if !st.is_open() { return -1 }
-    let (pw, ph0) = container_panel_size(st.kind)
+    let (pw0, ph0) = container_panel_size(st.kind)
+    let pw = if st.kind == CONTAINER_DYNAMIC { dynamic_panel_w(st.dynamic_wtype) } else { pw0 }
     let ph = if st.kind == CONTAINER_DYNAMIC { st.dynamic_panel_h.to_f32() } else { ph0 }
     let px = ((sw / gui_scale - pw) * 0.5f32).to_i32().to_f32() * gui_scale
     let py = ((sh / gui_scale - ph) * 0.5f32).to_i32().to_f32() * gui_scale
@@ -1268,10 +1323,11 @@ pub fn append_container_overlay_mesh(
     if !st.is_open() { return }
 
     // 1. Authentic Minecraft dimmed translucent backdrop behind the open container over the 3D scene
-    push_solid_rect(mut verts, mut inds, sw, sh, 0.0f32, 0.0f32, sw, sh, 0.04f32, 0.04f32, 0.05f32, 0.56f32)
+    push_transparent_background(mut verts, mut inds)
 
     let loc_title = translate_chat_line(st.title.clone(), reg.lang_en_us)
-    let (pw, ph0) = container_panel_size(st.kind)
+    let (pw0, ph0) = container_panel_size(st.kind)
+    let pw = if st.kind == CONTAINER_DYNAMIC { dynamic_panel_w(st.dynamic_wtype) } else { pw0 }
     let ph = if st.kind == CONTAINER_DYNAMIC { st.dynamic_panel_h.to_f32() } else { ph0 }
     let panel_w = pw * gui_scale
     let panel_h = ph * gui_scale
@@ -1515,6 +1571,16 @@ pub fn append_container_overlay_mesh(
                 reg,
             )
         }
+    } else if st.kind == CONTAINER_DYNAMIC && (st.dynamic_wtype == WINDOW_TYPE_BEACON || st.dynamic_wtype == WINDOW_TYPE_MERCHANT) {
+        // Its own screen draws the panel, then the slots over it.
+        return
+    } else if st.kind == CONTAINER_DYNAMIC && chest_rows(st.dynamic_wtype) > 0u32 {
+        // `ContainerScreen.renderBg`: the rows from the top of `generic_54.png`, the inventory from 126 down it.
+        let top = chest_rows(st.dynamic_wtype) * 18u32 + 17u32
+        push_sprite_rect(mut verts, mut inds, sw, sh, panel_x, panel_y, panel_w, top.to_f32() * gui_scale, SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y, SPRITE_GUI_CHEST_W, top, 1.0f32)
+        push_sprite_rect(mut verts, mut inds, sw, sh, panel_x, panel_y + top.to_f32() * gui_scale, panel_w, 96.0f32 * gui_scale, SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y + 126u32, SPRITE_GUI_CHEST_W, 96u32, 1.0f32)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, loc_title.clone(), 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + (st.dynamic_panel_h.to_i32() - 94).to_f32() * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
     } else if st.kind == CONTAINER_DYNAMIC {
         push_sprite_rect(
             mut verts, mut inds, sw, sh,
@@ -1607,6 +1673,18 @@ pub fn append_container_overlay_mesh(
         }
     }
 
+    push_window_slots(mut verts, mut inds, sw, sh, gui_scale, st, reg)
+}
+
+/// The slots' items and the hovered slot's highlight.
+pub fn push_window_slots(
+    mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, gui_scale: f32, st: ContainerScreenState, reg: BakedRegistry,
+) {
+    let (pw0, ph0) = container_panel_size(st.kind)
+    let pw = if st.kind == CONTAINER_DYNAMIC { dynamic_panel_w(st.dynamic_wtype) } else { pw0 }
+    let ph = if st.kind == CONTAINER_DYNAMIC { st.dynamic_panel_h.to_f32() } else { ph0 }
+    let panel_x = ((sw / gui_scale - pw) * 0.5f32).to_i32().to_f32() * gui_scale
+    let panel_y = ((sh / gui_scale - ph) * 0.5f32).to_i32().to_f32() * gui_scale
     // 3. Draw every live populated slot item + count badge + hover highlight!
     // `MouseHandler.releaseMouse()` (bc 13..46) centers the cursor at `(sw/2, sh/2)` on screen open.
     let eff_hov: i32 = if st.hovered_slot >= 0 {
