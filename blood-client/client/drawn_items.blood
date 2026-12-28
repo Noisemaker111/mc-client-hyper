@@ -1,0 +1,109 @@
+/// Items lying or flying in the world, drawn as `ItemRenderer` draws them in the `ground` pose.
+namespace voxel_client
+
+/// What a thrown thing looks like until the server names its item, its size, and whether it glows.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderers & net/minecraft/world/entity/projectile/ThrowableItemProjectile.getDefaultItem
+pub fn thrown_item(entity_type: i32) -> Option<(i32, f32, bool)> {
+    if entity_type == ENTITY_TYPE_SNOWBALL { return .Some((912, 1.0f32, false)) }
+    if entity_type == ENTITY_TYPE_EGG { return .Some((927, 1.0f32, false)) }
+    if entity_type == ENTITY_TYPE_ENDER_PEARL { return .Some((993, 1.0f32, false)) }
+    if entity_type == ENTITY_TYPE_EXPERIENCE_BOTTLE { return .Some((1_088, 1.0f32, false)) }
+    if entity_type == ENTITY_TYPE_POTION { return .Some((1_158, 1.0f32, false)) }
+    if entity_type == ENTITY_TYPE_EYE_OF_ENDER { return .Some((1_006, 1.0f32, true)) }
+    if entity_type == ENTITY_TYPE_FIREBALL { return .Some((1_089, 3.0f32, true)) }
+    if entity_type == ENTITY_TYPE_SMALL_FIREBALL { return .Some((1_089, 0.75f32, true)) }
+    .None
+}
+
+/// How many copies a stack on the ground shows.
+/// @derived net/minecraft/client/renderer/entity/ItemEntityRenderer.getRenderedAmount
+pub fn shown_item_count(count: i32) -> u8 {
+    if count <= 1 { 1u8 } else if count <= 16 { 2u8 } else if count <= 32 { 3u8 } else if count <= 48 { 4u8 } else { 5u8 }
+}
+
+/// `ItemEntity.bobOffs`: each client starts an item's bob and spin wherever its own dice fall.
+pub fn item_bob_start(entity_id: i32) -> f32 {
+    let mixed = (entity_id.to_i64().to_u64() ^ 25_214_903_917u64).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    ((mixed >> 40u64) & 0xffffu64).to_f32() / 65_536.0f32 * 6.2831855f32
+}
+
+/// The light at an item's eyes, which stand a fifth of a block up.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderer.getPackedLightCoords
+priv fn item_light(world: VoxelWorld, ent: RemoteEntity) -> (u8, u8) {
+    let (sky, blk) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.2125f32), floor_f32_to_i32(ent.z.to_f32()))
+    (vanilla_light_to_u8(sky.to_f32()), vanilla_light_to_u8(blk.to_f32()))
+}
+
+/// One item under `pose` in its model's `ground` transform.
+/// @derived net/minecraft/client/renderer/entity/ItemRenderer.render
+priv fn emit_ground_item(mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, item: u16, pose: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let at = pose.apply_item_transform(ground_transform(reg, item)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    if item == SHIELD_ITEM_STATE { return emit_shield(mut verts, mut inds, at, sky8, blk8) }
+    let shown = reg.resolve_item_state(item)
+    if shown >= 30_000u16 { return emit_item_model_generator_mesh(at, (shown - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds) }
+    append_posed_block_model(mut verts, mut inds, reg, shown, at, sky8, blk8)
+}
+
+priv const SHIELD_ITEM_STATE: u16 = 41_162u16
+
+/// How an item (`40_000 + id`, or a bare block state) stands on the ground.
+priv fn ground_transform(reg: BakedRegistry, item: u16) -> ItemDisplayTransform {
+    if item >= 40_000u16 && (item - 40_000u16).to_u64() < reg.item_grounds.len() { return reg.item_grounds[(item - 40_000u16).to_u64()] }
+    let block = ItemDisplayTransform.identity()
+    block.ty = 0.1875f32
+    block.sx = 0.25f32; block.sy = 0.25f32; block.sz = 0.25f32
+    block
+}
+
+/// Whether this client has anything to draw for an item: one without a model draws nothing, not someone else's cube.
+priv fn has_item_model(reg: BakedRegistry, item: u16) -> bool {
+    item == SHIELD_ITEM_STATE || reg.resolve_item_state(item) != STATE_AIR
+}
+
+/// A dropped item: bobbing, spinning, and as a heap of up to five for a stack.
+/// @derived net/minecraft/client/renderer/entity/ItemEntityRenderer.render & renderMultipleFromCount
+pub fn emit_dropped_item(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, seconds: f32) -> u64 {
+    if !has_item_model(reg, ent.item_state) { return 0u64 }
+    let (sky8, blk8) = item_light(world, ent)
+    let flat = reg.resolve_item_state(ent.item_state) >= 30_000u16
+    let size = ground_transform(reg, ent.item_state).sy
+    let start = if world.item_motion.lookup(ent.entity_id) is .Some(m) { m.bob_offs } else { 0.0f32 }
+    let bob = std.f32.sin(seconds * 2.0f32 + start) * 0.1f32 + 0.1f32
+    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + bob + 0.25f32 * size, ent.z.to_f32())
+        .mul(Pose4.rot_y(seconds + start))
+    let copies = (ent.villager_prof & 7u8).to_u32()
+    if copies == 0u32 { copies = 1u32 }
+    // `RandomSource.setSeed(item id)`, as `java.util.Random`.
+    let seed: u64 = (if ent.item_state >= 40_000u16 { (ent.item_state - 40_000u16).to_u64() } else { 0u64 }) ^ 25_214_903_917u64
+    if flat { pose = pose.mul(Pose4.translation(0.0f32, 0.0f32, -0.09375f32 * (copies - 1u32).to_f32() * 0.5f32 * size)) }
+    let quads: u64 = 0u64
+    for copy in 0u32..copies {
+        let at = pose
+        if copy > 0u32 {
+            let shift: [f32; 3] = [0.0f32; 3]
+            for i in 0u64..(if flat { 2u64 } else { 3u64 }) {
+                seed = seed.wrapping_mul(25_214_903_917u64).wrapping_add(11u64) & 281_474_976_710_655u64
+                shift[i] = ((seed >> 24u64).to_f32() / 16_777_216.0f32 * 2.0f32 - 1.0f32) * 0.15f32 * (if flat { 0.5f32 } else { 1.0f32 })
+            }
+            at = at.mul(Pose4.translation(shift[0u64], shift[1u64], shift[2u64]))
+        }
+        quads += emit_ground_item(mut verts, mut inds, reg, ent.item_state, at, sky8, blk8)
+        if flat { pose = pose.mul(Pose4.translation(0.0f32, 0.0f32, 0.09375f32 * size)) }
+    }
+    quads
+}
+
+/// A thrown item, turned fully to the camera.
+/// @derived net/minecraft/client/renderer/entity/ThrownItemRenderer.render
+pub fn emit_thrown_item(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry) -> u64 {
+    let .Some((item, size, glows)) = thrown_item(ent.entity_type) else { return 0u64 }
+    let shown = if ent.item_state == STATE_AIR { (40_000 + item).to_u16() } else { ent.item_state }
+    if !has_item_model(reg, shown) { return 0u64 }
+    let (sky8, blk8) = item_light(world, ent)
+    let d2r: f32 = 0.0174532925f32
+    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.scaling(size, size, size))
+        .mul(Pose4.rot_y(3.1415927f32 - world.view_yaw_deg * d2r))
+        .mul(Pose4.rot_x(-world.view_pitch_deg * d2r))
+    emit_ground_item(mut verts, mut inds, reg, shown, pose, sky8, if glows { 255u8 } else { blk8 })
+}

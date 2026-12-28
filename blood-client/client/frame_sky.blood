@@ -17,35 +17,291 @@ pub struct SkyMoment {
     /// A boss bar that thickens the fog, and one that darkens the screen.
     pub boss_fog: bool
     pub boss_darkens: bool
+    /// Ticks the eye has been under water, which it takes 600 of to see clearly there.
+    pub water_ticks: i32 = 600i32
+    /// The player's age in ticks, which the darkness effect pulses by.
+    pub player_age: f32 = -1.0f32
+    /// The brightness setting: 0 moody, 0.5 the default, 1 bright.
+    pub gamma: f32 = 0.5f32
+    /// How much brighter or dimmer block light flickers this tick.
+    pub flicker: f32 = 0.0f32
+}
+
+/// What the eye and the light do from tick to tick in the running game.
+pub struct EyeClock {
+    ticked_ns: u64 = 0u64
+    pub age: u64 = 0u64
+    pub water_ticks: i32 = 0i32
+    pub flicker: f32 = 0.0f32
+    dice: u64 = 0x9e37_79b9_7f4a_7c15u64
+}
+
+priv fn EyeClock.roll(mut c: EyeClock) -> f32 {
+    c.dice = c.dice ^ (c.dice << 13u64)
+    c.dice = c.dice ^ (c.dice >> 7u64)
+    c.dice = c.dice ^ (c.dice << 17u64)
+    (c.dice >> 40u64).to_f32() / 16_777_216.0f32
+}
+
+/// Runs the ticks passed since the last frame: eyes get used to water a tick at a time and lose it ten times as fast, and
+/// block light wavers.
+/// @derived net/minecraft/client/player/LocalPlayer.updateIsUnderwater & net/minecraft/client/renderer/LightTexture.tick
+pub fn EyeClock.advance(mut c: EyeClock, now_ns: u64, under_water: bool) {
+    let passed = (now_ns - c.ticked_ns) / 50_000_000u64
+    if c.ticked_ns == 0u64 || passed > 20u64 {
+        c.ticked_ns = now_ns
+        passed = 1u64
+    } else {
+        c.ticked_ns += passed * 50_000_000u64
+    }
+    c.age += passed
+    for _ in 0u64..passed {
+        c.water_ticks += if under_water { 1i32 } else { -10i32 }
+        if c.water_ticks < 0i32 { c.water_ticks = 0i32 } else if c.water_ticks > 600i32 { c.water_ticks = 600i32 }
+        c.flicker = (c.flicker + (c.roll() - c.roll()) * c.roll() * c.roll() * 0.1f32) * 0.9f32
+    }
+}
+
+/// A clear noon over the plains, behind the screens that have no world.
+pub fn SkyMoment.clear_noon() -> SkyMoment {
+    SkyMoment {
+        dim: DIM_OVERWORLD, biome_kind: BIOME_PLAINS, time_of_day: 6_000i64, rain_level: 0.0f32, thunder_level: 0.0f32, chunks: 8u32,
+        eye_block: 0u16, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false,
+    }
+}
+
+/// The colours behind and around the world.
+@derive(Copy)
+pub struct FrameAir {
+    pub fog_r: f32
+    pub fog_g: f32
+    pub fog_b: f32
+    pub sky_r: f32
+    pub sky_g: f32
+    pub sky_b: f32
+    /// The glow of sunrise and sunset; alpha 0 outside them.
+    pub glow_r: f32
+    pub glow_g: f32
+    pub glow_b: f32
+    pub glow_a: f32
+    /// How dark the opt-in sun shadows are; vanilla has none.
+    pub shadow_strength: f32
+}
+
+/// What `LightTexture.updateLightTexture` colours the light with, beside the dimension.
+@derive(Copy)
+pub struct FrameLight {
+    /// `ClientLevel.getSkyDarken`: 0.2 at night, 1 by day.
+    pub sky_darken: f32
+    pub night_vision: f32
+    /// The darkness effect's pulse, taken off every colour.
+    pub darkness: f32
+    pub boss_darken: f32
+    pub flicker: f32
+    /// The brightness setting less what the darkness effect takes.
+    pub gamma: f32
 }
 
 pub struct FrameSky {
     pub sun_dir: math.Vec3
-    pub sky: SkyCycleState
-    pub atmo: DimensionAtmosphere
+    pub atmo: FrameAir
+    pub light: FrameLight
     pub fog_start: f32
     pub fog_end: f32
+    /// Fog measured as a cylinder around the eye, not a sphere.
+    pub fog_cylinder: bool
+    /// Whether vanilla draws a sky at all; otherwise there is only fog behind the world.
+    pub sky_drawn: bool
+    pub star_brightness: f32
+    pub moon_phase: u32
 }
 
-/// `FogRenderer.setupColor`, `setupFog`, `ClientLevel.getSkyColor`, `getSkyDarken` and `renderSky`'s sun, for one frame.
-/// @derived net/minecraft/client/renderer/FogRenderer & net/minecraft/client/renderer/LevelRenderer.renderSky & net/minecraft/client/multiplayer/ClientLevel
+priv fn unit_f32(v: f32) -> f32 { if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v } }
+
+/// `DimensionType.timeOfDay` as an angle: the Nether is fixed at midnight and the End at noon.
+/// @derived net/minecraft/world/level/dimension/DimensionType.timeOfDay
+priv fn sky_angle(dim: u8, time_of_day: i64) -> f32 {
+    vanilla_celestial_angle_rad(if dim == DIM_NETHER { 18_000i64 } else if dim == DIM_END { 6_000i64 } else { time_of_day })
+}
+
+/// One wash of rain or thunder over a colour: towards its own grey, darkened to `grey`, by `most` at full strength.
+priv fn weathered(c: math.Vec3, level: f32, grey: f32, most: f32) -> math.Vec3 {
+    if level <= 0.0f32 { return c }
+    let dull = (c.x * 0.3f32 + c.y * 0.59f32 + c.z * 0.11f32) * grey
+    let keep = 1.0f32 - level * most
+    math.Vec3.new(c.x * keep + dull * (1.0f32 - keep), c.y * keep + dull * (1.0f32 - keep), c.z * keep + dull * (1.0f32 - keep))
+}
+
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+priv fn sky_colour(m: SkyMoment) -> math.Vec3 {
+    if m.dim == DIM_END { return math.Vec3.new(0.0f32, 0.0f32, 0.0f32) }
+    let bright = unit_f32(std.f32.cos(sky_angle(m.dim, m.time_of_day)) * 2.0f32 + 0.5f32)
+    let (r, g, b) = calculate_vanilla_sky_color(biome_temperature(m.biome_kind))
+    let clear = math.Vec3.new(r * bright, g * bright, b * bright)
+    weathered(weathered(clear, m.rain_level, 0.6f32, 0.75f32), m.thunder_level, 0.2f32, 0.75f32)
+}
+
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyDarken
+priv fn sky_darken(m: SkyMoment) -> f32 {
+    let day = unit_f32(std.f32.cos(sky_angle(m.dim, m.time_of_day)) * 2.0f32 + 0.2f32)
+    day * (1.0f32 - m.rain_level * 5.0f32 / 16.0f32) * (1.0f32 - m.thunder_level * 5.0f32 / 16.0f32) * 0.8f32 + 0.2f32
+}
+
+/// The biome's fog colour at this hour, before the sky mixes into it.
+/// @derived net/minecraft/client/renderer/DimensionSpecialEffects.getBrightnessDependentFogColor
+priv fn biome_fog_colour(m: SkyMoment) -> math.Vec3 {
+    if m.dim == DIM_NETHER { return rgb24(vanilla_nether_biome_fog_hex(m.biome_kind)) }
+    if m.dim == DIM_END { return rgb24(0xA080A0u32).scale(0.15f32) }
+    let day = unit_f32(std.f32.cos(sky_angle(m.dim, m.time_of_day)) * 2.0f32 + 0.5f32)
+    let c = rgb24(0xC0D8FFu32)
+    math.Vec3.new(c.x * (day * 0.94f32 + 0.06f32), c.y * (day * 0.94f32 + 0.06f32), c.z * (day * 0.91f32 + 0.09f32))
+}
+
+priv fn rgb24(hex: u32) -> math.Vec3 {
+    math.Vec3.new(((hex >> 16u32) & 255u32).to_f32() / 255.0f32, ((hex >> 8u32) & 255u32).to_f32() / 255.0f32, (hex & 255u32).to_f32() / 255.0f32)
+}
+
+/// Red, green, blue and strength of the glow around a low sun.
+/// @derived net/minecraft/client/renderer/DimensionSpecialEffects.getSunriseColor
+priv fn sunrise_glow(m: SkyMoment) -> (f32, f32, f32, f32) {
+    let height = std.f32.cos(sky_angle(m.dim, m.time_of_day))
+    if m.dim != DIM_OVERWORLD || height < -0.4f32 || height > 0.4f32 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let up = height / 0.4f32 * 0.5f32 + 0.5f32
+    let strength = 1.0f32 - (1.0f32 - std.f32.sin(up * 3.1415927f32)) * 0.99f32
+    (up * 0.3f32 + 0.7f32, up * up * 0.7f32 + 0.2f32, 0.2f32, strength * strength)
+}
+
+/// What the eye is in, as far as fog cares.
+/// @derived net/minecraft/client/Camera.getFluidInCamera
+@derive(Copy, Eq)
+priv enum EyeIn { Air, Water, Lava, PowderSnow }
+
+priv fn eye_in(block: u16) -> EyeIn {
+    if is_lava_state(block) { return EyeIn.Lava }
+    if is_water_state(block) { return EyeIn.Water }
+    if block == 22_318u16 { return EyeIn.PowderSnow }
+    EyeIn.Air
+}
+
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+priv fn fog_colour(cam: Camera, m: SkyMoment, eye: EyeIn, sky: math.Vec3, glow: (f32, f32, f32, f32)) -> math.Vec3 {
+    let c = biome_fog_colour(m)
+    match eye {
+        EyeIn.Water => { c = rgb24(vanilla_biome_water_fog_hex(m.biome_kind)) }
+        EyeIn.Lava => { return math.Vec3.new(0.6f32, 0.1f32, 0.0f32) }
+        EyeIn.PowderSnow => { c = math.Vec3.new(0.623f32, 0.734f32, 0.785f32) }
+        EyeIn.Air => {
+            if m.chunks >= 4u32 && glow.3 > 0.0f32 {
+                let towards = cam.forward().x * (if std.f32.sin(sky_angle(m.dim, m.time_of_day)) > 0.0f32 { -1.0f32 } else { 1.0f32 })
+                if towards > 0.0f32 { c = c.lerp(math.Vec3.new(glow.0, glow.1, glow.2), towards * glow.3) }
+            }
+            let near = std.f32.sqrt(std.f32.sqrt(0.25f32 + 0.75f32 * m.chunks.to_f32() / 32.0f32))
+            c = c.lerp(sky, 1.0f32 - near)
+            let rain = 1.0f32 - m.rain_level * 0.5f32
+            let thunder = 1.0f32 - m.thunder_level * 0.5f32
+            c = math.Vec3.new(c.x * rain * thunder, c.y * rain * thunder, c.z * (1.0f32 - m.rain_level * 0.4f32) * thunder)
+        }
+    }
+    // Black towards the bottom of the world, and under blindness and darkness wherever one is.
+    let floor: f32 = if m.dim == DIM_OVERWORLD { -64.0f32 } else { 0.0f32 }
+    let lit = unit_f32(if m.effects.has(MOB_EFFECT_BLINDNESS) || m.effects.has(MOB_EFFECT_DARKNESS) { 0.0f32 } else { (cam.position.y - floor) * 0.03125f32 })
+    if eye != EyeIn.PowderSnow { c = c.scale(lit * lit) }
+    if m.boss_darkens { c = math.Vec3.new(c.x * 0.7f32, c.y * 0.6f32, c.z * 0.6f32) }
+    let clear = if eye == EyeIn.Water {
+        vanilla_water_vision(m.water_ticks)
+    } else if m.effects.has(MOB_EFFECT_NIGHT_VISION) && !m.effects.has(MOB_EFFECT_DARKNESS) { 1.0f32 } else { 0.0f32 }
+    if c.x == 0.0f32 || c.y == 0.0f32 || c.z == 0.0f32 { return c }
+    let most = if c.x > c.y { c.x } else { c.y }
+    if c.z > most { most = c.z }
+    c.scale(1.0f32 - clear + clear / most)
+}
+
+/// Where the fog begins and ends, and whether it is a cylinder.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupFog
+priv fn fog_reach(m: SkyMoment, eye: EyeIn) -> (f32, f32, bool) {
+    let sight = m.chunks.to_f32() * 16.0f32
+    if sight < 32.0f32 { sight = 32.0f32 }
+    if eye == EyeIn.Lava { return if m.effects.has(MOB_EFFECT_FIRE_RESISTANCE) { (0.0f32, 5.0f32, false) } else { (0.25f32, 1.0f32, false) } }
+    if eye == EyeIn.PowderSnow { return (0.0f32, 2.0f32, false) }
+    if m.effects.has(MOB_EFFECT_BLINDNESS) { return (1.25f32, 5.0f32, false) }
+    if m.effects.has(MOB_EFFECT_DARKNESS) { return (11.25f32, 15.0f32, false) }
+    if eye == EyeIn.Water {
+        let seen = vanilla_water_vision(m.water_ticks)
+        let end = 96.0f32 * (if seen < 0.25f32 { 0.25f32 } else { seen })
+        // `BiomeTags.HAS_CLOSER_WATER_FOG`.
+        if m.biome_kind == BIOME_SWAMP || m.biome_kind == BIOME_MANGROVE_SWAMP { end = end * 0.85f32 }
+        return if end > sight { (-8.0f32, sight, true) } else { (-8.0f32, end, false) }
+    }
+    if m.dim == DIM_NETHER || m.boss_fog { return (sight * 0.05f32, (if sight > 192.0f32 { 192.0f32 } else { sight }) * 0.5f32, false) }
+    let edge = sight / 10.0f32
+    (sight - (if edge < 4.0f32 { 4.0f32 } else if edge > 64.0f32 { 64.0f32 } else { edge }), sight, true)
+}
+
+/// Everything about a frame's air and light.
+/// @derived net/minecraft/client/renderer/FogRenderer & net/minecraft/client/renderer/LevelRenderer.renderSky & net/minecraft/client/multiplayer/ClientLevel & net/minecraft/client/renderer/LightTexture.updateLightTexture
 pub fn frame_sky(cam: Camera, m: SkyMoment) -> FrameSky {
-    let sky = compute_sky_cycle(m.time_of_day, m.rain_level)
-    let boss = if m.boss_darkens { 0.90f32 } else { 1.0f32 }
-    sky.sky_light_scale = (compute_vanilla_sky_darken(m.dim, m.time_of_day, m.rain_level, m.thunder_level) * 0.95f32 + 0.05f32) * boss
-    let air = apply_vanilla_atmosphere_to_gpu(dimension_atmosphere_with_time(m.dim, m.biome_kind, sky), m.dim, m.biome_kind, m.time_of_day, m.rain_level, m.thunder_level, m.chunks)
-    let (seen, water_start, water_end, r, g, b, a) = apply_camera_fog_and_underwater(air, m.dim, m.biome_kind, m.time_of_day, m.chunks, cam.forward().x, is_water_state(m.eye_block))
-    if a > 0.001f32 { sky.twilight_factor = a; sky.sun_tint_r = r; sky.sun_tint_g = g; sky.sun_tint_b = b }
-    let (far_start, far_end) = compute_vanilla_gpu_fog_range(m.dim, m.chunks, m.boss_fog)
-    let wet = water_end > 0.0f32
-    let (atmo, fog_start, fog_end) = apply_fluid_and_effect_fog(seen, if wet { water_start } else { far_start }, if wet { water_end } else { far_end }, m.dim, m.eye_block, m.effects, m.boss_darkens)
-    FrameSky { sun_dir: vanilla_sun_dir(m.time_of_day), sky, atmo, fog_start, fog_end }
+    let eye = eye_in(m.eye_block)
+    let sky = sky_colour(m)
+    let glow = sunrise_glow(m)
+    let fog = fog_colour(cam, m, eye, sky, glow)
+    let (fog_start, fog_end, fog_cylinder) = fog_reach(m, eye)
+    let blind = m.effects.has(MOB_EFFECT_BLINDNESS) || m.effects.has(MOB_EFFECT_DARKNESS)
+    let dark: f32 = if m.effects.has(MOB_EFFECT_DARKNESS) { 1.0f32 } else { 0.0f32 }
+    let pulse = std.f32.cos(m.player_age * 3.1415927f32 * 0.025f32) * 0.45f32 * dark
+    let night = unit_f32(1.0f32 - (std.f32.cos(sky_angle(m.dim, m.time_of_day)) * 2.0f32 + 0.25f32))
+    FrameSky {
+        sun_dir: vanilla_sun_dir(m.time_of_day),
+        atmo: FrameAir {
+            fog_r: fog.x, fog_g: fog.y, fog_b: fog.z, sky_r: sky.x, sky_g: sky.y, sky_b: sky.z,
+            glow_r: glow.0, glow_g: glow.1, glow_b: glow.2, glow_a: glow.3,
+            shadow_strength: if m.dim == DIM_OVERWORLD { unit_f32(vanilla_sun_dir(m.time_of_day).y * 5.0f32) } else { 0.0f32 },
+        },
+        light: FrameLight {
+            sky_darken: sky_darken(m),
+            night_vision: if m.effects.has(MOB_EFFECT_NIGHT_VISION) { 1.0f32 } else { 0.0f32 },
+            darkness: if pulse > 0.0f32 { pulse } else { 0.0f32 },
+            flicker: m.flicker,
+            boss_darken: if m.boss_darkens { 1.0f32 } else { 0.0f32 },
+            gamma: if m.gamma > dark { m.gamma - dark } else { 0.0f32 },
+        },
+        fog_start, fog_end, fog_cylinder,
+        sky_drawn: m.dim != DIM_NETHER && !m.boss_fog && !blind && eye != EyeIn.Lava && eye != EyeIn.PowderSnow,
+        star_brightness: night * night * 0.5f32 * (1.0f32 - m.rain_level),
+        moon_phase: (((m.time_of_day / 24_000i64) % 8i64 + 8i64) % 8i64).to_u32(),
+    }
 }
 
-/// The numbers every shader reads for the frame.
+priv fn push_vec4(mut b: std.bytes.Bytes, x: f32, y: f32, z: f32, w: f32) {
+    b.push_u32_le(x.to_bits())
+    b.push_u32_le(y.to_bits())
+    b.push_u32_le(z.to_bits())
+    b.push_u32_le(w.to_bits())
+}
+
+/// The numbers every shader reads for the frame, laid out as `wgsl_uniforms_header` declares them.
 /// @derived net/minecraft/client/renderer/LevelRenderer.renderLevel
 pub fn frame_uniforms(cam: Camera, m: SkyMoment, f: FrameSky, anim_time_sec: f32) -> Vec<u8> {
-    let uniforms = pack_frame_uniforms_gpu(cam, f.sun_dir, f.fog_start, f.fog_end, f.atmo, f.sky, m.rain_level, anim_time_sec, m.thunder_level)
-    stamp_uniforms_night_vision(mut uniforms, m.effects)
-    uniforms
+    let fwd = cam.forward()
+    let right = cam.right()
+    let up = cam.up()
+    let a = f.atmo
+    let b = std.bytes.Bytes.with_capacity(320u64)
+    push_mat4_le(mut b, cam.view_proj_matrix())
+    push_vec4(mut b, cam.position.x, cam.position.y, cam.position.z, f.fog_end)
+    push_vec4(mut b, f.sun_dir.x, f.sun_dir.y, f.sun_dir.z, f.fog_start)
+    push_vec4(mut b, fwd.x, fwd.y, fwd.z, std.f32.tan(cam.fov_y_rad * 0.5f32))
+    push_vec4(mut b, right.x, right.y, right.z, cam.aspect)
+    push_vec4(mut b, up.x, up.y, up.z, if f.fog_cylinder { 1.0f32 } else { 0.0f32 })
+    let cols = (ATLAS_WIDTH / ATLAS_TILE_PX).to_f32()
+    let rows = (ATLAS_HEIGHT / ATLAS_TILE_PX).to_f32()
+    push_vec4(mut b, cols, rows, 1.0f32 / cols, 1.0f32 / rows)
+    push_mat4_le(mut b, if a.shadow_strength > 0.0f32 { compute_sun_light_vp(compute_shadow_center(cam), f.sun_dir, SHADOW_RADIUS_BLOCKS) } else { math.Mat4.IDENTITY })
+    push_vec4(mut b, SHADOW_MAP_RES_F32, f.light.flicker, a.shadow_strength, f.light.gamma)
+    push_vec4(mut b, a.fog_r, a.fog_g, a.fog_b, m.dim.to_f32())
+    push_vec4(mut b, a.sky_r, a.sky_g, a.sky_b, f.light.darkness)
+    push_vec4(mut b, f.light.sky_darken * 0.95f32 + 0.05f32, if f.sky_drawn { 1.0f32 } else { 0.0f32 }, f.star_brightness, f.moon_phase.to_f32())
+    push_vec4(mut b, a.glow_r, a.glow_g, a.glow_b, a.glow_a)
+    // One number holds both: 1 for night vision and 2 for a boss that darkens the world.
+    push_vec4(mut b, m.rain_level, anim_time_sec, m.thunder_level, f.light.night_vision + f.light.boss_darken * 2.0f32)
+    std.bytes.Bytes.into_vec(move b)
 }

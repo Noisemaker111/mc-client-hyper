@@ -194,15 +194,14 @@ pub fn make_test_assets() -> LoadedVanillaAssets {
         assert false
         // unreachable
         let empty_reg = BakedRegistry {
+            beside_states: Set.new(),
             state_to_model: [],
             models: [BakedBlockModel.air()],
             elements: [],
-            multiparts: [],
             biomes: BiomeColorTable.from_colormaps(.None, .None),
             blockstates_parsed: 0u64,
             models_parsed: 0u64,
             elements_baked: 0u64,
-            multipart_models_baked: 0u64,
             variant_states_baked: 0u64,
             tile_outline: TILE_OUTLINE,
             tile_player_head: TILE_PLAYER_HEAD,
@@ -238,15 +237,7 @@ pub fn make_test_assets() -> LoadedVanillaAssets {
 }
 
 priv fn test_mesh_single_chunk(move chunk: Chunk, reg: BakedRegistry) -> SectionMeshes {
-    mesh_section_job(SectionMeshJob {
-        key: SectionKey { cx: 0, sy: 0, cz: 0 },
-        chunk,
-        cull_buried_dark_caves: false,
-        biome_grid: Vec.filled<u8>(JOB_BIOME_GRID_SIZE, BIOME_PLAINS),
-        pos_y: [], neg_y: [], pos_x: [], neg_x: [], pos_z: [], neg_z: [],
-        pos_y_sky: [], neg_y_sky: [], pos_x_sky: [], neg_x_sky: [], pos_z_sky: [], neg_z_sky: [],
-        pos_y_blk: [], neg_y_blk: [], pos_x_blk: [], neg_x_blk: [], pos_z_blk: [], neg_z_blk: [],
-    }, reg)
+    mesh_section_job(SectionMeshJob.alone(chunk), reg)
 }
 
 test "mojang json blockstates, parent chains, dynamic 1024x1024 atlas, and HUD/sky sprites load cleanly" {
@@ -349,8 +340,8 @@ test "camera perspective_rh_zo, 70-deg vanilla fov, 160B uniforms, and WASD look
     let clip = vp.mul_vec4(math.Vec3.new(8.0f32, 6.0f32, 8.0f32).extend(1.0f32))
     assert clip.w > 0.0f32 && (clip.z / clip.w) > 0.0f32 && (clip.z / clip.w) < 1.0f32
 
-    let uni = pack_frame_uniforms_dim(cam2, math.Vec3.new(0.5f32, 0.8f32, 0.3f32), 48.0f32, 80.0f32, dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS))
-    assert uni.len() == 304u64
+    let noon = SkyMoment.clear_noon()
+    assert frame_uniforms(cam2, noon, frame_sky(cam2, noon), 0.0f32).len() == 320u64
 }
 
 test "pkg/gpu LeaseTracker, FrameRing, and 256B RowLayout unpad BGRA->RGBA" {
@@ -729,31 +720,20 @@ test "vanilla 2d hud uses official mojang sprites, survival hearts/hunger/xp, an
     assert hud_chat.vertices.len() > hud_surv.vertices.len()
 }
 
-test "smooth 3x3 biome colormap blending smoothly transitions across biome and chunk borders" {
+test "biome tints average the 5x5 columns around a block, over borders shaped by the seed" {
     let assets = make_test_assets()
     let reg = assets.registry
-
-    // Place chunk (0,0) = BIOME_PLAINS and neighbor chunk (1,0) = BIOME_SWAMP
-    let grid: Vec<u8> = Vec.filled<u8>(JOB_BIOME_GRID_SIZE, BIOME_PLAINS)
-    for qy in 0u64..4u64 {
-        for qz in 0u64..6u64 {
-            grid[job_biome_index(5u64, qy, qz)] = BIOME_SWAMP
-        }
-    }
+    let quarts: Vec<u8> = Vec.filled<u8>(216u64, BIOME_PLAINS)
+    for i in 0u64..216u64 { if i % 6u64 == 5u64 { quarts[i] = BIOME_SWAMP } }
+    let cells = zoom_section_biomes(quarts.view_of(), 0, 0, 0, 0i64)
+    assert cells.len() == 6400u64
     let plains = reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_GRASS)
     let swamp = reg.biomes.tint_for_mode(BIOME_SWAMP, TINT_GRASS)
-    let interior = blend_biome_tint_3x3(grid.view_of(), reg.biomes, 6, 4, 6, TINT_GRASS)
-    let border = blend_biome_tint_3x3(grid.view_of(), reg.biomes, 15, 4, 6, TINT_GRASS)
-
-    assert interior.0 == plains.0 && interior.1 == plains.1 && interior.2 == plains.2
-    // Border at x=15 blends 6 plains samples + 3 swamp samples -> strictly between plains and swamp!
+    assert blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 6, 4, 6, TINT_GRASS) == plains
+    let border = blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 15, 4, 6, TINT_GRASS)
     assert border.1 < plains.1 && border.1 > swamp.1
-
-    // Water tint also blends smoothly between plains (#3F76E4) and swamp (#617B64)!
-    let w_plains = reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_WATER)
-    let w_swamp = reg.biomes.tint_for_mode(BIOME_SWAMP, TINT_WATER)
-    let w_border = blend_biome_tint_3x3(grid.view_of(), reg.biomes, 15, 4, 6, TINT_WATER)
-    assert w_border.2 < w_plains.2 && w_border.2 > w_swamp.2
+    let water = blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 15, 4, 6, TINT_WATER)
+    assert water.2 < reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_WATER).2 && water.2 > reg.biomes.tint_for_mode(BIOME_SWAMP, TINT_WATER).2
 }
 
 test "cross-chunk horizontal skylight and blocklight BFS propagate seamlessly across chunk edges" {
@@ -895,18 +875,9 @@ test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron g
     assert (m_t0.vertices[last_i].y - m_t1.vertices[last_i].y).abs() > 0.01f32
 }
 
-test "first-person held block and tool viewmodel, timed survival mining, and destroy_stage_0..9 cracks" {
+test "timed survival mining and destroy_stage_0..9 cracks" {
     let assets = make_test_assets()
     let cam = Camera.from_angles(math.Vec3.new(0.0f32, 65.62f32, 0.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
-
-    // 1. Held block & held tool viewmodel geometry + swing displacement
-    let vm_idle = build_held_viewmodel_mesh(cam, HeldItemKind.Block { state_id: STATE_OAK_PLANKS }, 0.0f32, 0.0f32, 0.0f32, 255u8, 0u8, assets.registry)
-    let vm_swing = build_held_viewmodel_mesh(cam, HeldItemKind.Block { state_id: STATE_OAK_PLANKS }, 1.2f32, 1.0f32, 0.35f32, 255u8, 0u8, assets.registry)
-    let vm_tool = build_held_viewmodel_mesh(cam, HeldItemKind.Tool { tile_id: TILE_ITEM_IRON_PICKAXE }, 0.0f32, 0.0f32, 0.0f32, 255u8, 0u8, assets.registry)
-    assert vm_idle.greedy_quads == 6u64
-    // Watertight Mojang ItemModelGenerator extrusion on solid 16x16 test tile: 2 front/back + 64 perimeter edge quads
-    assert vm_tool.greedy_quads == 66u64
-    assert (vm_idle.vertices[0u64].x - vm_swing.vertices[0u64].x).abs() > 0.05f32
 
     // 2. Timed survival mining progression (`StartDig -> stage 0..9 -> FinishDig`)
     let mining = MiningState.new()
@@ -1088,7 +1059,7 @@ test "multi-dimension Respawn (0x47) switches Overworld -> Nether -> End, clears
     mc_write_bool(mut r_nether, false) // has_death_location
     mc_write_varint(mut r_nether, 0)   // portal_cooldown
     r_nether.push_byte(0x03u8)         // data_kept
-    let .Ok((dim_n, gm_n, dk_n)) = try decode_respawn_packet(r_nether.view_of()) else { assert false; return }
+    let .Ok((dim_n, gm_n, dk_n, _seed_n)) = try decode_respawn_packet(r_nether.view_of()) else { assert false; return }
     assert dim_n == DIM_NETHER && gm_n == 0u8 && dk_n == 3u8
     assert dim_min_section_y(dim_n) == 0 && !dim_has_skylight(dim_n) && !dim_has_clouds(dim_n)
 
@@ -1105,7 +1076,7 @@ test "multi-dimension Respawn (0x47) switches Overworld -> Nether -> End, clears
     r_end.push_u64_be(mc_pack_block_pos_1211(10, 64, -20))
     mc_write_varint(mut r_end, 20)
     r_end.push_byte(0x01u8)
-    let .Ok((dim_e, gm_e, dk_e)) = try decode_respawn_packet(r_end.view_of()) else { assert false; return }
+    let .Ok((dim_e, gm_e, dk_e, _seed_e)) = try decode_respawn_packet(r_end.view_of()) else { assert false; return }
     assert dim_e == DIM_END && gm_e == 1u8 && dk_e == 1u8
     assert dim_min_section_y(dim_e) == 0 && !dim_has_skylight(dim_e) && !dim_has_clouds(dim_e)
 
@@ -1123,15 +1094,16 @@ test "multi-dimension Respawn (0x47) switches Overworld -> Nether -> End, clears
     let (sky_n, blk_n) = world.get_light(5, 32, 4)
     assert sky_n == 0u8 && blk_n == 14u8 // Zero sunlight in Nether, strong glowstone blocklight!
 
-    // 3. Verify 336-byte uniforms carry dimension atmosphere (Nether crimson fog + 0 shadows, End purple void + 0 shadows)
+    // 3. The Nether's fog is its biome's red, seen as a cylinder; the End's is near black and neither has a sun to cast shadows.
     let cam = Camera.from_angles(math.Vec3.new(0.0f32, 48.0f32, 0.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
-    let atmo_n = dimension_atmosphere(DIM_NETHER, BIOME_CRIMSON_FOREST)
-    let atmo_e = dimension_atmosphere(DIM_END, BIOME_THE_END)
-    assert atmo_n.shadow_strength == 0.0f32 && atmo_n.fog_r > atmo_n.fog_b
-    assert atmo_e.shadow_strength == 0.0f32 && atmo_e.fog_b > atmo_e.fog_g
-    let uni_n = pack_frame_uniforms_dim(cam, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 20.0f32, 96.0f32, atmo_n)
-    let uni_e = pack_frame_uniforms_dim(cam, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 50.0f32, 160.0f32, atmo_e)
-    assert uni_n.len() == 304u64 && uni_e.len() == 304u64
+    let m_n = SkyMoment.clear_noon()
+    m_n.dim = DIM_NETHER; m_n.biome_kind = BIOME_CRIMSON_FOREST
+    let m_e = SkyMoment.clear_noon()
+    m_e.dim = DIM_END; m_e.biome_kind = BIOME_THE_END
+    let nether = frame_sky(cam, m_n)
+    let end = frame_sky(cam, m_e)
+    assert nether.atmo.shadow_strength == 0.0f32 && nether.atmo.fog_r > nether.atmo.fog_b * 5.0f32
+    assert end.atmo.shadow_strength == 0.0f32 && end.atmo.fog_r < 0.10f32 && end.atmo.fog_b > end.atmo.fog_g
 }
 
 test "protocol 767 OpenScreen, ContainerSetContent, ContainerSetSlot, and Mojang Inventory/Crafting/Chest GUI overlays" {
@@ -1435,22 +1407,18 @@ test "Phase 11 dynamic 24k-tick day/night sky cycle, SetTime (0x64), moon phases
     let .Ok((wage, tod)) = try decode_set_time_packet(tp.view_of()) else { assert false; return }
     assert wage == 98_420i64 && tod == 60_500i64
 
-    // 2. Verify day (noon) -> sunset (golden hour) -> night (midnight) sky cycle transitions
-    let noon = compute_sky_cycle(6_000i64, 0.0f32)
-    let sunset = compute_sky_cycle(12_550i64, 0.0f32)
-    let night = compute_sky_cycle(18_000i64 + 48_000i64, 0.0f32) // day 2 midnight
-    assert noon.day_factor > 0.99f32 && noon.star_brightness < 0.01f32 && noon.sky_light_scale > 0.99f32 && noon.shadow_strength > 0.95f32
-    // Exact Vanilla `OverworldEffects.getSunriseColor` & `ClientLevel.getStarBrightness` (peak 0.50 at midnight)
-    assert sunset.twilight_factor > 0.70f32 && sunset.sun_tint_r > sunset.sun_tint_b * 2.5f32
-    assert night.day_factor < 0.01f32 && night.star_brightness >= 0.49f32 && night.sky_light_scale < 0.10f32 && night.shadow_strength < 0.01f32
+    // 2. Noon, sunset and the third midnight, looking west at the setting sun
+    let west = Camera.from_angles(math.Vec3.new(10.0f32, 65.0f32, 10.0f32), 1.5707964f32, 0.0f32, 1920u32, 1080u32)
+    let m = SkyMoment.clear_noon()
+    let noon = frame_sky(west, m)
+    m.time_of_day = 12_550i64
+    let sunset = frame_sky(west, m)
+    m.time_of_day = 66_000i64
+    let night = frame_sky(west, m)
+    assert noon.star_brightness == 0.0f32 && noon.light.sky_darken > 0.99f32 && noon.atmo.glow_a == 0.0f32 && noon.atmo.sky_b > 0.95f32
+    assert sunset.atmo.glow_a > 0.5f32 && sunset.atmo.glow_r > sunset.atmo.glow_b * 2.5f32
+    assert night.star_brightness >= 0.49f32 && night.light.sky_darken < 0.21f32 && night.atmo.sky_b < 0.10f32
     assert night.moon_phase == 2u32 && night.sun_dir.y < -0.5f32
-
-    let atmo_day = dimension_atmosphere_with_time(DIM_OVERWORLD, BIOME_PLAINS, noon)
-    let atmo_sunset = dimension_atmosphere_with_time(DIM_OVERWORLD, BIOME_PLAINS, sunset)
-    let atmo_night = dimension_atmosphere_with_time(DIM_OVERWORLD, BIOME_PLAINS, night)
-    assert atmo_day.sky_zenith_b > 0.95f32
-    assert atmo_sunset.fog_r > atmo_sunset.fog_b * 1.4f32 // warm golden-orange twilight horizon
-    assert atmo_night.sky_zenith_b < 0.10f32
 
     // 3. Held Torch / Lantern dynamic point light & 336-byte full uniforms
     let cam = Camera.from_angles(math.Vec3.new(10.0f32, 65.0f32, 10.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
@@ -1458,9 +1426,6 @@ test "Phase 11 dynamic 24k-tick day/night sky cycle, SetTime (0x64), moon phases
     let hl_lantern = compute_held_light_params(cam, HeldItemKind.Block { state_id: STATE_STONE }, ContainerSlotItem { item_id: 1_214, count: 1 })
     let hl_pick = compute_held_light_params(cam, HeldItemKind.Tool { tile_id: TILE_ITEM_IRON_PICKAXE }, ContainerSlotItem.empty())
     assert hl_torch.intensity > 0.99f32 && hl_lantern.intensity > 0.99f32 && hl_pick.intensity == 0.0f32
-
-    let uni = pack_frame_uniforms_full(cam, sunset.sun_dir, 48.0f32, 96.0f32, atmo_sunset, sunset)
-    assert uni.len() == 304u64
 }
 
 test "Phase 11 GPU particle emitter (flame/smoke/portal) and Furnace + Enchanting Table GUIs & live packets" {
@@ -1764,9 +1729,9 @@ test "Phase 13 real 1.21.1 client.jar Trial Chamber, Woodland Mansion, 3D Chest,
             let brew = reg.model_for_state(7_397u16)
             assert brew.render_pass == PASS_CUTOUT && brew.shape_kind == SHAPE_ELEMENTS && brew.elem_count >= 4u32
 
-            // 5. Real 3D Mojang Chest (`2955`) bakes as 2-element body + latch using real `entity/chest/normal.png` tiles
+            // 5. Real 3D Mojang Chest (`2955`) is drawn by ChestRenderer, keeping its two elements for icons and outlines
             let chest = reg.model_for_state(2_955u16)
-            assert chest.shape_kind == SHAPE_ELEMENTS && chest.elem_count == 2u32
+            assert chest.shape_kind == SHAPE_BLOCK_ENTITY && chest.elem_count == 2u32
             assert chest.tile_north == TILE_CHEST_FRONT && chest.tile_up == TILE_CHEST_TOP
 
             // 6. Lit Furnace (`4294`, even) emits light 13 & uses `furnace_front_on.png`; Unlit (`4295`, odd) emits 0
@@ -1818,10 +1783,6 @@ test "Vanilla 1.21.1 1:1 visual parity: Mojang ascii.png font, LightTexture shad
     assert face_directional_shade(1u32) == 0.50f32
     assert face_directional_shade(2u32) == 0.60f32 && face_directional_shade(3u32) == 0.60f32
     assert face_directional_shade(4u32) == 0.80f32 && face_directional_shade(5u32) == 0.80f32
-
-    // 2. Exact Vanilla dark End atmosphere (`#100C14`, shadow_strength = 0)
-    let end_atmo = dimension_atmosphere(DIM_END, BIOME_THE_END)
-    assert end_atmo.shadow_strength == 0.0f32 && end_atmo.fog_r < 0.10f32 && end_atmo.fog_b < 0.10f32
 
     // 3. Hotbar <-> viewmodel 1:1 sync: server hotbar item drives held viewmodel (never mismatched!)
     let st = ContainerScreenState.new()
@@ -1875,7 +1836,7 @@ test "Vanilla 1.21.1 JOML Pose4 parity for first-person sword/torch/block and th
     let bow_tp = ItemDisplayTransform { rot_x: -80.0f32, rot_y: 260.0f32, rot_z: -40.0f32, tx: -1.0f32 / 16.0f32, ty: -2.0f32 / 16.0f32, tz: 2.5f32 / 16.0f32, sx: 0.9f32, sy: 0.9f32, sz: 0.9f32, loaded: true }
 
     // 1. First-person sword/torch pose matches JOML 1.10.5 ground truth to < 0.002 blocks!
-    let p_fp = build_first_person_item_pose(cam, hh, 0.0f32, 0.0f32, 0.0f32)
+    let p_fp = Pose4.from_camera(cam).mul(Pose4.translation(0.56f32, -0.52f32, -0.72f32)).apply_item_transform(hh).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
     let (hx, hy, hz) = p_fp.transform_pt(0.0f32, 0.0f32, 0.5f32)
     let (tx, ty, tz) = p_fp.transform_pt(1.0f32, 1.0f32, 0.5f32)
     let (tbot_x, tbot_y, tbot_z) = p_fp.transform_pt(0.5f32, 0.0f32, 0.5f32)
@@ -1888,7 +1849,7 @@ test "Vanilla 1.21.1 JOML Pose4 parity for first-person sword/torch/block and th
     assert ttop_z < tbot_z - 0.25f32
 
     // 2. First-person block center sits at exact Mojang (+0.56, -0.52, -0.72)
-    let p_blk = build_first_person_item_pose(cam, blk, 0.0f32, 0.0f32, 0.0f32)
+    let p_blk = Pose4.from_camera(cam).mul(Pose4.translation(0.56f32, -0.52f32, -0.72f32)).apply_item_transform(blk).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
     let (bx, by, bz) = p_blk.transform_pt(0.5f32, 0.5f32, 0.5f32)
     assert (bx - 0.56f32).abs() < 0.002f32 && (by - (-0.52f32)).abs() < 0.002f32 && (bz - (-0.72f32)).abs() < 0.002f32
 
@@ -1901,17 +1862,16 @@ test "Vanilla 1.21.1 JOML Pose4 parity for first-person sword/torch/block and th
     assert (btx - (-0.0990f32)).abs() < 0.003f32 && (bty - 2.0005f32).abs() < 0.003f32 && (btz - 0.4019f32).abs() < 0.003f32
 }
 
-test "Vanilla 1.21.1 real client.jar iron_bars multipart cage connectivity and watertight 3D Skeleton bow" {
-    assert MP_FENCE == 1u8 && MP_PANE_OR_BARS == 2u8 && MP_WALL == 3u8
+test "Vanilla 1.21.1 real client.jar iron bars show the sides their state joins, and watertight 3D Skeleton bow" {
     provide { std.sys.Host } {
         if discover_mc_1211_jar("") is .Some(jar_path) {
             let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
             let reg = assets.registry
 
-            // 1. Verify ALL four Mojang display transforms parsed directly from real 1.21.1/client.jar
-            assert reg.fp_block_transform.loaded && (reg.fp_block_transform.rot_y - 45.0f32).abs() < 0.01f32 && (reg.fp_block_transform.sx - 0.40f32).abs() < 0.01f32
-            assert reg.fp_generated_transform.loaded && (reg.fp_generated_transform.rot_y - (-90.0f32)).abs() < 0.01f32 && (reg.fp_generated_transform.rot_z - 25.0f32).abs() < 0.01f32
-            assert reg.fp_handheld_transform.loaded && (reg.fp_handheld_transform.rot_y - (-90.0f32)).abs() < 0.01f32 && (reg.fp_handheld_transform.rot_z - 25.0f32).abs() < 0.01f32
+            // 1. Stone's hand transform is inherited from `block/block`, each hand its own
+            let stone = reg.item_hands[2u64]
+            assert stone.loaded && (stone.rot_y - 45.0f32).abs() < 0.01f32 && (stone.sx - 0.40f32).abs() < 0.01f32
+            assert (reg.item_hands[3u64].rot_y - 225.0f32).abs() < 0.01f32
             assert reg.tp_bow_transform.loaded
             assert (reg.tp_bow_transform.rot_x - (-80.0f32)).abs() < 0.01f32
             assert (reg.tp_bow_transform.rot_y - 260.0f32).abs() < 0.01f32
@@ -1927,24 +1887,15 @@ test "Vanilla 1.21.1 real client.jar iron_bars multipart cage connectivity and w
             let m_sk = build_entities_mob_mesh(w_sk, reg, 0.0f32)
             assert m_sk.greedy_quads > 80u64
 
-            // 3. Iron Bars multipart neighbor connectivity (`6772` = default unconnected state stamped by worldgen):
-            //    An isolated bar emits only the center post; a 3x1x3 ring/cage of `6772` bars connects horizontally!
+            // 3. Iron bars draw the sides their state joins, whatever stands beside them: 6772 joins none, 6743 all four.
             let c_iso = Chunk.new_empty()
             c_iso.set(4, 4, 4, 6_772u16)
+            c_iso.set(6, 4, 4, 6_772u16)
             let m_iso = test_mesh_single_chunk(move c_iso, reg)
-
             let c_cage = Chunk.new_empty()
-            for dx in 0i64..3i64 {
-                for dz in 0i64..3i64 {
-                    if dx == 0i64 || dx == 2i64 || dz == 0i64 || dz == 2i64 {
-                        c_cage.set(4 + dx, 4, 4 + dz, 6_772u16)
-                    }
-                }
-            }
+            c_cage.set(4, 4, 4, 6_743u16)
             let m_cage = test_mesh_single_chunk(move c_cage, reg)
-            // 8 connected ring bars each emit 2 horizontal bar arms spanning the full 1.0 block width (far more quads than 8 isolated sticks)
-            assert m_cage.cutout.vertices.len() > m_iso.cutout.vertices.len() * 8u64
-            // Verify horizontal bar vertices reach exact block edges (x=5.0, x=6.0) rather than stopping at isolated post [0.4375..0.5625]
+            assert m_cage.cutout.vertices.len() > m_iso.cutout.vertices.len() / 2u64
             let spans_gap = false
             for vi in 0u64..m_cage.cutout.vertices.len() {
                 let vx = m_cage.cutout.vertices[vi].x
@@ -1959,21 +1910,21 @@ test "Vanilla 1.21.1 real client.jar iron_bars multipart cage connectivity and w
 }
 
 test "all 27 remaining Vanilla 1.21.1 living mobs emit real Mojang geometry and blit real client.jar sheets" {
-    let ids: [i32; 49] = [
+    let ids: [i32; 41] = [
         ENTITY_TYPE_ALLAY, ENTITY_TYPE_AXOLOTL, ENTITY_TYPE_BLAZE, ENTITY_TYPE_BOGGED, ENTITY_TYPE_BREEZE,
         ENTITY_TYPE_BREEZE_WIND_CHARGE, ENTITY_TYPE_CAVE_SPIDER, ENTITY_TYPE_COD, ENTITY_TYPE_COMMAND_BLOCK_MINECART,
-        ENTITY_TYPE_DONKEY, ENTITY_TYPE_DRAGON_FIREBALL, ENTITY_TYPE_DROWNED, ENTITY_TYPE_EGG,
-        ENTITY_TYPE_ENDER_PEARL, ENTITY_TYPE_ENDERMITE, ENTITY_TYPE_EXPERIENCE_BOTTLE, ENTITY_TYPE_EXPERIENCE_ORB,
-        ENTITY_TYPE_EYE_OF_ENDER, ENTITY_TYPE_FIREWORK_ROCKET, ENTITY_TYPE_FROG, ENTITY_TYPE_FURNACE_MINECART,
-        ENTITY_TYPE_GLOW_SQUID, ENTITY_TYPE_HUSK, ENTITY_TYPE_FIREBALL, ENTITY_TYPE_LIGHTNING_BOLT,
-        ENTITY_TYPE_MULE, ENTITY_TYPE_POTION, ENTITY_TYPE_PUFFERFISH, ENTITY_TYPE_SALMON,
-        ENTITY_TYPE_SHULKER_BULLET, ENTITY_TYPE_SILVERFISH, ENTITY_TYPE_SKELETON_HORSE, ENTITY_TYPE_SMALL_FIREBALL,
-        ENTITY_TYPE_SNOWBALL, ENTITY_TYPE_SPAWNER_MINECART, ENTITY_TYPE_SPIDER, ENTITY_TYPE_SQUID,
+        ENTITY_TYPE_DONKEY, ENTITY_TYPE_DRAGON_FIREBALL, ENTITY_TYPE_DROWNED,
+        ENTITY_TYPE_ENDERMITE, ENTITY_TYPE_EXPERIENCE_ORB,
+        ENTITY_TYPE_FIREWORK_ROCKET, ENTITY_TYPE_FROG, ENTITY_TYPE_FURNACE_MINECART,
+        ENTITY_TYPE_GLOW_SQUID, ENTITY_TYPE_HUSK, ENTITY_TYPE_LIGHTNING_BOLT,
+        ENTITY_TYPE_MULE, ENTITY_TYPE_PUFFERFISH, ENTITY_TYPE_SALMON,
+        ENTITY_TYPE_SHULKER_BULLET, ENTITY_TYPE_SILVERFISH, ENTITY_TYPE_SKELETON_HORSE,
+        ENTITY_TYPE_SPAWNER_MINECART, ENTITY_TYPE_SPIDER, ENTITY_TYPE_SQUID,
         ENTITY_TYPE_STRAY, ENTITY_TYPE_TADPOLE, ENTITY_TYPE_TRADER_LLAMA, ENTITY_TYPE_TROPICAL_FISH,
         ENTITY_TYPE_TURTLE, ENTITY_TYPE_WANDERING_TRADER, ENTITY_TYPE_WIND_CHARGE, ENTITY_TYPE_WITHER,
         ENTITY_TYPE_WITHER_SKULL, ENTITY_TYPE_ZOMBIE_HORSE, ENTITY_TYPE_ZOMBIE_VILLAGER, ENTITY_TYPE_FISHING_BOBBER,
     ]
-    for i in 0u64..49u64 {
+    for i in 0u64..41u64 {
         let w = VoxelWorld.new()
         w.upsert_entity(RemoteEntity {
             entity_id: (i + 100u64).to_i32(), entity_type: ids[i],
@@ -2052,8 +2003,8 @@ test "painting variant comes from the server registry and sizes the painting" {
     reg.paintings.push(PaintingArt { name: "sea", w: 2u32, h: 1u32, x: 0u32, y: PAINTING_ATLAS_Y })
     let mesh = ChunkMesh.empty()
     append_paintings_mesh(mut mesh, world, reg)
-    // One front, two back tiles, two top and two bottom edges, one edge on each side.
-    assert mesh.greedy_quads == 9u64
+    // `renderPainting` draws all six faces of each of its two blocks.
+    assert mesh.greedy_quads == 12u64
 }
 
 test "a squid in the air falls until it reaches water" {

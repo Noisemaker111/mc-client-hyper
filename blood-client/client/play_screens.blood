@@ -801,6 +801,9 @@ pub fn load_remaining_jar_models_and_anims(
     if total_block_models > reg.models_parsed { reg.models_parsed = total_block_models }
     bake_item_visuals(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
     reg.particle_art = ParticleArt.load(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
+    // Every texture is packed by now.
+    reg.tile_row_masks = packer.tile_row_masks()
+    reg.bake_item_icons()
 }
 
 /// One saved multiplayer server entry from Vanilla `.minecraft/servers.dat` NBT (`ServerData`).
@@ -1108,9 +1111,9 @@ pub fn run_multiplayer_picker_screen(assets: LoadedVanillaAssets, width: u32, he
     let picker = MultiplayerPickerState { servers: discover_saved_servers(), selected_idx: 0u64, direct_addr: "" }
     let chat_in = ChatInputState.new()
     let cam = Camera.from_angles(math.Vec3.new(0.0f32, 80.0f32, 0.0f32), 0.0f32, -0.15f32, width, height)
-    let sky = compute_sky_cycle(6_000i64, 0.0f32)
-    let atmo = apply_vanilla_atmosphere_to_gpu(dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS), DIM_OVERWORLD, BIOME_PLAINS, 6_000i64, 0.0f32, 0.0f32, 8u32)
-    let (mp_fog_s, mp_fog_e) = compute_vanilla_gpu_fog_range(DIM_OVERWORLD, 8u32, false)
+    let noon = SkyMoment.clear_noon()
+    let sky = frame_sky(cam, noon)
+    sky.atmo.shadow_strength = 0.0f32
     let cur_w = width; let cur_h = height
     loop {
         let st = poll_win32_window()
@@ -1140,7 +1143,7 @@ pub fn run_multiplayer_picker_screen(assets: LoadedVanillaAssets, width: u32, he
         let hud = build_hud_mesh(hs, assets.registry)
         let vb = pack_hud_vertices_bytes(hud.vertices.view_of()); let ib = pack_indices_bytes(hud.indices.view_of())
         let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
-        let uni = pack_frame_uniforms_gpu(cam, sky.sun_dir, mp_fog_s, mp_fog_e, atmo, sky, 0.0f32, 0.0f32, 0.0f32)
+        let uni = frame_uniforms(cam, noon, sky, 0.0f32)
         if WgpuHost.present_window(uni.view_of(), 0u32) != 0 { return .None }
     }
 }
@@ -1434,9 +1437,10 @@ pub fn maybe_run_headless_screen(args: [str]) -> Option<u8>
     let ib = pack_indices_bytes(mesh.indices.view_of())
     let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), mesh.indices.len().to_u32())
     let cam = Camera.from_angles(math.Vec3.new(0.0f32, 80.0f32, 0.0f32), 0.0f32, 0.0f32, width, height)
-    let sky = compute_sky_cycle(6000i64, 0.0f32)
-    let atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
-    let uni = pack_frame_uniforms_gpu(cam, sky.sun_dir, 57.6f32, 64.0f32, atmo, sky, 0.0f32, 0.0f32, 0.0f32)
+    let noon = SkyMoment.clear_noon()
+    let sky = frame_sky(cam, noon)
+    sky.atmo.shadow_strength = 0.0f32
+    let uni = frame_uniforms(cam, noon, sky, 0.0f32)
     let rc = WgpuHost.render_only(uni.view_of(), 0u32)
     let _ = WgpuHost.shutdown()
     .Some(if rc == 0 { 0u8 } else { 12u8 })
