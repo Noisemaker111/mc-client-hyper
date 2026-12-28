@@ -228,6 +228,7 @@ pub struct HudState {
     pub heart_style: u8 = 0u8
     /// Hunger swaps the drumstick sprites.
     pub hungry: bool = false
+    pub saturation: f32 = 5.0f32
     pub absorption_hearts: i32 = 0
     /// Client ticks so far, which `Gui` seeds its HUD shaking with.
     pub ticks: u64 = 0u64
@@ -808,8 +809,10 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let abs_hearts = if state.absorption_hearts > 20 { 10 } else { (state.absorption_hearts + 1) / 2 }
         let hops: Vec<f32> = []
         for _ in 0i32..10i32 + abs_hearts { hops.push(0.0f32) }
+        // `this.random.setSeed(tickCount * 312871)` in Java's 32-bit arithmetic; hearts draw from it first, then food.
+        let low = state.ticks.wrapping_mul(312_871u64) & 0xFFFF_FFFFu64
+        let rand = JavaRandom.seeded(if low >= 0x8000_0000u64 { low | 0xFFFF_FFFF_0000_0000u64 } else { low })
         if hp + state.absorption_hearts <= 4 {
-            let rand = JavaRandom.seeded(state.ticks.wrapping_mul(312_871u64))
             for back in 0u64..hops.len() { hops[hops.len() - 1u64 - back] = rand.below(2u64).to_f32() * gui_scale }
         }
         for hi in 0i32..10i32 {
@@ -885,9 +888,12 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let drumsticks = if state.vehicle_hearts > 0 { 0 } else { 10 }
         for fi in 0i32..drumsticks {
             let fx = bar_x + (182 - 9 - fi * 8).to_f32() * gui_scale
+            // With no saturation the drumsticks shake, oftener the emptier the bar.
+            let shake = if state.saturation <= 0.0f32 && state.ticks % (fd.to_u64() * 3u64 + 1u64) == 0u64 { (rand.below(3u64).to_f32() - 1.0f32) * gui_scale } else { 0.0f32 }
+            let food_y = status_y + shake
             push_sprite_rect(
                 mut vertices, mut indices, sw, sh,
-                fx, status_y,
+                fx, food_y,
                 SPRITE_FOOD_W.to_f32() * gui_scale,
                 SPRITE_FOOD_H.to_f32() * gui_scale,
                 fbg_x, fbg_y, SPRITE_FOOD_W, SPRITE_FOOD_H,
@@ -898,7 +904,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             if fd >= full_th {
                 push_sprite_rect(
                     mut vertices, mut indices, sw, sh,
-                    fx, status_y,
+                    fx, food_y,
                     SPRITE_FOOD_W.to_f32() * gui_scale,
                     SPRITE_FOOD_H.to_f32() * gui_scale,
                     ffl_x, ffl_y, SPRITE_FOOD_W, SPRITE_FOOD_H,
@@ -907,7 +913,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             } else if fd == half_th {
                 push_sprite_rect(
                     mut vertices, mut indices, sw, sh,
-                    fx, status_y,
+                    fx, food_y,
                     SPRITE_FOOD_W.to_f32() * gui_scale,
                     SPRITE_FOOD_H.to_f32() * gui_scale,
                     fhf_x, fhf_y, SPRITE_FOOD_W, SPRITE_FOOD_H,

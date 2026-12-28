@@ -45,6 +45,7 @@ pub fn hud_state_from_play(conn: McClientConn, world: VoxelWorld, width: u32, he
         is_creative,
         health: conn.health,
         food: conn.food,
+        saturation: conn.saturation,
         armor: if conn.got_armor { conn.armor } else { worn_armor_points(conn.container.player_slots.view_of()) },
         air: conn.air,
         underwater: false,
@@ -87,10 +88,12 @@ priv fn ui_is_container_screen(name: str) -> bool {
 pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
     // No screen takes clicks or keys through this function yet.
     if q.acts.len() > 0u64 { return .None }
+    let (gui_w, gui_h) = ((UI_WIDTH / 2u32).to_i32(), (UI_HEIGHT / 2u32).to_i32())
     if q.packets.len() == 0u64 {
-        if q.screen == "TitleScreen" { return .Some(menu_screen_mesh(false, UI_WIDTH, UI_HEIGHT, .None, reg)) }
-        if q.screen == "OptionsScreen" { return .Some(menu_screen_mesh(true, UI_WIDTH, UI_HEIGHT, .None, reg)) }
-        return .None
+        let .Some(widgets) = menu_widgets(q.screen, gui_w, gui_h, reg) else { return .None }
+        let mesh = HudMesh { vertices: [], indices: [] }
+        draw_menu(mut mesh, q.screen, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, false, reg)
+        return .Some(mesh)
     }
 
     let conn = McClientConn.offline()
@@ -115,7 +118,7 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
         if !conn.container.is_open() { return .None }
     } else if q.screen == "DeathScreen" {
         if !dead { return .None }
-    } else if !q.screen.is_empty() && !chat_open {
+    } else if !q.screen.is_empty() && !chat_open && q.screen != "PauseScreen" && q.screen != "OptionsScreen" {
         return .None
     }
 
@@ -149,5 +152,10 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
 
     let scoping = conn.self_using_item && conn.container.hotbar_item(selected).item_id == 933
     let glow = HudMesh { vertices: [], indices: [] }
-    .Some(build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette_strength_at(world, eye), reg, glow, water))
+    let mesh = build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette_strength_at(world, eye), reg, glow, water)
+    let (gui_w, gui_h) = ((UI_WIDTH / 2u32).to_i32(), (UI_HEIGHT / 2u32).to_i32())
+    if menu_widgets(q.screen, gui_w, gui_h, reg) is .Some(widgets) {
+        draw_menu(mut mesh, q.screen, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, true, reg)
+    }
+    .Some(mesh)
 }
