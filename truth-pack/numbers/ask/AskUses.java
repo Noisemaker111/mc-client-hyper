@@ -37,6 +37,8 @@ public class AskUses {
     static final ByteArrayOutputStream askedBytes = new ByteArrayOutputStream(), saidBytes = new ByteArrayOutputStream();
     static final DataOutputStream asked = new DataOutputStream(askedBytes), said = new DataOutputStream(saidBytes);
     static final TreeMap<String, Integer> failed = new TreeMap<>();
+    static final Set<String> broken = new HashSet<>();
+    static final List<Object[]> clicks = new ArrayList<>();
 
     public static void main(String[] args) throws Exception {
         Vanilla.start();
@@ -49,6 +51,10 @@ public class AskUses {
         var mc = Vanilla.minecraft;
         Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new Connection(PacketFlow.CLIENTBOUND));
         Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "localGameProfile", new com.mojang.authlib.GameProfile(new UUID(0, 0), "Steve"));
+        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "recipeManager", new net.minecraft.world.item.crafting.RecipeManager((net.minecraft.core.HolderLookup.Provider) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "registryAccess")));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "mouseHandler", Vanilla.blank(net.minecraft.client.MouseHandler.class));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "window", Vanilla.blank(com.mojang.blaze3d.platform.Window.class));
+        stage.silentEvents = true;
         me = new LocalPlayer(mc, stage, Stage.connection, new StatsCounter(), new ClientRecipeBook(), false, false);
         me.input = new net.minecraft.client.player.Input();
         mode = Vanilla.blank(MultiPlayerGameMode.class);
@@ -58,13 +64,27 @@ public class AskUses {
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "player", me);
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "level", stage);
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameMode", mode);
+        hands();
+        breaks();
+        swings();
+        durations();
         for (Item item : BuiltInRegistries.ITEM) {
             if (!(item instanceof BlockItem b)) continue;
             looks = BuiltInRegistries.ITEM.getId(item);
             try { block(b); }
             catch (Throwable e) { failed.merge(e.toString(), 1, Integer::sum); }
         }
-        failed.forEach((why, n) -> System.out.println(n + " items: " + why));
+        failed.forEach((why, n) -> System.out.println(n + " times: " + why));
+        // A thing vanilla could not be asked in one of its places is not asked at all.
+        for (var one : clicks) {
+            @SuppressWarnings("unchecked") var things = new LinkedHashSet<String>((Set<String>) one[0]);
+            things.removeAll(broken);
+            if (things.isEmpty()) continue;
+            asked.write((byte[]) one[1]);
+            said.writeUTF(String.join("+", things));
+            said.write((byte[]) one[2]);
+            cases++;
+        }
         String out = args[0];
         write(out + "/uses.asked.gz", askedBytes);
         write(out + "/uses.said.gz", saidBytes);
@@ -133,8 +153,13 @@ public class AskUses {
     }
 
     static void click(Scene scene, BlockItem item, BlockPos at, Direction face, boolean sneaks) throws Exception {
+        press(null, scene, item, at, face, sneaks);
+    }
+
+    /** One press of the use key with `item` in the main hand, on the block at `at` or, with none, into the air. */
+    static void press(String thing, Scene scene, Item item, BlockPos at, Direction face, boolean sneaks) throws Exception {
         int n = looks++;
-        float yaw = YAW[n % YAW.length], pitch = PITCH[n / 3 % PITCH.length];
+        float yaw = YAW[n % YAW.length], pitch = at == null ? 90 : PITCH[n / 3 % PITCH.length];
         double x = AT[n % 5], y = AT[n / 2 % 5], z = AT[n / 5 % 5];
         if (face.getAxis() == Direction.Axis.X) x = face == Direction.EAST ? 1 : 0;
         if (face.getAxis() == Direction.Axis.Y) y = face == Direction.UP ? 1 : 0;
@@ -144,37 +169,226 @@ public class AskUses {
         me.getInventory().selected = 0;
         me.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(item, Math.min(5, item.getDefaultMaxStackSize())));
         me.getCooldowns().removeCooldown(item);
-        me.setPos(MID.getX() + 0.5, MID.getY() + 20, MID.getZ() + 0.5);
+        me.stopUsingItem();
+        // Over the middle of the ground, looking down, when nothing is clicked.
+        me.setPos(MID.getX() + 0.5, MID.getY() + (at == null ? 0 : 20), MID.getZ() + 0.5);
         me.setYRot(yaw); me.setXRot(pitch); me.setYHeadRot(yaw);
         me.input.shiftKeyDown = sneaks;
         me.setShiftKeyDown(sneaks);
         var before = look();
-        BlockPos p = MID.offset(at);
+        int[] held = holds();
         stage.random.setSeed(0);
-        mode.useItemOn(me, InteractionHand.MAIN_HAND, new BlockHitResult(new Vec3(p.getX() + (float) x, p.getY() + (float) y, p.getZ() + (float) z), face, p, false));
+        BlockPos p = at == null ? null : MID.offset(at);
+        // As `Minecraft.startUseItem`: hand after hand, the block and the item on it first, then the item by itself.
+        for (InteractionHand hand : InteractionHand.values()) {
+            if (p != null) {
+                var result = mode.useItemOn(me, hand, new BlockHitResult(new Vec3(p.getX() + (float) x, p.getY() + (float) y, p.getZ() + (float) z), face, p, false));
+                if (result.consumesAction() || result == net.minecraft.world.InteractionResult.FAIL) break;
+            }
+            if (!me.getItemInHand(hand).isEmpty() && mode.useItem(me, hand).consumesAction()) break;
+        }
         var changed = new ArrayList<Map.Entry<BlockPos, Integer>>();
         for (var e : look().entrySet()) if (!e.getValue().equals(before.get(e.getKey()))) changed.add(e);
+        int[] after = holds();
 
-        String name = BuiltInRegistries.ITEM.getKey(item).getPath();
-        var things = new LinkedHashSet<String>(List.of("item " + name + " useOn"));
-        for (var e : changed) {
-            Block came = Block.stateById(e.getValue()).getBlock();
-            if (came.asItem() == item) things.add("block " + BuiltInRegistries.BLOCK.getKey(came).getPath() + " getStateForPlacement");
+        var things = new LinkedHashSet<String>();
+        if (thing != null) things.add(thing);
+        else {
+            String name = BuiltInRegistries.ITEM.getKey(item).getPath();
+            things.add("item " + name + " useOn");
+            for (var e : changed) {
+                Block came = Block.stateById(e.getValue()).getBlock();
+                if (came.asItem() == item) things.add("block " + BuiltInRegistries.BLOCK.getKey(came).getPath() + " getStateForPlacement");
+            }
         }
-        asked.writeShort(BuiltInRegistries.ITEM.getId(item));
-        asked.writeByte(scene.stands.size());
-        for (var e : scene.stands.entrySet()) { cell(asked, e.getKey()); asked.writeShort(Block.getId(e.getValue())); }
-        cell(asked, at);
-        asked.writeByte(face.get3DDataValue());
+        var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
+        var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
+        ask.writeShort(BuiltInRegistries.ITEM.getId(item));
+        ask.writeByte(Math.min(5, item.getDefaultMaxStackSize()));
+        ask.writeByte(scene.stands.size());
+        for (var e : scene.stands.entrySet()) { cell(ask, e.getKey()); ask.writeShort(Block.getId(e.getValue())); }
+        ask.writeByte(at == null ? 0 : 1);
+        cell(ask, at == null ? BlockPos.ZERO : at);
+        ask.writeByte(face.get3DDataValue());
         // In hundredths, as is the look.
-        for (double d : new double[] { x, y, z, yaw, pitch }) asked.writeInt((int) Math.round(d * 100));
-        asked.writeByte(sneaks ? 1 : 0);
-        said.writeUTF(String.join("+", things));
-        said.writeUTF(where);
-        said.writeUTF("click " + n + " on the " + face + " face of " + BuiltInRegistries.BLOCK.getKey(stage.getBlockState(p).getBlock()).getPath() + (sneaks ? ", sneaking" : "") + ", yaw " + yaw + " pitch " + pitch);
-        said.writeByte(changed.size());
-        for (var e : changed) { cell(said, e.getKey()); said.writeShort(e.getValue()); said.writeUTF(Block.stateById(e.getValue()).toString().replace("Block{minecraft:", "").replace("}", "")); }
-        cases++;
+        for (double d : new double[] { x, y, z, yaw, pitch }) ask.writeInt((int) Math.round(d * 100));
+        ask.writeByte(sneaks ? 1 : 0);
+        String pressed = BuiltInRegistries.ITEM.getKey(item).getPath();
+        say.writeUTF(where);
+        say.writeUTF("press " + n + " with " + pressed + (at == null ? " into the air" : " on the " + face + " face of " + scene.stands.getOrDefault(at, of(Blocks.AIR)).toString().replace("Block{minecraft:", "").replace("}", "")) + (sneaks ? ", sneaking" : "") + ", yaw " + yaw + " pitch " + pitch);
+        say.writeByte(changed.size());
+        for (var e : changed) { cell(say, e.getKey()); say.writeShort(e.getValue()); say.writeUTF(Block.stateById(e.getValue()).toString().replace("Block{minecraft:", "").replace("}", "")); }
+        var moved = new ArrayList<Integer>();
+        for (int i = 0; i < after.length; i++) if (after[i] != held[i]) moved.add(i);
+        say.writeByte(moved.size());
+        for (int i : moved) { say.writeByte(i); say.writeShort(after[i] >> 8); say.writeByte(after[i] & 255); }
+        clicks.add(new Object[] { things, q.toByteArray(), a.toByteArray() });
+    }
+
+    /** What is pressed on the blocks that answer an item in the hand. */
+    static final String[] OFFERED = { "shears", "flint_and_steel", "fire_charge", "water_bucket", "lava_bucket", "powder_snow_bucket", "bucket", "glass_bottle", "potion", "bowl", "honeycomb", "ink_sac", "glow_ink_sac",
+        "red_dye", "white_dye", "candle", "bone_meal", "iron_axe", "iron_shovel", "iron_hoe", "stick", "name_tag", "leather_boots", "compass", "music_disc_cat", "book", "glowstone", "apple", "flower_pot", "poppy", "oak_sapling", "cactus", "red_candle", "lead" };
+
+    static boolean answers(Block b, String method, Class<?>... of) {
+        for (Class<?> c = b.getClass(); c != Block.class && c != net.minecraft.world.level.block.state.BlockBehaviour.class; c = c.getSuperclass())
+            for (var m : c.getDeclaredMethods()) if (m.getName().equals(method)) return true;
+        return false;
+    }
+
+    /** A bare hand and an offered item on every block that answers one, in its states; every item pressed on grounds and into the air. */
+    static void hands() throws Exception {
+        Item[] offered = Arrays.stream(OFFERED).map(n -> BuiltInRegistries.ITEM.get(net.minecraft.resources.ResourceLocation.withDefaultNamespace(n))).toArray(Item[]::new);
+        for (Block b : BuiltInRegistries.BLOCK) {
+            String name = BuiltInRegistries.BLOCK.getKey(b).getPath();
+            var states = b.getStateDefinition().getPossibleStates();
+            int step = Math.max(1, states.size() / 24);
+            boolean bare = answers(b, "useWithoutItem"), with = answers(b, "useItemOn");
+            if (!bare && !with) continue;
+            where = "a block clicked";
+            for (int i = 0; i < states.size(); i += step) {
+                Scene scene = new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, states.get(i));
+                for (Direction face : new Direction[] { Direction.UP, Direction.NORTH, Direction.from2DDataValue(i) }) {
+                    if (bare) attempt("block " + name + " useWithoutItem", scene, Items.AIR, BlockPos.ZERO, face);
+                }
+                if (with) for (Item item : offered) attempt("block " + name + " useItemOn", scene, item, BlockPos.ZERO, Direction.from2DDataValue(i + looks));
+            }
+        }
+        List<Block> grounds = List.of(Blocks.STONE, Blocks.GRASS_BLOCK, Blocks.DIRT, Blocks.OAK_LOG, Blocks.COPPER_BLOCK, Blocks.WAXED_COPPER_BLOCK, Blocks.EXPOSED_COPPER, Blocks.SAND, Blocks.ICE, Blocks.OBSIDIAN, Blocks.END_PORTAL_FRAME, Blocks.RAIL, Blocks.CAMPFIRE, Blocks.CANDLE, Blocks.TNT, Blocks.PUMPKIN, Blocks.DIRT_PATH, Blocks.WATER, Blocks.LAVA, Blocks.POWDER_SNOW, Blocks.WATER_CAULDRON, Blocks.BEEHIVE, Blocks.VINE);
+        for (Item item : BuiltInRegistries.ITEM) {
+            // A painting picks its picture from a tag the server sends; with none here it would never hang.
+            if (item instanceof BlockItem || item == Items.AIR || item == Items.PAINTING) continue;
+            String name = BuiltInRegistries.ITEM.getKey(item).getPath();
+            where = "an item on a block";
+            for (Block g : grounds) {
+                Scene scene = new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, of(g));
+                attempt("item " + name + " useOn", scene, item, BlockPos.ZERO, Direction.UP);
+                attempt("item " + name + " useOn", scene, item, BlockPos.ZERO, Direction.NORTH);
+            }
+            where = "an item in the air";
+            for (Block g : List.of(Blocks.AIR, Blocks.WATER, Blocks.LAVA, Blocks.STONE)) attempt("item " + name + " use", new Scene().floor(of(g)), item, null, Direction.UP);
+        }
+    }
+
+    /** Every block with something of its own to do when a player breaks it, broken: the block, its other half beside it. */
+    static void breaks() throws Exception {
+        for (Block b : BuiltInRegistries.BLOCK) {
+            if (!answers(b, "playerWillDestroy")) continue;
+            String thing = "block " + BuiltInRegistries.BLOCK.getKey(b).getPath() + " playerWillDestroy";
+            var states = b.getStateDefinition().getPossibleStates();
+            int step = Math.max(1, states.size() / 24);
+            where = "a block broken";
+            for (int i = 0; i < states.size(); i += step) {
+                BlockState s = states.get(i);
+                Scene scene = new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, s);
+                var half = net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF;
+                if (s.hasProperty(half)) {
+                    boolean low = s.getValue(half) == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER;
+                    scene.put(0, low ? 1 : -1, 0, s.setValue(half, low ? net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER : net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER));
+                }
+                if (b instanceof BedBlock) {
+                    var part = s.getValue(BedBlock.PART);
+                    boolean foot = part == net.minecraft.world.level.block.state.properties.BedPart.FOOT;
+                    var to = BlockPos.ZERO.relative(foot ? s.getValue(BedBlock.FACING) : s.getValue(BedBlock.FACING).getOpposite());
+                    scene.put(to.getX(), 0, to.getZ(), s.setValue(BedBlock.PART, foot ? net.minecraft.world.level.block.state.properties.BedPart.HEAD : net.minecraft.world.level.block.state.properties.BedPart.FOOT));
+                }
+                try { broken(thing, scene); }
+                catch (Throwable e) { AskUses.broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+            }
+        }
+    }
+
+    /** A stone broken in creative with every item that has a say in whether it breaks. */
+    @SuppressWarnings("unchecked")
+    static void swings() throws Exception {
+        var profile = new com.mojang.authlib.GameProfile(new UUID(0, 0), "Steve");
+        var infos = (Map<UUID, net.minecraft.client.multiplayer.PlayerInfo>) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "playerInfoMap");
+        var info = new net.minecraft.client.multiplayer.PlayerInfo(profile, false);
+        Vanilla.set(info, net.minecraft.client.multiplayer.PlayerInfo.class, "gameMode", GameType.CREATIVE);
+        infos.put(me.getUUID(), info);
+        for (Item item : BuiltInRegistries.ITEM) {
+            if (!overrides(item, "canAttackBlock")) continue;
+            where = "swung in creative";
+            broken("item " + BuiltInRegistries.ITEM.getKey(item).getPath() + " canAttackBlock", new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, of(Blocks.STONE)), item);
+        }
+        infos.clear();
+        Vanilla.set(me, net.minecraft.client.player.AbstractClientPlayer.class, "playerInfo", null);
+    }
+
+    /** How long a use of each item with its own say lasts, as its plain stack tells it. */
+    static void durations() throws Exception {
+        for (Item item : BuiltInRegistries.ITEM) {
+            // A goat horn lasts as long as the instrument the server gives it, which a plain stack has none of.
+            if (!overrides(item, "getUseDuration") || item == Items.GOAT_HORN) continue;
+            var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
+            var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
+            ask.writeShort(BuiltInRegistries.ITEM.getId(item));
+            ask.writeByte(1); ask.writeByte(0); ask.writeByte(4);
+            cell(ask, BlockPos.ZERO);
+            ask.writeByte(1);
+            for (int i = 0; i < 5; i++) ask.writeInt(0);
+            ask.writeByte(0);
+            int ticks = new ItemStack(item).getUseDuration(me);
+            say.writeUTF("its use time");
+            say.writeUTF("how many ticks a use of " + BuiltInRegistries.ITEM.getKey(item).getPath() + " lasts");
+            say.writeByte(0);
+            // Told as a slot past the last: the ticks in its item and count.
+            say.writeByte(1); say.writeByte(255); say.writeShort(ticks >> 8); say.writeByte(ticks & 255);
+            clicks.add(new Object[] { new LinkedHashSet<>(List.of("item " + BuiltInRegistries.ITEM.getKey(item).getPath() + " getUseDuration")), q.toByteArray(), a.toByteArray() });
+        }
+    }
+
+    static boolean overrides(Item item, String method) {
+        for (Class<?> c = item.getClass(); c != Item.class; c = c.getSuperclass())
+            for (var m : c.getDeclaredMethods()) if (m.getName().equals(method)) return true;
+        return false;
+    }
+
+    /** The block in the middle broken, as a finished dig leaves it on the client. */
+    static void broken(String thing, Scene scene) throws Exception { broken(thing, scene, Items.AIR); }
+
+    static void broken(String thing, Scene scene, Item with) throws Exception {
+        int n = looks++;
+        lay(scene);
+        me.getInventory().clearContent();
+        me.getInventory().selected = 0;
+        me.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(with));
+        me.setPos(MID.getX() + 0.5, MID.getY() + 20, MID.getZ() + 0.5);
+        var before = look();
+        stage.random.setSeed(0);
+        mode.destroyBlock(MID);
+        var changed = new ArrayList<Map.Entry<BlockPos, Integer>>();
+        for (var e : look().entrySet()) if (!e.getValue().equals(before.get(e.getKey()))) changed.add(e);
+        var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
+        var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
+        ask.writeShort(BuiltInRegistries.ITEM.getId(with));
+        ask.writeByte(with == Items.AIR ? 0 : 1);
+        ask.writeByte(scene.stands.size());
+        for (var e : scene.stands.entrySet()) { cell(ask, e.getKey()); ask.writeShort(Block.getId(e.getValue())); }
+        // Two: broken, three: broken in creative, where one is a click on a block and nought a use into the air.
+        ask.writeByte(with == Items.AIR ? 2 : 3);
+        cell(ask, BlockPos.ZERO);
+        ask.writeByte(1);
+        for (int i = 0; i < 5; i++) ask.writeInt(0);
+        ask.writeByte(0);
+        say.writeUTF(where);
+        say.writeUTF("press " + n + ": break " + scene.stands.get(BlockPos.ZERO).toString().replace("Block{minecraft:", "").replace("}", ""));
+        say.writeByte(changed.size());
+        for (var e : changed) { cell(say, e.getKey()); say.writeShort(e.getValue()); say.writeUTF(Block.stateById(e.getValue()).toString().replace("Block{minecraft:", "").replace("}", "")); }
+        say.writeByte(0);
+        clicks.add(new Object[] { new LinkedHashSet<>(List.of(thing)), q.toByteArray(), a.toByteArray() });
+    }
+
+    static void attempt(String thing, Scene scene, Item item, BlockPos at, Direction face) {
+        try { press(thing, scene, item, at, face, false); }
+        catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+    }
+
+    /** Every slot the client holds: the item and how many. */
+    static int[] holds() {
+        var inventory = me.getInventory();
+        int[] all = new int[inventory.getContainerSize()];
+        for (int i = 0; i < all.length; i++) { var stack = inventory.getItem(i); all[i] = stack.isEmpty() ? 0 : BuiltInRegistries.ITEM.getId(stack.getItem()) << 8 | stack.getCount(); }
+        return all;
     }
 
     static void cell(DataOutputStream to, BlockPos p) throws IOException { to.writeByte(p.getX()); to.writeByte(p.getY()); to.writeByte(p.getZ()); }
