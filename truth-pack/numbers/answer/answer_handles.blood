@@ -44,6 +44,11 @@ priv fn held_after(name: str, conn: McClientConn, world: VoxelWorld) -> Vec<str>
     if name == "set_border_center" || name == "set_border_size" || name == "initialize_border" {
         return ["x ${part_of(c.border_cx)}", "z ${part_of(c.border_cz)}", "size ${part_of(c.border_half_size * 2.0f64)}"]
     }
+    if name == "boss_event" {
+        let b = conn.boss_bar
+        if !b.active { return ["name "] }
+        return ["name ${b.title}", "progress ${part_of(b.health_frac.to_f64())}", "colour ${b.color}", "overlay ${b.division}"]
+    }
     if name == "container_set_slot" || name == "container_set_content" { return ["slots ${held_slots(conn.container)}"] }
     []
 }
@@ -52,6 +57,30 @@ priv fn held_after(name: str, conn: McClientConn, world: VoxelWorld) -> Vec<str>
 priv fn held_after_event(raw: [u8], conn: McClientConn) -> Vec<str> {
     if raw.len() > 1u64 && raw[1u64] == 7u8 { return ["rain ${part_of(conn.rain_level.to_f64())}"] }
     ["mode ${conn.game_mode}"]
+}
+
+/// The cells a block packet names, and what stands in them now.
+priv fn held_cells(world: VoxelWorld, asked: [i32]) -> str {
+    let said = "cells"
+    for i in 0u64..asked.len() / 3u64 {
+        let x = asked[i * 3u64]; let y = asked[i * 3u64 + 1u64]; let z = asked[i * 3u64 + 2u64]
+        said = "${said} ${x},${y},${z}:${world.get_block(x, y, z)}"
+    }
+    said
+}
+
+priv fn held_entity(world: VoxelWorld, id: i32) -> Vec<str> {
+    let .Some(e) = world.entities.lookup(id) else { return ["present 0"] }
+    let turn = ((e.yaw_deg.to_f64() + 360.5f64).to_i64()) % 360i64
+    ["present 1", "type ${e.entity_type}", "at ${part_of(e.x)} ${part_of(e.y)} ${part_of(e.z)}", "yaw ${turn}", "pitch ${((e.pitch_deg.to_f64() + 540.5f64).to_i64()) % 360i64 - 180i64}"]
+}
+
+priv fn held_cooldown(conn: McClientConn, item: i32) -> Vec<str> {
+    for i in 0u64..conn.combat.cooldowns.len() {
+        let c = conn.combat.cooldowns[i]
+        if c.item_id == item { return ["cooling 1", "left ${part_of(c.left.to_f64() / c.total.to_f64())}"] }
+    }
+    ["cooling 0", "left 0"]
 }
 
 /// Each asked packet handled by the client's own `apply_play_packet`, and what it then holds.
@@ -66,8 +95,18 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         // The id is the first byte: every one here is under 128.
         let body: Vec<u8> = []
         for i in 1u64..raw.len() { body.push(raw[i]) }
+        // What the packet is about, which the values read back are asked of.
+        let about: Vec<i32> = []
+        for _ in 0u8..q.byte() { about.push(q.int()) }
         conn.apply_play_packet(mut world, raw[0u64].to_i32(), body.view_of())
-        let lines = if name == "game_event" { held_after_event(raw.view_of(), conn) } else { held_after(name.clone(), conn, world) }
+        let lines = if name == "game_event" { held_after_event(raw.view_of(), conn) }
+            else if name == "block_update" || name == "section_blocks_update" {
+                let one: Vec<str> = [held_cells(world, about.view_of())]
+                one
+            }
+            else if name == "add_entity" || name == "remove_entities" { held_entity(world, about[0u64]) }
+            else if name == "cooldown" { held_cooldown(conn, about[0u64]) }
+            else { held_after(name.clone(), conn, world) }
         out.push_byte(lines.len().to_u32().to_u8())
         for i in 0u64..lines.len() {
             let bytes: [u8] = lines[i]
