@@ -696,7 +696,7 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
         // `BreezeRenderer.enable`: the body shows head and rods, the eyes layer head and eyes, the wind layer the wind.
         let poses = breeze_poses(MODEL_BREEZE, ent, age)
         hide_part(MODEL_BREEZE, mut poses, "eyes"); hide_part(MODEL_BREEZE, mut poses, "wind_body")
-        let q = render_model(mut mesh.vertices, mut mesh.indices, MODEL_BREEZE, root, poses, model_sheet(ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, 32u32, 32u32), sky8, blk8)
+        let q = if ent.invisible { 0u64 } else { render_model(mut mesh.vertices, mut mesh.indices, MODEL_BREEZE, root, poses, model_sheet(ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, 32u32, 32u32), sky8, blk8) }
         let eyes = breeze_poses(MODEL_BREEZE, ent, age)
         hide_part(MODEL_BREEZE, mut eyes, "rods"); hide_part(MODEL_BREEZE, mut eyes, "wind_body")
         let first_eyes = mesh.vertices.len()
@@ -756,6 +756,7 @@ pub fn append_vex_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         let first_translucent = translucent.vertices.len()
         if ent.entity_type != ENTITY_TYPE_VEX { continue }
+        if ent.invisible { continue }
         let (sl, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
         let first = translucent.vertices.len()
         if emit_vanilla_model_mob(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32, world.dimension, stands_in_water(world, ent), vanilla_light_to_u8(sl.to_f32()), 255u8) is .Some(q) {
@@ -790,6 +791,7 @@ pub fn append_allay_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_tim
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         let first_translucent = translucent.vertices.len()
         if ent.entity_type != ENTITY_TYPE_ALLAY { continue }
+        if ent.invisible { continue }
         let (sl, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.3f32), floor_f32_to_i32(ent.z.to_f32()))
         let first = translucent.vertices.len()
         if emit_vanilla_model_mob(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32, world.dimension, false, vanilla_light_to_u8(sl.to_f32()), 255u8) is .Some(q) {
@@ -1874,8 +1876,11 @@ priv fn emit_item_frame(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteE
         .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * d2r))
     let model: u64 = if glow { 2u64 } else { 0u64 }
     let five = vanilla_light_to_u8(5.0f32)
-    let q = emit_posed_elements(mut verts, mut inds, reg, reg.frame_models[model], reg.frame_models[model + 1u64],
-        at.mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32)), sky8, if glow && five > blk8 { five } else { blk8 })
+    // `ItemFrameRenderer.render`: an invisible frame shows only what is in it.
+    let q = if ent.invisible { 0u64 } else {
+        emit_posed_elements(mut verts, mut inds, reg, reg.frame_models[model], reg.frame_models[model + 1u64],
+            at.mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32)), sky8, if glow && five > blk8 { five } else { blk8 })
+    }
     if ent.item_state == 0u16 { return q }
     let (tile, block) = reg.item_visual(ent.item_state.to_i32())
     if tile == 0u32 && block == 0u16 { return q }
@@ -2278,6 +2283,48 @@ pub fn shaken(world: VoxelWorld, found: RemoteEntity) -> RemoteEntity {
     ent
 }
 
+/// The layers vanilla still draws on an invisible mob that come from its body's emitter: eyes, saddles, carpets and
+/// animal armour. Each as where it lies in the atlas; armour, skulls and held things are drawn elsewhere.
+priv fn unseen_layers() -> Vec<(u32, u32, u32, u32)> {
+    let kept: Vec<(u32, u32, u32, u32)> = Vec.new()
+    // `spider_eyes` is slot 59 of the variant sheets.
+    kept.push((704u32, VARIANT_SHEETS_Y + 192u32, 64u32, 32u32))
+    kept.push((ENTITY_SHEET_ENDERMAN_EYES_X, ENTITY_SHEET_ENDERMAN_EYES_Y, 64u32, 32u32))
+    kept.push((ENTITY_SHEET_BREEZE_EYES_X, ENTITY_SHEET_BREEZE_EYES_Y, 32u32, 32u32))
+    kept.push((ENTITY_SHEET_PIG_SADDLE_X, ENTITY_SHEET_PIG_SADDLE_Y, 64u32, 32u32))
+    kept.push((ENTITY_SHEET_STRIDER_SADDLE_X, ENTITY_SHEET_STRIDER_SADDLE_Y, 64u32, 128u32))
+    kept.push((TRADER_LLAMA_DECOR_X, TRADER_LLAMA_DECOR_Y, 128u32, 64u32))
+    for dye in 0u32..16u32 { let (x, y) = llama_carpet_at(dye); kept.push((x, y, 128u32, 64u32)) }
+    kept.push((ENTITY_SHEET_WOLF_ARMOR_X, ENTITY_SHEET_WOLF_ARMOR_Y, 64u32, 32u32))
+    kept.push((704u32, HORSE_LAYERS_Y, 256u32, 64u32))
+    kept
+}
+
+/// Adds the quads of one entity's body to the mesh, leaving out what being invisible hides.
+/// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render
+pub fn append_seen_layers(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, body: Vec<Vertex>, order: Vec<u32>) -> u64 {
+    let kept = unseen_layers()
+    let quads: u64 = 0u64
+    let at = 0u64
+    while at + 3u64 < body.len() {
+        let u = (body[at].u + body[at + 2u64].u) * 0.5f32 * ATLAS_WIDTH.to_f32()
+        let v = (body[at].v + body[at + 2u64].v) * 0.5f32 * ATLAS_HEIGHT.to_f32()
+        let shown = false
+        for (x, y, w, h) in kept {
+            if u >= x.to_f32() && u < (x + w).to_f32() && v >= y.to_f32() && v < (y + h).to_f32() { shown = true }
+        }
+        if shown {
+            let to = vertices.len().to_u32()
+            for k in 0u64..4u64 { vertices.push(body[at + k]) }
+            let from = (at / 4u64) * 6u64
+            for k in 0u64..6u64 { indices.push(order[from + k] - at.to_u32() + to) }
+            quads += 1u64
+        }
+        at += 4u64
+    }
+    quads
+}
+
 pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, anim_time_sec: f32) -> u64 {
     let ent = shaken(world, ent)
     let first = vertices.len()
@@ -2515,6 +2562,14 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
             quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world.view_yaw_deg)
         }
         if ent.entity_type == ENTITY_TYPE_VEX || ent.entity_type == ENTITY_TYPE_ALLAY || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) && thrown_item(ent.entity_type) is .None && !is_drawn_projectile(ent.entity_type) && ent.entity_type != ENTITY_TYPE_OMINOUS_ITEM_SPAWNER { continue }
+        // Item frames hide their own wood; a shulker its own shell; an illusioner's copies are drawn all the same.
+        if ent.invisible && is_living_type(ent.entity_type) && ent.entity_type != ENTITY_TYPE_SHULKER && ent.entity_type != ENTITY_TYPE_ILLUSIONER {
+            let body: Vec<Vertex> = Vec.new()
+            let order: Vec<u32> = Vec.new()
+            let _ = emit_entity_body(mut body, mut order, world, ent, reg, anim_time_sec)
+            quads += append_seen_layers(mut vertices, mut indices, body, order)
+            continue
+        }
         quads += emit_entity_body(mut vertices, mut indices, world, ent, reg, anim_time_sec)
     }
 
