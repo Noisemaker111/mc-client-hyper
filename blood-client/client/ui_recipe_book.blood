@@ -14,6 +14,8 @@ const BOOK_CRAFTING: u8 = 0u8
 const BOOK_FURNACE: u8 = 1u8
 const BOOK_BLAST: u8 = 2u8
 const BOOK_SMOKER: u8 = 3u8
+/// What is made where there is no book: at a campfire, a stonecutter or a smithing table.
+const BOOK_NONE: u8 = 255u8
 /// The tab that shows every category.
 const TAB_SEARCH: i32 = -1
 
@@ -28,6 +30,9 @@ pub struct BookRecipe {
     /// Each ingredient as the items that will do; an empty one is a hole in the pattern.
     pub needs: Vec<Vec<i32>>
     pub result: ContainerSlotItem
+    /// Its serializer's number, and whether unlocking it is announced.
+    pub kind: i32
+    pub told: bool
 }
 
 /// What the server has said about recipes.
@@ -140,23 +145,24 @@ priv fn read_ingredient(raw: [u8], start: u64) -> (Vec<i32>, u64) fails { NetErr
     (out, at)
 }
 
-/// One recipe of `ClientboundUpdateRecipesPacket`, by its serializer's number; `.None` for a kind no
-/// book shows.
-priv fn read_recipe(raw: [u8], start: u64) -> (Option<BookRecipe>, u64) fails { NetError } {
+/// One recipe of `ClientboundUpdateRecipesPacket`, by its serializer's number; `BOOK_NONE` for a kind no book shows.
+priv fn read_recipe(raw: [u8], start: u64) -> (BookRecipe, u64) fails { NetError } {
     let (id, p1) = mc_read_string(raw, start)?
     let (kind, at) = mc_read_varint(raw, p1)?
     // The crafting recipes with no data but their category.
     if (kind >= 2 && kind <= 14) || kind == 22 {
         let (_, next) = mc_read_varint(raw, at)?
-        return (.None, next)
+        return (bookless(id, kind, ContainerSlotItem.empty()), next)
     }
     let needs: Vec<Vec<i32>> = []
     if kind == 20 || kind == 21 {
         // Smithing: three ingredients, and a result unless it is a trim.
         let p = at
         for _ in 0i32..3 { let (_, next) = read_ingredient(raw, p)?; p = next }
-        if kind == 20 { let (_, next) = mc_read_wire_slot_1211(raw, p)?; p = next }
-        return (.None, p)
+        // A trim shows the chestplate it would be on.
+        let made = stack_of("iron_chestplate")
+        if kind == 20 { let (result, next) = mc_read_wire_slot_1211(raw, p)?; made = result; p = next }
+        return (bookless(id, kind, made), p)
     }
     let (group, p2) = mc_read_string(raw, at)?
     let p = p2
@@ -177,13 +183,25 @@ priv fn read_recipe(raw: [u8], start: u64) -> (Option<BookRecipe>, u64) fails { 
     for _ in 0i32..count { let (one, next) = read_ingredient(raw, p)?; needs.push(move one); p = next }
     let (result, after) = mc_read_wire_slot_1211(raw, p)?
     p = after
+    let told = kind != 0 || (p < raw.len() && raw[p] != 0u8)
     if kind == 0 { p += 1u64 }
     // Cooking: experience and time.
     if kind >= 15 && kind <= 18 { let (_, next) = mc_read_varint(raw, p + 4u64)?; p = next }
     // Campfires and stonecutters have no book.
-    if kind == 18 || kind == 19 { return (.None, p) }
+    if kind == 18 || kind == 19 { return (bookless(id, kind, result), p) }
     let book = if kind == 15 { BOOK_FURNACE } else if kind == 16 { BOOK_BLAST } else if kind == 17 { BOOK_SMOKER } else { BOOK_CRAFTING }
-    (.Some(BookRecipe { id, book, category, group, width, height, needs, result }), p)
+    (BookRecipe { id, book, category, group, width, height, needs, result, kind, told }, p)
+}
+
+priv fn bookless(id: str, kind: i32, result: ContainerSlotItem) -> BookRecipe {
+    BookRecipe { id: id.clone(), book: BOOK_NONE, category: 0, group: "", width: 0, height: 0, needs: [], result, kind, told: true }
+}
+
+/// What a recipe is made on.
+/// @derived net/minecraft/world/item/crafting/Recipe.getToastSymbol
+pub fn BookRecipe.made_on(r: BookRecipe) -> ContainerSlotItem {
+    stack_of(if r.kind == 15 { "furnace" } else if r.kind == 16 { "blast_furnace" } else if r.kind == 17 { "smoker" } else if r.kind == 18 { "campfire" }
+        else if r.kind == 19 { "stonecutter" } else if r.kind == 20 || r.kind == 21 { "smithing_table" } else { "crafting_table" })
 }
 
 pub fn decode_recipes(raw: [u8]) -> Vec<BookRecipe> fails { NetError } {
@@ -192,25 +210,16 @@ pub fn decode_recipes(raw: [u8]) -> Vec<BookRecipe> fails { NetError } {
     let out: Vec<BookRecipe> = []
     for _ in 0i32..n {
         let (recipe, next) = read_recipe(raw, at)?
-        if recipe is .Some(r) { out.push(BookRecipe { id: r.id.clone(), book: r.book, category: r.category, group: r.group.clone(), width: r.width, height: r.height, needs: copy_needs(r.needs.view_of()), result: r.result }) }
+        out.push(move recipe)
         at = next
     }
     out
 }
 
-priv fn copy_needs(needs: [Vec<i32>]) -> Vec<Vec<i32>> {
-    let out: Vec<Vec<i32>> = []
-    for i in 0u64..needs.len() {
-        let one: Vec<i32> = []
-        for j in 0u64..needs[i].len() { one.push(needs[i][j]) }
-        out.push(move one)
-    }
-    out
-}
-
 /// `ClientboundRecipePacket`: the books' settings, and the recipes learnt (1) or forgotten (2), or all
-/// of them (0).
-pub fn RecipeShelf.learn(mut shelf: RecipeShelf, raw: [u8]) fails { NetError } {
+/// of them (0). Those learnt are announced.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleAddOrRemoveRecipes
+pub fn RecipeShelf.learn(mut shelf: RecipeShelf, raw: [u8], mut up: PopUps) fails { NetError } {
     let (state, at) = mc_read_varint(raw, 0u64)?
     if at + 8u64 > raw.len() { fail .InvalidLength }
     let open = 0u8
@@ -234,7 +243,12 @@ pub fn RecipeShelf.learn(mut shelf: RecipeShelf, raw: [u8]) fails { NetError } {
             for j in 0u64..named.len() { if named[j] == shelf.known[i] { gone = true } }
             if !gone { kept.push(shelf.known[i].clone()) }
         }
-        if state == 1 { for j in 0u64..named.len() { kept.push(named[j].clone()) } }
+        if state == 1 {
+            for j in 0u64..named.len() {
+                kept.push(named[j].clone())
+                for r in 0u64..shelf.all.len() { if shelf.all[r].id == named[j] && shelf.all[r].told { up.add_recipe(shelf.all[r].made_on(), shelf.all[r].result) } }
+            }
+        }
         shelf.known = kept
     }
 }

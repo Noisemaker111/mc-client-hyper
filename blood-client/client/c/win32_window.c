@@ -95,8 +95,8 @@ int32_t win32_window_poll(uint8_t *out, size_t out_len) {
 }
 int32_t win32_window_poll_chat(uint8_t *out, size_t out_len) { if (!out || !out_len || !g_win.chat_len) return 0; size_t n = g_win.chat_len < out_len ? g_win.chat_len : out_len; memcpy(out, g_win.chat_queue, n); g_win.chat_len = 0; return (int32_t)n; }
 int32_t win32_window_set_title(const uint8_t *title, size_t title_len) { if (!g_win.hwnd) return -1; wchar_t wt[256]; utf8_to_wide(title, title_len, wt, 256); return SetWindowTextW(g_win.hwnd, wt) ? 0 : -1; }
-uint64_t win32_window_hinstance(void) { return (uint64_t)(uintptr_t)g_win.hinst; }
-uint64_t win32_window_hwnd(void) { return (uint64_t)(uintptr_t)g_win.hwnd; }
+uint64_t win32_window_hinstance(void) { return (uint64_t)(uintptr_t)g_win.hinst; } uint64_t win32_window_hwnd(void) { return (uint64_t)(uintptr_t)g_win.hwnd; }
+int32_t win32_country(uint8_t *out, size_t len) { return GetLocaleInfoA(LOCALE_USER_DEFAULT, 0x68 /* LOCALE_SISO3166CTRYNAME2 */, (char *)out, (int)len); }
 /* @derived net/minecraft/client/sounds/SoundEngine */
 int32_t win32_queue_sound(const uint8_t *pcm, size_t len) {
     WAVEFORMATEX f = { WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0 }; if (!g_out && waveOutOpen(&g_out, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL)) { g_out = NULL; return 0; }
@@ -107,5 +107,5 @@ int32_t win32_window_close(void) { if (g_out) { waveOutReset(g_out); waveOutClos
 #else
 int32_t win32_window_open(const uint8_t *t, size_t l, uint32_t w, uint32_t h) { (void)t; (void)l; (void)w; (void)h; return -1; } int32_t win32_window_poll(uint8_t *o, size_t l) { (void)o; (void)l; return 0; } int32_t win32_window_poll_chat(uint8_t *o, size_t l) { (void)o; (void)l; return 0; }
 int32_t win32_window_set_title(const uint8_t *t, size_t l) { (void)t; (void)l; return -1; } int32_t win32_queue_sound(const uint8_t *w, size_t l) { (void)w; (void)l; return 0; }
-int32_t win32_window_set_mode(int32_t m) { (void)m; return 0; } uint64_t win32_window_hinstance(void) { return 0; } uint64_t win32_window_hwnd(void) { return 0; } int32_t win32_window_close(void) { return 0; }
+int32_t win32_window_set_mode(int32_t m) { (void)m; return 0; } uint64_t win32_window_hinstance(void) { return 0; } uint64_t win32_window_hwnd(void) { return 0; } int32_t win32_window_close(void) { return 0; } int32_t win32_country(uint8_t *o, size_t l) { (void)o; (void)l; return 0; }
 #endif

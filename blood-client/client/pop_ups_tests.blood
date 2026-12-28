@@ -1,0 +1,85 @@
+/// The notices at the top right: when they come, stay and go, and what brings them.
+namespace voxel_client
+
+priv const LAW: str = "{\"KOR\":[{\"delay\":1440,\"period\":60,\"title\":\"long\",\"message\":\"m\"},{\"period\":60,\"title\":\"hours\",\"message\":\"m\"}],\"FRA\":[{\"period\":0,\"title\":\"x\",\"message\":\"y\"}]}"
+
+priv fn wire_name(mut out: Vec<u8>, s: str) {
+    out.push(s.len().to_u8())
+    let raw: [u8] = s
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+}
+
+/// The advancement `a:one`, a challenge that asks for `x` or `y`, and how far it is.
+priv fn advancement_message(reset: bool, done: bool) -> Vec<u8> {
+    let raw: Vec<u8> = [if reset { 1u8 } else { 0u8 }]
+    if reset {
+        raw.push(1u8); wire_name(mut raw, "a:one"); raw.push(0u8); raw.push(1u8)
+        for title in ["One", "Said"] { raw.push(8u8); raw.push(0u8); wire_name(mut raw, title) }
+        for b in [1u8, 5u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { raw.push(b) }
+        raw.push(1u8); raw.push(2u8); wire_name(mut raw, "x"); wire_name(mut raw, "y"); raw.push(0u8)
+    } else { raw.push(0u8) }
+    raw.push(0u8)
+    raw.push(1u8); wire_name(mut raw, "a:one"); raw.push(2u8)
+    wire_name(mut raw, "x"); raw.push(0u8)
+    wire_name(mut raw, "y"); raw.push(if done { 1u8 } else { 0u8 })
+    if done { for _ in 0u32..8u32 { raw.push(0u8) } }
+    raw
+}
+
+test "an advancement made since joining slides in, stays its time and slides out with its sounds" {
+    let reg = make_minimal_physics_registry()
+    let up = PopUps {}
+    let known = Advancements {}
+    assert (try known.learn(advancement_message(true, true).view_of(), mut up)) is .Ok(_)
+    assert up.waiting.len() == 0u64
+    assert (try known.learn(advancement_message(false, false).view_of(), mut up)) is .Ok(_)
+    assert up.waiting.len() == 0u64
+    assert (try known.learn(advancement_message(false, true).view_of(), mut up)) is .Ok(_)
+    assert up.waiting.len() == 1u64 && up.waiting[0u64].frame == 1 && up.waiting[0u64].title == "One" && up.waiting[0u64].items[0u64].1.item_id == 5
+    let heard: Vec<SoundCue> = []
+    let corner: Vec<f32> = []
+    for at in [0i64, 0i64, 300i64, 600i64, 700i64, 5_599i64, 5_600i64, 5_900i64, 6_201i64] {
+        let mesh = HudMesh { vertices: [], indices: [] }
+        up.draw(mut mesh, 640u32, 480u32, 2.0f32, at, 1.0, mut heard, reg)
+        corner.push(if mesh.vertices.len() > 0u64 { (mesh.vertices[0u64].x + 1.0f32) * 160.0f32 } else { 999.0f32 })
+    }
+    // Taken in on the first frame, drawn from the next: outside, a quarter in, whole, and a quarter gone again.
+    assert corner[0u64] == 999.0f32 && (corner[1u64] - 320.0f32).abs() < 0.01f32 && (corner[2u64] - 280.0f32).abs() < 0.01f32
+    assert (corner[3u64] - 160.0f32).abs() < 0.01f32 && (corner[6u64] - 160.0f32).abs() < 0.01f32 && (corner[7u64] - 200.0f32).abs() < 0.01f32
+    assert up.shown.len() == 0u64
+    assert heard.len() == 3u64 && heard[0u64].name == "ui.toast.in" && heard[1u64].name == "ui.toast.challenge_complete" && heard[2u64].name == "ui.toast.out"
+}
+
+test "five notices fit, the sixth waits, and recipes unlocked together share one" {
+    let reg = make_minimal_physics_registry()
+    let up = PopUps {}
+    let item = ContainerSlotItem { item_id: 5, count: 4 }
+    for _ in 0u32..3u32 { up.add_recipe(item, item) }
+    for _ in 0u32..5u32 { up.add(PopUp { kind: POP_UP_SYSTEM, title: "A" }) }
+    let heard: Vec<SoundCue> = []
+    let mesh = HudMesh { vertices: [], indices: [] }
+    for at in 0i64..2i64 { up.draw(mut mesh, 640u32, 480u32, 2.0f32, at, 1.0, mut heard, reg) }
+    assert up.shown.len() == 5u64 && up.waiting.len() == 1u64 && up.shown[0u64].items.len() == 3u64 && up.shown[4u64].slot == 4u64
+    up.add_recipe(item, item)
+    assert up.shown[0u64].items.len() == 4u64
+}
+
+test "a country's notices come at their hours, and only there" {
+    let reg = make_minimal_physics_registry()
+    reg.lang_en_us.insert("hours", "%s hours"); reg.lang_en_us.insert("long", "over a day"); reg.lang_en_us.insert("m", "rest")
+    let law: [u8] = LAW
+    let up = PopUps {}
+    let none = RegionalNotices.of(law, "USA")
+    none.at(10_000i64, mut up, reg)
+    let never = RegionalNotices.of(law, "FRA")
+    never.at(10_000i64, mut up, reg)
+    assert up.waiting.len() == 0u64
+    let here = RegionalNotices.of(law, "KOR")
+    here.at(59i64, mut up, reg)
+    assert up.waiting.len() == 0u64
+    here.at(60i64, mut up, reg)
+    here.at(119i64, mut up, reg)
+    assert up.waiting.len() == 1u64 && up.waiting[0u64].title == "1 hours" && up.waiting[0u64].message == "rest"
+    here.at(1_440i64, mut up, reg)
+    assert up.waiting.len() == 24u64 && up.waiting[22u64].title == "23 hours" && up.waiting[23u64].title == "over a day"
+}

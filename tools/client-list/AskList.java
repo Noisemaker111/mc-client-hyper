@@ -90,7 +90,12 @@ public class AskList {
         "sends play/use_item",
         "sends play/use_item_on");
     /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
-    static final Set<String> HANDLED = Set.of("handles play/keep_alive",
+    static final Set<String> HANDLED = Set.of("handles play/player_info_update",
+        "handles play/player_info_remove",
+        "handles play/award_stats",
+        "handles play/hurt_animation",
+        "handles play/damage_event",
+        "handles play/keep_alive",
         "handles play/ping",
         "handles play/move_entity_pos",
         "handles play/move_entity_pos_rot",
@@ -134,6 +139,25 @@ public class AskList {
     /** What the client sends back on its own, seen on what the handles family had it take in. */
     static final Map<String, String> REPLIED = Map.of("sends play/keep_alive", "keep_alive", "sends play/pong", "ping",
         "sends play/accept_teleportation", "player_position", "sends play/move_player_pos_rot", "player_position");
+    /** Messages another family hands the client as the server sends them, and compares what comes of it. */
+    static final Map<String, String> SEEN = Map.ofEntries(Map.entry("handles play/open_screen", "^ui\\.ContainerScreen: generic_9x3/"),
+        Map.entry("handles play/merchant_offers", "^ui\\.MerchantScreen: merchant at"),
+        Map.entry("handles play/horse_screen_open", "^ui\\.HorseInventoryScreen: horse/"),
+        Map.entry("handles play/open_sign_editor", "^ui\\.SignEditScreen: \\w+ to write on/"),
+        Map.entry("handles play/player_combat_kill", "^ui\\.DeathScreen: dead/"),
+        Map.entry("handles play/login", "^ui\\.DeathScreen: dead for good/"),
+        Map.entry("handles play/container_set_data", "^ui\\.\\w*Furnace\\w*: \\w+ with \\["),
+        Map.entry("handles play/system_chat", "^ui\\.HUD: \\d+ lines of chat/"),
+        Map.entry("handles play/set_display_objective", "^ui\\.HUD: \\d+ scores/"),
+        Map.entry("handles play/boss_event", "^ui\\.HUD: \\d+ boss bars/"),
+        Map.entry("handles play/update_attributes", "^ui\\.HUD: armour at \\d+/"),
+        Map.entry("handles play/animate", "^entities\\.\\w+ swinging its arm/"),
+        Map.entry("handles play/entity_event", "^entities\\.\\w+ event \\d+/"),
+        Map.entry("handles play/set_entity_data", "^entities\\.\\w+ Entity\\.DATA_"),
+        Map.entry("handles play/set_equipment", "^entities\\.\\w+ holding "),
+        Map.entry("handles play/block_event", "^block-entities\\..* block event "),
+        Map.entry("handles play/level_particles", "^particles\\.sent "),
+        Map.entry("handles play/map_item_data", "^maps\\."));
     static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
         p.listPackets((type, n) -> {
             boolean in = type.flow() == PacketFlow.CLIENTBOUND;
@@ -143,6 +167,7 @@ public class AskList {
             if (HANDLED.contains(told)) proof = "^handles\\." + told + ", ";
             if (SIGNING_IN.contains(told)) proof = "^sign_in\\." + told + ", ";
             if (REPLIED.containsKey(told)) proof = "^handles\\.handles play/" + REPLIED.get(told) + ", reply$";
+            if (SEEN.containsKey(told)) proof = SEEN.get(told);
             add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
         });
     }

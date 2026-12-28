@@ -237,6 +237,9 @@ pub linear struct McClientConn {
     pub sign_edit: Option<SignEdit> = .None
     /// The recipes there are and which are known.
     pub shelf: RecipeShelf = RecipeShelf {}
+    /// The notices at the top right, and the advancements some of them are of.
+    pub pop_ups: PopUps = PopUps {}
+    pub advancements: Advancements = Advancements {}
     pub rain_level: f32
     pub thunder_level: f32
     pub weather_events_received: u64
@@ -736,95 +739,123 @@ priv fn chat_color_name_to_section(name: str) -> str {
     ""
 }
 
-priv fn extract_nbt_component_payload(buf: [u8], pos: u64, tag_type: u8, depth: u32) -> (str, u64) fails { NetError } {
-    if depth > 16u32 {
-        let end = skip_nbt_payload(buf, pos, tag_type, depth)?
-        return ("", end)
+/// What a piece of a component is drawn in.
+/// @derived net/minecraft/network/chat/Style
+priv struct SaidStyle {
+    colour: str = ""
+    bold: bool = false
+    italic: bool = false
+    under: bool = false
+    struck: bool = false
+    font: u32 = 0u32
+    /// Whether codes in the words themselves may have changed it.
+    loose: bool = false
+}
+
+/// The `§` codes that turn text written in `s` to `to`: a colour ends every style before it, and only `§r` ends a font.
+priv fn SaidStyle.turned(s: SaidStyle, to: SaidStyle) -> str {
+    let out = ""
+    let fresh = s.loose || (to.font == DEFAULT_FONT && s.font != to.font) || (to.colour.is_empty() && !s.colour.is_empty())
+        || (s.bold && !to.bold) || (s.italic && !to.italic) || (s.under && !to.under) || (s.struck && !to.struck)
+    let recoloured = !to.colour.is_empty() && (fresh || to.colour != s.colour)
+    if fresh { out.push("§r") }
+    if recoloured { out.push(to.colour) }
+    let all = fresh || recoloured
+    if to.bold && (all || !s.bold) { out.push("§l") }
+    if to.italic && (all || !s.italic) { out.push("§o") }
+    if to.under && (all || !s.under) { out.push("§n") }
+    if to.struck && (all || !s.struck) { out.push("§m") }
+    if to.font != DEFAULT_FONT && (fresh || to.font != s.font) { out.push(font_code(to.font)) }
+    out
+}
+
+/// The kind of a list's items, how many there are and where the first is.
+priv fn nbt_list(buf: [u8], pos: u64) -> (u8, u64, u64) fails { NetError } {
+    let (kind, p1) = mc_read_u8(buf, pos)?
+    let (count, p2) = mc_read_i32_be(buf, p1)?
+    if count < 0 || count.to_u64() > buf.len() { fail .InvalidNbt }
+    (kind, count.to_u64(), p2)
+}
+
+/// Adds the words of the component at `pos` to `out`, in its own style over `around`'s; `now` is what `out` ends in.
+/// Returns the byte after it and the style its siblings are in.
+/// @derived net/minecraft/network/chat/ComponentSerialization & net/minecraft/network/chat/Style.applyTo
+priv fn read_said(buf: [u8], pos: u64, tag_type: u8, depth: u32, around: SaidStyle, mut now: SaidStyle, mut out: str) -> (u64, SaidStyle) fails { NetError } {
+    let end = skip_nbt_payload(buf, pos, tag_type, depth)?
+    let style = around.clone()
+    if depth > 16u32 { return (end, move style) }
+    if tag_type == 9u8 {
+        // A list is its first with the others after it.
+        let (kind, count, at) = nbt_list(buf, pos)?
+        for i in 0u64..count {
+            let (next, own) = read_said(buf, at, kind, depth + 1u32, style, mut now, mut out)?
+            if i == 0u64 { style = move own }
+            at = next
+        }
+        return (end, move style)
     }
-    if tag_type == 8u8 {
-        return read_nbt_u16_str(buf, pos)?
-    }
-    if tag_type == 10u8 {
-        let base_text: str = ""
-        let translate_key: str = ""
-        let color_code: str = ""
-        let is_bold = false
-        let styled = ""
-        let with_args: Vec<str> = []
-        let extra_text: str = ""
+    let words = ""
+    let key = ""
+    let args: Vec<str> = []
+    let with_at: Option<u64> = .None
+    let extra_at: Option<u64> = .None
+    if tag_type == 8u8 { words = read_nbt_u16_str(buf, pos)?.0 }
+    else if tag_type == 10u8 {
         let cur = pos
         loop {
-            let (ct, p1) = mc_read_u8(buf, cur)?
-            if ct == 0u8 {
-                cur = p1
-                break
+            let (kind, p1) = mc_read_u8(buf, cur)?
+            if kind == 0u8 { break }
+            let (name, at) = read_nbt_u16_str(buf, p1)?
+            cur = skip_nbt_payload(buf, at, kind, depth + 1u32)?
+            // Where a list holds unlike items, each that is no compound is wrapped in one under no name.
+            if name.is_empty() && cur + 1u64 == end && kind != 10u8 {
+                let (_, own) = read_said(buf, at, kind, depth + 1u32, around, mut now, mut out)?
+                return (end, move own)
             }
-            let (fname, p2) = read_nbt_u16_str(buf, p1)?
-            if fname == "text" && ct == 8u8 {
-                let (s, p3) = read_nbt_u16_str(buf, p2)?
-                base_text.push(s)
-                cur = p3
-            } else if fname == "translate" && ct == 8u8 {
-                let (k, p3) = read_nbt_u16_str(buf, p2)?
-                translate_key = k
-                cur = p3
-            } else if fname == "color" && ct == 8u8 {
-                let (c, p3) = read_nbt_u16_str(buf, p2)?
-                color_code = chat_color_name_to_section(c)
-                cur = p3
-            } else if fname == "bold" && ct == 1u8 {
-                let (bv, p3) = mc_read_u8(buf, p2)?
-                is_bold = bv != 0u8
-                cur = p3
-            } else if ct == 1u8 && (fname == "italic" || fname == "underlined" || fname == "strikethrough") {
-                let (on, p3) = mc_read_u8(buf, p2)?
-                if on != 0u8 { styled.push(if fname == "italic" { "§o" } else if fname == "underlined" { "§n" } else { "§m" }) }
-                cur = p3
-            } else if fname == "with" && ct == 9u8 {
-                let (et, p3) = mc_read_u8(buf, p2)?
-                let (cnt, p4) = mc_read_i32_be(buf, p3)?
-                if cnt < 0 || cnt > 32 { fail .InvalidNbt }
-                let lp = p4
-                for _ in 0u64..cnt.to_u64() {
-                    let (piece, np) = extract_nbt_component_payload(buf, lp, et, depth + 1u32)?
-                    with_args.push(move piece)
-                    lp = np
-                }
-                cur = lp
-            } else if fname == "extra" && ct == 9u8 {
-                let (et, p3) = mc_read_u8(buf, p2)?
-                let (cnt, p4) = mc_read_i32_be(buf, p3)?
-                if cnt < 0 || cnt > 64 { fail .InvalidNbt }
-                let lp = p4
-                for _ in 0u64..cnt.to_u64() {
-                    let (piece, np) = extract_nbt_component_payload(buf, lp, et, depth + 1u32)?
-                    extra_text.push(piece)
-                    lp = np
-                }
-                cur = lp
-            } else {
-                cur = skip_nbt_payload(buf, p2, ct, depth + 1u32)?
-            }
+            if kind == 8u8 {
+                let said = read_nbt_u16_str(buf, at)?.0
+                if name == "text" { words = said }
+                else if name == "translate" { key = said }
+                else if name == "color" { style.colour = chat_color_name_to_section(said) }
+                else if name == "font" { style.font = font_mark(said) }
+            } else if kind == 1u8 {
+                let on = buf[at] != 0u8
+                if name == "bold" { style.bold = on }
+                else if name == "italic" { style.italic = on }
+                else if name == "underlined" { style.under = on }
+                else if name == "strikethrough" { style.struck = on }
+            } else if kind == 9u8 && name == "with" { with_at = .Some(at) }
+            else if kind == 9u8 && name == "extra" { extra_at = .Some(at) }
         }
-        let body: str = if !translate_key.is_empty() {
-            format_vanilla_translate(translate_key, with_args.view_of())
-        } else {
-            base_text
-        }
-        let prefix: str = if is_bold { "${color_code}§l" } else { color_code }
-        prefix.push(styled)
-        let out: str = if !prefix.is_empty() {
-            "${prefix}${body}"
-        } else {
-            body
-        }
-        if !extra_text.is_empty() {
-            out.push(extra_text)
-        }
-        return (out, cur)
     }
-    let end = skip_nbt_payload(buf, pos, tag_type, depth)?
-    ("", end)
+    out.push(now.turned(style))
+    now = style.clone()
+    if with_at is .Some(list) {
+        let (kind, count, at) = nbt_list(buf, list)?
+        for _ in 0u64..count {
+            let piece = ""
+            let ends = style.clone()
+            at = read_said(buf, at, kind, depth + 1u32, style, mut ends, mut piece)?.0
+            piece.push(ends.turned(style))
+            args.push(move piece)
+        }
+    }
+    if key.is_empty() {
+        out.push(words)
+        if words.contains("§") { now.loose = true }
+    } else { out.push(format_vanilla_translate(key, args.view_of())) }
+    if extra_at is .Some(list) {
+        let (kind, count, at) = nbt_list(buf, list)?
+        for _ in 0u64..count { at = read_said(buf, at, kind, depth + 1u32, style, mut now, mut out)?.0 }
+    }
+    (end, move style)
+}
+
+priv fn extract_nbt_component_payload(buf: [u8], pos: u64, tag_type: u8, depth: u32) -> (str, u64) fails { NetError } {
+    let out = ""
+    let now = SaidStyle {}
+    let (end, _) = read_said(buf, pos, tag_type, depth, SaidStyle {}, mut now, mut out)?
+    (out, end)
 }
 
 /// Extracts plain human-readable text from a MC 1.21.1 anonymous network NBT text component
@@ -4153,7 +4184,9 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     } else if packet_id == S2C_UPDATE_RECIPES {
         if (try decode_recipes(raw)) is .Ok(all) { conn.shelf.all = all }
     } else if packet_id == S2C_RECIPE_BOOK {
-        let _ = try conn.shelf.learn(raw)
+        let _ = try conn.shelf.learn(raw, mut conn.pop_ups)
+    } else if packet_id == S2C_UPDATE_ADVANCEMENTS {
+        let _ = try conn.advancements.learn(raw, mut conn.pop_ups)
     } else if packet_id == S2C_PLACE_GHOST_RECIPE {
         let _ = try ghost_recipe(mut conn.container, conn.shelf, raw)
     } else if packet_id == S2C_OPEN_BOOK {
