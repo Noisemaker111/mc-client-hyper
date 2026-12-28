@@ -1,6 +1,6 @@
 # Hyper MC client: 36140 of 37933 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`3706f02eb`](https://github.com/Noisemaker111/mc-client-hyper/commit/3706f02eb6b4acbd0e258c9fc0caa8810ccb232f), 2026-12-28 12:41 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`3706f02eb`](https://github.com/Noisemaker111/mc-client-hyper/commit/3706f02eb6b4acbd0e258c9fc0caa8810ccb232f), 2026-12-28 12:46 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -21,4 +21,3 @@ Written by the merge queue from the locked scorer's own output at [`3706f02eb`](
 Trunk is missing, and still expected to have:
 
 - entities.breeze event 3/light, since #325
-- entities.breeze standing/shape, entities.breeze standing/colour, entities.breeze standing/light, entities.breeze Entity.DATA_SHARED_FLAGS_ID/shape, entities.breeze Entity.DATA_SHARED_FLAGS_ID/colour, entities.breeze Entity.DATA_SHARED_FLAGS_ID/light, entities.breeze Entity.DATA_SHARED_FLAGS_ID (2)/shape, entities.breeze Entity.DATA_SHARED_FLAGS_ID (2)/colour, entities.breeze Entity.DATA_SHARED_FLAGS_ID (2)/light, entities.breeze Entity.DATA_POSE/shape and 22 more, since a merge that is being looked for
