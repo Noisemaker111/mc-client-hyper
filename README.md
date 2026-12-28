@@ -1,6 +1,6 @@
-# Hyper MC client: 97049 of 97471 recorded features match
+# Hyper MC client: 97066 of 97471 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`eb632b364`](https://github.com/Noisemaker111/mc-client-hyper/commit/eb632b364cf52d3020ba46f284fae5300f554fb3), 2026-12-28 15:15 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`f4dadf285`](https://github.com/Noisemaker111/mc-client-hyper/commit/f4dadf285df6a4ae2a11e8930c28f44dc073f423), 2026-12-28 15:21 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -25,5 +25,5 @@ Written by the merge queue from the locked scorer's own output at [`eb632b364`](
 | block-sounds | 17161 of 17161 |
 | pistons | 8377 of 8406 |
 | textures | 1950 of 1950 |
-| ui | 6482 of 6871 |
+| ui | 6499 of 6871 |
 | options | 8260 of 8260 |
