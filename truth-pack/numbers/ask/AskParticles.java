@@ -61,25 +61,43 @@ final class AskParticles {
             float x = 0, y = 0, z = 0, u0 = 9, v0 = 9, u1 = -9, v1 = -9;
             for (float[] c : q) { x += c[0] / 4; y += c[1] / 4; z += c[2] / 4; u0 = Math.min(u0, c[3]); u1 = Math.max(u1, c[3]); v0 = Math.min(v0, c[4]); v1 = Math.max(v1, c[4]); }
             float size = (float) Math.sqrt(Math.pow(q.get(0)[0] - q.get(1)[0], 2) + Math.pow(q.get(0)[1] - q.get(1)[1], 2) + Math.pow(q.get(0)[2] - q.get(1)[2], 2)) / 2;
-            float[] l = AskParticles.look(u0, v0, u1, v1);
             float a = (colour >>> 24) / 255f;
-            particles.add(new float[] { (float) (x + EYE_X - 8.5), (float) (y + EYE_Y - 65), (float) (z + EYE_Z - 8.5), size, l[0] * (colour >> 16 & 255) / 255f * a, l[1] * (colour >> 8 & 255) / 255f * a, l[2] * (colour & 255) / 255f * a, l[3] * a });
+            float[] l = AskParticles.look(u0, v0, u1, v1, a);
+            particles.add(new float[] { (float) (x + EYE_X - 8.5), (float) (y + EYE_Y - 65), (float) (z + EYE_Z - 8.5), size, l[0] * (colour >> 16 & 255) / 255f * a, l[1] * (colour >> 8 & 255) / 255f * a, l[2] * (colour & 255) / 255f * a, l[3] * a, moments - 1 });
             kinds.merge(p.getClass().getSimpleName(), 1, Integer::sum);
+        }
+        static final int PARTS = 10;
+        /** The edge, the average and the other edge of one thing about them. */
+        static float[] spots(List<float[]> of, int k) {
+            if (of.isEmpty()) return new float[3];
+            float[] v = new float[of.size()]; double sum = 0;
+            for (int i = 0; i < v.length; i++) sum += v[i] = of.get(i)[k];
+            Arrays.sort(v);
+            return new float[] { v[(int) (0.1f * (v.length - 1))], (float) (sum / v.length), v[(int) (0.9f * (v.length - 1))] };
         }
         void write(DataOutputStream o) throws IOException {
             o.writeFloat((float) particles.size() / moments);
-            for (int k = 0; k < 4; k++) { int m = k; float[] v = new float[particles.size()]; for (int i = 0; i < v.length; i++) v[i] = particles.get(i)[m]; Arrays.sort(v); for (float at : new float[] { 0.1f, 0.5f, 0.9f }) o.writeFloat(v.length == 0 ? 0 : v[(int) (at * (v.length - 1))]); }
+            for (int k = 0; k < 4; k++) for (float x : spots(particles, k)) o.writeFloat(x);
             for (int k = 4; k < 8; k++) { double sum = 0; for (float[] p : particles) sum += p[k]; o.writeFloat(particles.isEmpty() ? 0 : (float) (sum / particles.size())); }
+            // How far luck moves each of those: the same asked of ten parts of the watching, one after another.
+            for (int k = 0; k < 8; k++) {
+                float[][] parts = new float[PARTS][];
+                for (int part = 0; part < PARTS; part++) { int now = part; parts[part] = spots(particles.stream().filter(p -> (int) ((long) p[8] * PARTS / moments) == now).toList(), k); }
+                for (int spot = k < 4 ? 0 : 1; spot < (k < 4 ? 3 : 2); spot++) { // of its colour only the average
+                    double sum = 0, squares = 0; for (float[] p : parts) { sum += p[spot]; squares += (double) p[spot] * p[spot]; }
+                    o.writeFloat((float) Math.sqrt(Math.max(0, squares / PARTS - sum * sum / PARTS / PARTS) / (PARTS - 1)));
+                }
+            }
         }
     }
 
     static final Map<Long, float[]> looks = new HashMap<>();
     /** The mean colour of a piece of an atlas, times its alpha, and that alpha: what is left of it from far off. */
-    static float[] look(float u0, float v0, float u1, float v1) {
+    static float[] look(float u0, float v0, float u1, float v1, float opacity) {
         for (String name : new String[] { "particles", "blocks" }) for (TextureAtlasSprite s : Vanilla.atlases.get(ResourceLocation.withDefaultNamespace("textures/atlas/" + name + ".png")).values()) {
             float mu = (u0 + u1) / 2, mv = (v0 + v1) / 2;
             if (mu < s.getU0() || mu > s.getU1() || mv < s.getV0() || mv > s.getV1() || SHEET != name.equals("particles")) continue;
-            long key = ((long) System.identityHashCode(s) << 32) ^ Float.floatToIntBits(u0) * 31L ^ Float.floatToIntBits(v0);
+            long key = ((long) System.identityHashCode(s) << 32) ^ Float.floatToIntBits(u0) * 31L ^ Float.floatToIntBits(v0) ^ Float.floatToIntBits(opacity) * 961L;
             return looks.computeIfAbsent(key, k -> {
                 NativeImage image = (NativeImage) Vanilla.get(s.contents(), SpriteContents.class, "originalImage");
                 float[] sum = new float[4];
@@ -87,7 +105,7 @@ final class AskParticles {
                     float u = (u0 + (u1 - u0) * (i + 0.5f) / 8 - s.getU0()) / (s.getU1() - s.getU0()), v = (v0 + (v1 - v0) * (j + 0.5f) / 8 - s.getV0()) / (s.getV1() - s.getV0());
                     int c = image.getPixelRGBA(Math.clamp((int) (u * s.contents().width()), 0, s.contents().width() - 1), Math.clamp((int) (v * s.contents().height()), 0, s.contents().height() - 1));
                     float a = (c >>> 24) / 255f;
-                    if (a < 0.1f) continue; // `particle.fsh` drops these
+                    if (a * opacity < 0.1f) continue; // `particle.fsh` drops these
                     sum[0] += (c & 255) / 255f * a / 64; sum[1] += (c >> 8 & 255) / 255f * a / 64; sum[2] += (c >> 16 & 255) / 255f * a / 64; sum[3] += a / 64;
                 }
                 return sum;
@@ -157,15 +175,18 @@ final class AskParticles {
         ticker = level.held == null ? null : level.block.getTicker(level, (net.minecraft.world.level.block.entity.BlockEntityType) level.held.getType());
     }
     static final Random LUCK = new Random(1);
+    static long near = gap(4096), far = gap(32768); // tries until the next hit, instead of rolling for each
+    static long gap(int odds) { return 1 + (long) (Math.log(1 - LUCK.nextDouble()) / Math.log(1 - 1.0 / odds)); }
     /**
      * `animateTick` tries 667 blocks up to 16 away and 667 up to 32 away, so the one block beside the viewer is hit once in
      * 4,096 and once in 32,768 of them. Told to look no further than 0 away, it hits that block every time.
      */
     static void step(Case c) {
         if (c.kind == 3) level.animateTick(8, 65, 8);
-        else for (int i = 0; i < 667; i++) {
-            if (LUCK.nextInt(4096) == 0) hit();
-            if (LUCK.nextInt(32768) == 0) hit();
+        else {
+            for (; near < 667; near += gap(4096)) hit();
+            for (; far < 667; far += gap(32768)) hit();
+            near -= 667; far -= 667;
         }
         if (ticker != null) ticker.tick(level, Stage.AT, level.block, level.held);
         engine.tick();
@@ -173,17 +194,21 @@ final class AskParticles {
     static net.minecraft.world.level.block.entity.BlockEntityTicker ticker;
     static void hit() { level.doAnimateTick(8, 65, 8, 1, level.random, null, new BlockPos.MutableBlockPos()); }
 
+    /** What is rare is watched for longer: few of it say little of where it goes. What never shows is not waited for. */
+    static final int ENOUGH = 6000, LONGEST = 240_000, TRIES = 60, MOST_TRIES = 1000;
+
     static List<Seen> run(Case c) throws Exception {
         List<Seen> all = new ArrayList<>();
         if (c.ticks.length == 0) {
             start(c);
             for (int t = 0; t < 400; t++) step(c);
             Seen s = new Seen();
-            for (int t = 0; t < (c.kind == 3 ? 400 : 4000); t++) { step(c); if (t % (c.kind == 3 ? 40 : 5) == 0) s.look(); }
+            int least = c.kind == 3 ? 400 : 8000;
+            for (int t = 0; t < least || t < LONGEST && !s.particles.isEmpty() && s.particles.size() < ENOUGH; t++) { step(c); if (t % (c.kind == 3 ? 40 : 10) == 0) s.look(); }
             return List.of(s);
         }
         for (int t : c.ticks) all.add(new Seen());
-        for (int again = 0; again < 60; again++) {
+        for (int again = 0; again < TRIES || again < MOST_TRIES && all.stream().anyMatch(s -> !s.particles.isEmpty() && s.particles.size() < ENOUGH); again++) {
             start(c);
             if (c.kind == 1) ((ClientboundLevelParticlesPacket) BlockEntities.codecPacket(c.packet)).handle(Stage.connection);
             else engine.destroy(Stage.AT, c.block);
