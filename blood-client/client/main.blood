@@ -1323,7 +1323,10 @@ priv fn run_interactive_window_client(
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let particles = ParticleGame.new(std.sys.Clock.now()); let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
-    let sound_bank = load_interactive_sound_bank(); let prev_snd_events: u64 = 0u64; let paused = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
+    let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32;
+    if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
+    sounds.ready("weather.rain")
+    let paused = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
     let eye_clock = EyeClock {}
 
     loop {
@@ -1385,14 +1388,6 @@ priv fn run_interactive_window_client(
         tick_accum_sec += dt
         while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true }
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
-        if conn.combat.has_break_burst {
-            if sound_bank.dig_stone_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_stone_wav.view_of()) }
-            conn.combat.has_break_burst = false
-        }
-        if conn.combat.sound_events > prev_snd_events {
-            prev_snd_events = conn.combat.sound_events
-            if sound_bank.dig_grass_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_grass_wav.view_of()) }
-        }
 
         let ui_open = conn.container.is_open() || chat_input.open
         if conn.container.is_open() {
@@ -1458,8 +1453,8 @@ priv fn run_interactive_window_client(
                 if hit_opt is .Some(hit) && st.lmb_clicked {
                     mining.trigger_swing()
                     particles.engine.destroy_block(world, assets.registry, hit.bx, hit.by, hit.bz, world.get_block(hit.bx, hit.by, hit.bz))
+                    world.sounds.push(block_break_cue(world.get_block(hit.bx, hit.by, hit.bz), hit.bx, hit.by, hit.bz))
                     let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR); blocks_broken += 1u64
-                    if sound_bank.dig_stone_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_stone_wav.view_of()) }
                     if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
                 }
             } else {
@@ -1469,6 +1464,7 @@ priv fn run_interactive_window_client(
                     MiningAction.AbortDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
                     MiningAction.FinishDig { bx, by, bz, face_id } => {
                         particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                        world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
                         let _ = world.set_block(bx, by, bz, STATE_AIR); blocks_broken += 1u64
                         if connected && conn.phase == ClientPhase.Play { connected = conn.send_finish_dig(bx, by, bz, face_id) }
                     },
@@ -1480,7 +1476,6 @@ priv fn run_interactive_window_client(
                 if hit_opt is .Some(hit) {
                     if is_interactive_container_block(hit.state_id) {
                         mining.trigger_swing()
-                        if sound_bank.chest_open_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.chest_open_wav.view_of()) }
                         if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
                     } else {
                         let tx = hit.bx + hit.nx; let ty = hit.by + hit.ny; let tz = hit.bz + hit.nz
@@ -1489,7 +1484,7 @@ priv fn run_interactive_window_client(
                             let held_it = conn.container.hotbar_item(selected_slot)
                             if !held_it.is_empty() {
                                 let (_tt, blk_st) = assets.registry.item_visual(held_it.item_id)
-                                if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st); blocks_placed += 1u64 }
+                                if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st); blocks_placed += 1u64; world.sounds.push(block_place_cue(blk_st, tx, ty, tz)) }
                             }
                             if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
                         }
@@ -1551,6 +1546,8 @@ priv fn run_interactive_window_client(
         if now - last_fx_ns >= 50_000_000u64 {
             last_fx_ns = now; let (w_bytes, w_cols, _w_snow) = build_weather_instances(world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false); let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
             // `ParticleEngine.crack`: a chip a tick off the face being mined.
+            if mining.active && dig_ticks % 4u32 == 0u32 { world.sounds.push(block_dig_cue(world.get_block(mining.bx, mining.by, mining.bz), mining.bx, mining.by, mining.bz)) }
+            dig_ticks = if mining.active { dig_ticks + 1u32 } else { 0u32 }
             if mining.active { particles.engine.crack_block(world, assets.registry, mining.bx, mining.by, mining.bz, mining.face_id.to_u32()) }
         }
         let feet = phys.feet_pos
@@ -1625,6 +1622,16 @@ priv fn run_interactive_window_client(
             if world.entities.get_view(id) is .Some(e) && e.entity_type == ENTITY_TYPE_LIGHTNING_BOLT { bolts.push(id) }
         }
         eye_clock.see_lightning(now, bolts.view_of())
+        while (try eye_clock.struck.pop()) is .Ok(id) {
+            let .Some(e) = world.entities.get_view(id) else { continue }
+            let (x, y, z) = (e.x, e.y, e.z)
+            let (a, b) = (particles.engine.random.float(), particles.engine.random.float())
+            world.sounds.push(SoundCue { name: "entity.lightning_bolt.thunder", source: SOUND_WEATHER, x, y, z, volume: 10_000.0f32, pitch: 0.8f32 + a * 0.2f32 })
+            world.sounds.push(SoundCue { name: "entity.lightning_bolt.impact", source: SOUND_WEATHER, x, y, z, volume: 2.0f32, pitch: 0.5f32 + b * 0.2f32 })
+        }
+        for i in 0u64..particles.rain_sounds.len() { world.sounds.push(rain_cue(particles.rain_sounds[i])) }
+        sounds.self_id = conn.entity_id
+        sounds.frame(mut world, Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() })
         let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, water_ticks: eye_clock.water_ticks, player_age: (eye_clock.age).to_f32(), flicker: eye_clock.flicker, air: .Some(world.air_around(cam.position)), water_fog: eye_clock.water_colour(now, eye_bi, is_water_state(eye_blk)), flash: eye_clock.flash }
         let frame = frame_sky(cam, moment)
         frame.cloud_shift = cloud_shift
