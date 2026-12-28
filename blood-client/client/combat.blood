@@ -8,7 +8,7 @@ pub const S2C_BLOCK_ENTITY_DATA: i32 = 0x07
 pub const S2C_CHANGE_DIFFICULTY: i32 = 0x0b
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
-pub const C2S_PLAYER_ABILITIES: i32 = 0x22
+pub const C2S_PLAYER_ABILITIES: i32 = 0x23
 pub const C2S_PLAYER_COMMAND: i32 = 0x25
 pub const C2S_PLAYER_INPUT: i32 = 0x26
 pub const C2S_USE_ITEM: i32 = 0x39
@@ -18,7 +18,7 @@ pub const PLAYER_CMD_START_SPRINTING: i32 = 3
 pub const PLAYER_CMD_STOP_SPRINTING: i32 = 4
 pub const S2C_COOLDOWN: i32 = 0x17
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
-pub const S2C_EXPLODE: i32 = 0x1e
+pub const S2C_EXPLODE: i32 = 0x20
 pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const ENTITY_EVENT_ATTACK: u8 = 4u8
 pub const ENTITY_EVENT_STUNNED: u8 = 39u8
@@ -47,7 +47,7 @@ pub const S2C_SET_TITLES_ANIMATION: i32 = 0x66
 pub const S2C_CLEAR_TITLES: i32 = 0x0f
 pub const S2C_SOUND_ENTITY: i32 = 0x67
 pub const S2C_SOUND: i32 = 0x68
-pub const S2C_STOP_SOUND: i32 = 0x6c
+pub const S2C_STOP_SOUND: i32 = 0x6a
 pub const S2C_TAKE_ITEM_ENTITY: i32 = 0x6f
 pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
 pub const MOB_EFFECT_SPEED: i32 = 0
@@ -82,6 +82,9 @@ pub struct CombatSyncState {
     pub passenger_updates: u64
     pub title_events: u64
     pub border_updates: u64
+    /// The chat lines seen at the last tick, and how many ticks each has been there.
+    pub chat_seen: Vec<str> = []
+    pub chat_ages: Vec<i32> = []
     pub title: str = ""
     pub subtitle: str = ""
     pub title_left: i32 = 0
@@ -130,6 +133,37 @@ pub struct CombatSyncState {
 pub fn CombatSyncState.show_action_bar(mut combat: CombatSyncState, text: str) {
     combat.action_bar = text.clone()
     combat.action_bar_left = 60
+}
+
+/// Ages the chat lines by a tick. The log only grows at its end and drops from its front, so the
+/// lines still there are the longest tail of the old log that starts the new one.
+pub fn CombatSyncState.tick_chat(mut combat: CombatSyncState, lines: [str]) {
+    let old = combat.chat_seen.len()
+    let kept: u64 = if old < lines.len() { old } else { lines.len() }
+    while kept > 0u64 {
+        let same = true
+        for i in 0u64..kept {
+            if combat.chat_seen[old - kept + i] != lines[i] { same = false; break }
+        }
+        if same { break }
+        kept -= 1u64
+    }
+    let ages: Vec<i32> = []
+    let seen: Vec<str> = []
+    for i in 0u64..lines.len() {
+        ages.push(if i < kept { combat.chat_ages[old - kept + i] + 1 } else { 1 })
+        seen.push(lines[i].clone())
+    }
+    combat.chat_ages = ages
+    combat.chat_seen = seen
+}
+
+/// A closed chat's line is solid for 180 ticks and gone at 200.
+/// @derived net/minecraft/client/gui/components/ChatComponent.getTimeFactor
+pub fn chat_line_alpha(age: i32) -> f32 {
+    let left = (1.0f32 - age.to_f32() / 200.0f32) * 10.0f32
+    let f = if left < 0.0f32 { 0.0f32 } else if left > 1.0f32 { 1.0f32 } else { left }
+    f * f
 }
 
 /// `Gui.tick` for the title and action bar timers.
@@ -1379,6 +1413,11 @@ pub fn apply_combat_play_packet(
             combat.equipment_updates += 1u64
             for i in 0u64..entries.len() {
                 let (slot_id, item) = entries[i]
+                if slot_id <= 5u8 && world.entities.lookup(eid) is .Some(ent) {
+                    let slot = slot_id
+                    let next = (ent.foils & (0xffu8 ^ (1u8 << slot))) | stack_foil_bit(item, slot)
+                    if ent.foils != next { ent.foils = next; world.entities.insert(eid, ent); world.entities_dirty = true }
+                }
                 if slot_id <= 1u8 && world.entities.lookup(eid) is .Some(ent) {
                     let held: u16 = if item.count > 0 && item.item_id > 0 && item.item_id < 65_535 { item.item_id.to_u64().to_u16() } else { 0u16 }
                     let changed = if slot_id == 0u8 { ent.main_item != held } else { ent.off_item != held }
@@ -1702,6 +1741,13 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     for _ in 0i32..41i32 { cs.tick_titles() }
     // `Gui.renderOverlayMessage` fades over the last 20 ticks.
     assert cs.action_bar_alpha() < 1.0f32 && cs.action_bar_alpha() > 0.9f32
+    // Lines age across the log dropping its oldest; a closed chat loses one at 200 ticks.
+    let first: Vec<str> = ["a", "b"]
+    let later: Vec<str> = ["b", "c"]
+    cs.tick_chat(first.view_of())
+    cs.tick_chat(later.view_of())
+    assert cs.chat_ages[0u64] == 2 && cs.chat_ages[1u64] == 1
+    assert chat_line_alpha(180) == 1.0f32 && chat_line_alpha(200) == 0.0f32
     let ta_b = std.bytes.Bytes.with_capacity(12u64)
     ta_b.push_u32_be(5u32); ta_b.push_u32_be(40u32); ta_b.push_u32_be(10u32)
     assert apply_combat_play_packet(S2C_SET_TITLES_ANIMATION, ta_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
@@ -1743,7 +1789,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert apply_combat_play_packet(S2C_TAKE_ITEM_ENTITY, tk_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.pickup_events == 1u64 && cs.last_pickup_amount == 3 && w.entities.lookup(99).is_none()
 
-    // Wave 16: S2C_EXPLODE (0x1E), S2C_LEVEL_PARTICLES (0x29), and ladder/lava physics
+    // Wave 16: S2C_EXPLODE (0x20), S2C_LEVEL_PARTICLES (0x29), and ladder/lava physics
     let _ = w.set_block(2, 63, 2, STATE_GRASS_BLOCK)
     let exp_b = std.bytes.Bytes.with_capacity(48u64)
     mc_write_f64_be(mut exp_b, 2.5); mc_write_f64_be(mut exp_b, 63.5); mc_write_f64_be(mut exp_b, 2.5)
@@ -1801,7 +1847,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     tcam.step_sprint_fov(true, 0.1f32)
     assert tcam.fov_y_rad > 1.25f32
 
-    // Wave 19: StopSound (0x6C)
+    // Wave 19: StopSound (0x6A)
     let ss_b = std.bytes.Bytes.with_capacity(2u64); ss_b.push_byte(0u8)
     assert apply_combat_play_packet(S2C_STOP_SOUND, ss_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && w.sounds[w.sounds.len() - 1u64].stop
 }
