@@ -1,4 +1,4 @@
-/// Signs, hanging signs, shulker boxes, beds and chests: vanilla's own models, drawn from their own sheets.
+/// Signs, hanging signs, shulker boxes, beds, chests and decorated pots: vanilla's own models, drawn from their own sheets.
 namespace voxel_client
 
 priv const SIGN_WOODS: [str; 11] = ["oak", "spruce", "birch", "acacia", "cherry", "jungle", "dark_oak", "crimson", "warped", "mangrove", "bamboo"]
@@ -10,6 +10,9 @@ priv const BED_SHEET: u32 = 0u32
 priv const SHULKER_SHEET: u32 = 16u32
 priv const CHEST_SHEET: u32 = 33u32
 priv const HANGING_SIGN_SHEET: u32 = 11u32
+
+priv const POT_BASE_AT: (u32, u32) = (768u32, 2_912u32)
+priv const POT_SIDE_AT: (u32, u32) = (800u32, 2_912u32)
 
 /// Where 64x64 sheet `i` sits in the atlas.
 priv fn tall_sheet(i: u32) -> (u32, u32) {
@@ -30,10 +33,10 @@ priv fn name_index(names: [str], name: str) -> u32 {
 
 priv fn blit_block_entity_sheet(
     archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>,
-    mut pixels: [u8], path: str, at: (u32, u32), h: u32,
+    mut pixels: [u8], path: str, at: (u32, u32), w: u32, h: u32,
 ) -> u64 {
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/${path}.png") is .Some(img) {
-        blit_sprite_exact(mut pixels, at.0, at.1, 64u32, h, img)
+        blit_sprite_exact(mut pixels, at.0, at.1, w, h, img)
         return 1u64
     }
     0u64
@@ -45,24 +48,60 @@ pub fn blit_block_entity_sheets(
 ) {
     for i in 0u64..11u64 {
         let j = i.to_u32()
-        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "signs/${SIGN_WOODS[i]}", wide_sheet(j), 32u32)
-        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "signs/hanging/${SIGN_WOODS[i]}", wide_sheet(HANGING_SIGN_SHEET + j), 32u32)
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "signs/${SIGN_WOODS[i]}", wide_sheet(j), 64u32, 32u32)
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "signs/hanging/${SIGN_WOODS[i]}", wide_sheet(HANGING_SIGN_SHEET + j), 64u32, 32u32)
     }
-    loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "shulker/shulker", tall_sheet(SHULKER_SHEET), 64u32)
+    loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "shulker/shulker", tall_sheet(SHULKER_SHEET), 64u32, 64u32)
     for i in 0u64..16u64 {
         let d = i.to_u32()
-        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "bed/${DYE_NAMES[i]}", tall_sheet(BED_SHEET + d), 64u32)
-        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "shulker/shulker_${DYE_NAMES[i]}", tall_sheet(SHULKER_SHEET + 1u32 + d), 64u32)
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "bed/${DYE_NAMES[i]}", tall_sheet(BED_SHEET + d), 64u32, 64u32)
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "shulker/shulker_${DYE_NAMES[i]}", tall_sheet(SHULKER_SHEET + 1u32 + d), 64u32, 64u32)
     }
+    loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "decorated_pot/decorated_pot_base", POT_BASE_AT, 32u32, 32u32)
+    loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "decorated_pot/decorated_pot_side", POT_SIDE_AT, 16u32, 16u32)
     for i in 0u64..7u64 {
-        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "chest/${CHEST_SHEETS[i]}", tall_sheet(CHEST_SHEET + i.to_u32()), 64u32)
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "chest/${CHEST_SHEETS[i]}", tall_sheet(CHEST_SHEET + i.to_u32()), 64u32, 64u32)
     }
+}
+
+/// `DecoratedPotRenderer`: neck, top and bottom from the base sheet, four faces from the side sheet. Nothing a pot
+/// holds is read yet, so its sides are the plain ones.
+/// @derived net/minecraft/client/renderer/blockentity/DecoratedPotRenderer.render & createBaseLayer, createSidesLayer
+priv fn emit_decorated_pot(mut verts: Vec<Vertex>, mut inds: Vec<u32>, off: u16, root: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let yaw = facing_yaw((off / 2u16) % 4u16)
+    let turn = 1.5707964f32
+    let pose = root.mul(Pose4.translation(0.5f32, 0.0f32, 0.5f32)).mul(Pose4.rot_y((180.0f32 - yaw) * DEG)).mul(Pose4.translation(-0.5f32, 0.0f32, -0.5f32))
+    let neck = PartPose.offset_rot(0.0f32, 37.0f32, 16.0f32, 2.0f32 * turn, 0.0f32, 0.0f32)
+    let base = still([
+        PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: neck, cubes: [cube(0.0f32, 0.0f32, 4.0f32, 17.0f32, 4.0f32, 8.0f32, 3.0f32, 8.0f32, -0.1f32), cube(0.0f32, 5.0f32, 5.0f32, 20.0f32, 5.0f32, 6.0f32, 1.0f32, 6.0f32, 0.2f32)] },
+    ])
+    let quads = emit_still_model(mut verts, mut inds, base, pose, POT_BASE_AT.0, POT_BASE_AT.1, sky8, blk8)
+    // The top and the bottom.
+    for level in 0u32..2u32 {
+        let flat = pose.mul(Pose4.translation(0.0625f32, if level == 0u32 { 1.0f32 } else { 0.0f32 }, 0.0625f32))
+        quads += emit_model_flat_box(mut verts, mut inds, flat, -14.0f32, 13.0f32, 14.0f32, 14.0f32, POT_BASE_AT.0, POT_BASE_AT.1, sky8, blk8)
+    }
+    // Back, left, right and front.
+    for side in 0u32..4u32 {
+        let (x, z, yr, zr, xr) = if side == 0u32 {
+            (15.0f32, 1.0f32, 0.0f32, 2.0f32 * turn, 0.0f32)
+        } else if side == 1u32 {
+            (1.0f32, 1.0f32, -turn, 2.0f32 * turn, 0.0f32)
+        } else if side == 2u32 {
+            (15.0f32, 15.0f32, turn, 2.0f32 * turn, 0.0f32)
+        } else {
+            (1.0f32, 15.0f32, 0.0f32, 0.0f32, 2.0f32 * turn)
+        }
+        let face = pose.apply_model_part(x, 16.0f32, z, xr, yr, zr)
+        quads += emit_model_north_face(mut verts, mut inds, face, 1.0f32, 0.0f32, 14.0f32, 16.0f32, POT_SIDE_AT.0, POT_SIDE_AT.1, sky8, blk8)
+    }
+    quads
 }
 
 /// Whether the block's look comes from one of these renderers, not its block model.
 priv fn drawn_by_renderer(bname: str) -> bool {
     bname.ends_with("_sign") || bname.ends_with("_bed") || bname == "shulker_box" || bname.ends_with("_shulker_box")
-        || bname == "chest" || bname == "trapped_chest" || bname == "ender_chest"
+        || bname == "chest" || bname == "trapped_chest" || bname == "ender_chest" || bname == "decorated_pot"
 }
 
 /// Turns the models of those blocks' states into block entity ones, keeping their elements for outlines and icons.
@@ -223,6 +262,7 @@ priv fn emit_chest(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: 
 pub fn emit_renderer_block(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, open: f32, sky8: u8, blk8: u8) -> Option<u64> {
     if bname.ends_with("_hanging_sign") { return .Some(emit_hanging_sign(mut verts, mut inds, bname, off, root, sky8, blk8)) }
     if bname.ends_with("_sign") { return .Some(emit_sign(mut verts, mut inds, bname, off, root, sky8, blk8)) }
+    if bname == "decorated_pot" { return .Some(emit_decorated_pot(mut verts, mut inds, off, root, sky8, blk8)) }
     if bname.ends_with("_bed") { return .Some(emit_bed(mut verts, mut inds, bname, off, root, sky8, blk8)) }
     if bname == "shulker_box" || bname.ends_with("_shulker_box") { return .Some(emit_shulker_box(mut verts, mut inds, bname, off, root, open, sky8, blk8)) }
     if bname == "chest" || bname == "trapped_chest" || bname == "ender_chest" { return .Some(emit_chest(mut verts, mut inds, bname, off, root, open, sky8, blk8)) }
