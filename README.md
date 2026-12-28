@@ -1,6 +1,6 @@
-# Hyper MC client: 109720 of 112778 recorded features match
+# Hyper MC client: 109845 of 112778 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`a42ace02b`](https://github.com/Noisemaker111/mc-client-hyper/commit/a42ace02b34118d603ba07dd6d1d5e2ef882b52e), 2026-12-28 17:05 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`28913fafd`](https://github.com/Noisemaker111/mc-client-hyper/commit/28913fafd96720bc6d400987d2d20cfb34ad681d), 2026-12-28 17:13 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -14,7 +14,7 @@ Written by the merge queue from the locked scorer's own output at [`a42ace02b`](
 | entities | 6963 of 6963 |
 | figures | 428 of 428 |
 | hands | 4404 of 4404 |
-| level-events | 329 of 452 |
+| level-events | 452 of 452 |
 | light | 8490 of 8490 |
 | maps | 141 of 141 |
 | movement | 166 of 166 |
@@ -33,6 +33,6 @@ Written by the merge queue from the locked scorer's own output at [`a42ace02b`](
 | soundevents | 8011 of 8011 |
 | sounds | 461 of 461 |
 | textures | 1950 of 1950 |
-| ui | 6554 of 6871 |
+| ui | 6556 of 6871 |
 | uses | 10716 of 10735 |
 | weather | 876 of 876 |
