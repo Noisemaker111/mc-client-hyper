@@ -1,0 +1,77 @@
+/// The beacon's powers: which buttons it shows, and what a click on one does.
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen
+namespace voxel_client
+
+/// One power button, its corner from the panel's.
+pub struct BeaconButton {
+    pub x: i32
+    pub y: i32
+    /// The effect's id in `minecraft:mob_effect`.
+    pub effect: i32
+    /// Whether it sets the second power.
+    pub second: bool
+    pub active: bool
+    pub selected: bool
+}
+
+/// Three rows of first powers, one for each step of the pyramid, and the fourth step's choice of regeneration or
+/// the first power again, stronger.
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen.init & BeaconScreen$BeaconPowerButton.updateStatus
+pub fn beacon_buttons(st: ContainerScreenState) -> Vec<BeaconButton> {
+    let out: Vec<BeaconButton> = []
+    let levels = st.beacon_levels.to_i32()
+    let primary = st.beacon_primary.to_i32()
+    let secondary = st.beacon_secondary.to_i32()
+    let tiers: [(i32, i32, i32); 5] = [(0, 0, 53), (0, 2, 77), (1, 10, 53), (1, 7, 77), (2, 4, 65)]
+    for i in 0u64..5u64 {
+        let (tier, effect, x) = tiers[i]
+        out.push(BeaconButton { x, y: 22 + tier * 25, effect, second: false, active: tier < levels, selected: primary == effect + 1 })
+    }
+    out.push(BeaconButton { x: 144, y: 47, effect: 9, second: true, active: levels > 3, selected: secondary == 10 })
+    if primary > 0 { out.push(BeaconButton { x: 168, y: 47, effect: primary - 1, second: true, active: levels > 3, selected: secondary == primary }) }
+    out
+}
+
+/// A power's name, with `II` where picking it second makes it stronger.
+pub fn beacon_power_name(effect: i32, second: bool, reg: BakedRegistry) -> str {
+    let keys = ["speed", "slowness", "haste", "mining_fatigue", "strength", "instant_health", "instant_damage", "jump_boost", "nausea", "regeneration", "resistance"]
+    if effect < 0 || effect > 10 { return "" }
+    let name = ui_lang(reg, "effect.minecraft.${keys[effect.to_u64()]}")
+    if second && effect != 9 { "$name II" } else { name }
+}
+
+/// What a click at `(x, y)` from the panel's corner does: 1 closes and sends the powers, 2 only closes, 0 neither.
+/// A power button picks its power.
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen$BeaconPowerButton.onPress & BeaconScreen$BeaconConfirmButton.onPress
+pub fn beacon_click(mut st: ContainerScreenState, x: i32, y: i32) -> u8 {
+    if y >= 107 && y < 129 {
+        let paid = st.open_slots.len() > 0u64 && !st.open_slots[0u64].is_empty()
+        if x >= 164 && x < 186 && paid && st.beacon_primary > 0i16 { return 1u8 }
+        if x >= 190 && x < 212 { return 2u8 }
+    }
+    let buttons = beacon_buttons(st)
+    for i in 0u64..buttons.len() {
+        let b = buttons[i]
+        if !b.active || x < b.x || x >= b.x + 22 || y < b.y || y >= b.y + 22 { continue }
+        let picked = (b.effect + 1).to_i16()
+        if b.second { st.beacon_secondary = picked } else {
+            // A stronger second power follows the first.
+            if st.beacon_secondary > 0i16 && st.beacon_secondary == st.beacon_primary { st.beacon_secondary = picked }
+            st.beacon_primary = picked
+        }
+    }
+    0u8
+}
+
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen$BeaconScreenButton.renderWidget
+pub fn push_beacon_button(mut hud: HudMesh, sw: f32, sh: f32, x: f32, y: f32, scale: f32, active: bool, selected: bool, over: bool) {
+    let (ax, ay) = if !active {
+        (OVERLAY_BEACON_BTN_DIS_X, OVERLAY_BEACON_BTN_DIS_Y)
+    } else if selected || over {
+        let (_, x, y, _, _) = realms_art(if selected { ART_BEACON_SELECTED } else { ART_BEACON_HIGHLIGHTED })
+        (x, y)
+    } else {
+        (OVERLAY_BEACON_BTN_X, OVERLAY_BEACON_BTN_Y)
+    }
+    push_sprite_rect(mut hud.vertices, mut hud.indices, sw, sh, x, y, 22.0f32 * scale, 22.0f32 * scale, ax, ay, 22u32, 22u32, 1.0f32)
+}
