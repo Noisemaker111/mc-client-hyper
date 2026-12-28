@@ -47,9 +47,9 @@ JAVA
 cat > "$classes/src/BufferUploader.java" <<'JAVA'
 package com.mojang.blaze3d.vertex;
 public class BufferUploader {
-    /** Each mesh, the number of the texture it would be drawn with, how solid the whole of it is, and the part of the window it is held to. */
+    /** Each mesh, the number of the texture it would be drawn with, the colour over the whole of it, and the part of the window it is held to. */
     public static final java.util.List<Object[]> KEPT = new java.util.ArrayList<>();
-    public static void drawWithShader(MeshData mesh) { KEPT.add(new Object[] { mesh, com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(0), com.mojang.blaze3d.systems.RenderSystem.getShaderColor()[3], org.lwjgl.opengl.GL11.only }); }
+    public static void drawWithShader(MeshData mesh) { KEPT.add(new Object[] { mesh, com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(0), com.mojang.blaze3d.systems.RenderSystem.getShaderColor().clone(), org.lwjgl.opengl.GL11.only }); }
     public static void reset() {}
 }
 JAVA

@@ -223,24 +223,30 @@ final class Screens {
     private static final Class<?> MC = Minecraft.class, NET = ClientPacketListener.class;
     private static final Map<Integer, Texture> byId = new HashMap<>();
 
-    /** A texture that is only ever looked at here: how solid it is at a place. */
+    /** A texture that is only ever looked at here: its colour at a place, or 0. */
     static final class Texture extends AbstractTexture {
         final int number = byId.size() + 1;
         final ResourceLocation where;
         NativeImage image; int left, top, wide, high; // a glyph is a part of its image
         boolean asked;
+        private TextureAtlasSprite last; // the next pixel is mostly in the same one
         Texture(ResourceLocation where) { this.where = where; byId.put(number, this); }
         @Override public void load(ResourceManager r) {}
         @Override public int getId() { return number; }
         @Override public void setFilter(boolean blur, boolean mip) {}
         @Override public void bind() {}
-        int alpha(float u, float v) throws IOException {
+        int at(float u, float v) throws IOException {
             if (where.getPath().contains("enchanted_glint")) return 0; // a shimmer added to an item that is there already
             Map<ResourceLocation, TextureAtlasSprite> sprites = Vanilla.atlases.get(where);
             if (sprites != null) {
-                for (TextureAtlasSprite s : sprites.values()) if (u >= s.getU0() && u < s.getU1() && v >= s.getV0() && v < s.getV1()) {
+                if (last == null || !(u >= last.getU0() && u < last.getU1() && v >= last.getV0() && v < last.getV1())) {
+                    last = null;
+                    for (TextureAtlasSprite s : sprites.values()) if (u >= s.getU0() && u < s.getU1() && v >= s.getV0() && v < s.getV1()) { last = s; break; }
+                }
+                if (last != null) {
+                    TextureAtlasSprite s = last;
                     NativeImage i = (NativeImage) Vanilla.get(s.contents(), SpriteContents.class, "originalImage");
-                    return i.getPixelRGBA((int) ((u - s.getU0()) / (s.getU1() - s.getU0()) * s.contents().width()), (int) ((v - s.getV0()) / (s.getV1() - s.getV0()) * s.contents().height())) >>> 24;
+                    return i.getPixelRGBA((int) ((u - s.getU0()) / (s.getU1() - s.getU0()) * s.contents().width()), (int) ((v - s.getV0()) / (s.getV1() - s.getV0()) * s.contents().height()));
                 }
                 return 0;
             }
@@ -249,7 +255,7 @@ final class Screens {
                 try (InputStream in = Vanilla.resources.open(where)) { image = NativeImage.read(in); }
                 wide = image.getWidth(); high = image.getHeight();
             }
-            return image.getPixelRGBA(left + Math.clamp((int) (u * wide), 0, wide - 1), top + Math.clamp((int) (v * high), 0, high - 1)) >>> 24;
+            return image.getPixelRGBA(left + Math.clamp((int) (u * wide), 0, wide - 1), top + Math.clamp((int) (v * high), 0, high - 1));
         }
     }
     static final class Textures extends TextureManager {
@@ -336,14 +342,25 @@ final class Screens {
         Vanilla.set(mc, MC, "reportingContext", Vanilla.blank(net.minecraft.client.multiplayer.chat.report.ReportingContext.class));
         Vanilla.set(mc, MC, "lastInputType", InputType.NONE);
         Vanilla.set(mc, MC, "narrator", Vanilla.blank(Silent.class));
-        Vanilla.set(mc, MC, "mouseHandler", Vanilla.blank(MouseHandler.class));
+        Vanilla.set(mc, MC, "mouseHandler", Vanilla.blank(MouseHandler.class)); // it holds no button down
         Vanilla.set(Stage.connection, NET, "localGameProfile", new com.mojang.authlib.GameProfile(new UUID(0, 0), "TruthRecorder"));
         Vanilla.set(Stage.connection, NET, "recipeManager", new RecipeManager(Stage.access));
         BufferUploader.KEPT.clear();
     }
 
-    /** Marks where what was drawn since the last time is solid, by quarter GUI pixels: those are the window's own. */
-    private static void mark(BitSet solid) throws IOException {
+    /** The window, four of its pixels to a GUI pixel: where something solid was drawn, and what colour stands there now. */
+    static final class Glass {
+        final byte[] solid = new byte[4 * W * H]; // 0 the world, 1 of a known colour, 2 lit by a lamp, so its colour is not worked out here
+        final float[] colour = new float[3 * 4 * W * H];
+        boolean same(Glass o, int i) { return solid[i] == o.solid[i] && colour[3 * i] == o.colour[3 * i] && colour[3 * i + 1] == o.colour[3 * i + 1] && colour[3 * i + 2] == o.colour[3 * i + 2]; }
+        void put(int i, float r, float g, float b, float a, boolean lit) {
+            if (a >= 254) solid[i] = (byte) (lit ? 2 : 1);
+            a /= 255;
+            colour[3 * i] += (r - colour[3 * i]) * a; colour[3 * i + 1] += (g - colour[3 * i + 1]) * a; colour[3 * i + 2] += (b - colour[3 * i + 2]) * a;
+        }
+    }
+    /** Paints what was drawn since the last time. */
+    private static void paint(Glass window) throws IOException {
         for (Object[] kept : BufferUploader.KEPT) {
             MeshData mesh = (MeshData) kept[0];
             Texture texture = byId.get((Integer) kept[1]);
@@ -351,13 +368,16 @@ final class Screens {
             if (state.mode() != VertexFormat.Mode.QUADS) throw new IllegalStateException("drawn in " + state.mode());
             int[] only = kept[3] == null ? new int[] { 0, 0, 2 * W, 2 * H } : (int[]) kept[3];
             boolean uv = format.contains(VertexFormatElement.UV0), coloured = format.contains(VertexFormatElement.COLOR);
+            int[] tint = { -1, -1, -1, -1 };
+            float[] whole = (float[]) kept[2];
             float[] x = new float[4], y = new float[4], u = new float[4], v = new float[4], a = new float[4];
             for (int q = 0; q + 3 < state.vertexCount(); q += 4) {
                 for (int i = 0; i < 4; i++) {
                     int at = bytes.position() + (q + i) * format.getVertexSize();
                     x[i] = 2 * bytes.getFloat(at); y[i] = 2 * bytes.getFloat(at + 4);
                     if (uv) { int t = at + format.getOffset(VertexFormatElement.UV0); u[i] = bytes.getFloat(t); v[i] = bytes.getFloat(t + 4); }
-                    a[i] = (Float) kept[2] * (coloured ? bytes.get(at + format.getOffset(VertexFormatElement.COLOR) + 3) & 255 : 255);
+                    if (coloured) tint[i] = bytes.getInt(at + format.getOffset(VertexFormatElement.COLOR));
+                    a[i] = whole[3] * (coloured ? bytes.get(at + format.getOffset(VertexFormatElement.COLOR) + 3) & 255 : 255);
                 }
                 for (int[] t : new int[][] { { 0, 1, 2 }, { 2, 3, 0 } }) {
                     int i = t[0], j = t[1], k = t[2];
@@ -369,8 +389,10 @@ final class Screens {
                         float bj = ((cx - x[i]) * (y[k] - y[i]) - (x[k] - x[i]) * (cy - y[i])) / area, bk = ((x[j] - x[i]) * (cy - y[i]) - (cx - x[i]) * (y[j] - y[i])) / area, bi = 1 - bj - bk;
                         if (bi < 0 || bj < 0 || bk < 0 || px < only[0] || px >= only[0] + only[2] || 2 * H - 1 - py < only[1] || 2 * H - 1 - py >= only[1] + only[3]) continue;
                         float alpha = bi * a[i] + bj * a[j] + bk * a[k];
-                        if (uv && alpha >= 254) alpha = Math.min(alpha, texture.alpha(bi * u[i] + bj * u[j] + bk * u[k], bi * v[i] + bj * v[j] + bk * v[k]));
-                        if (alpha >= 254) solid.set(py * 2 * W + px);
+                        int texel = uv ? texture.at(bi * u[i] + bj * u[j] + bk * u[k], bi * v[i] + bj * v[j] + bk * v[k]) : -1;
+                        float[] c = new float[3];
+                        for (int d = 0; d < 3; d++) c[d] = (texel >> 8 * d & 255) / 255f * whole[d] * (bi * (tint[i] >> 8 * d & 255) + bj * (tint[j] >> 8 * d & 255) + bk * (tint[k] >> 8 * d & 255));
+                        window.put(py * 2 * W + px, c[0], c[1], c[2], alpha * (texel >>> 24) / 255, format.contains(VertexFormatElement.NORMAL));
                     }
                 }
             }
@@ -379,7 +401,7 @@ final class Screens {
         BufferUploader.KEPT.clear();
     }
 
-    private static byte[] scene(String name, byte[] wire) throws Exception {
+    private static byte[] scene(String name, byte[] wire, Map<Integer, Integer> points) throws Exception {
         var mc = Vanilla.minecraft; var client = Stage.connection;
         Vanilla.set(client, NET, "scoreboard", new net.minecraft.world.scores.Scoreboard());
         var me = new LocalPlayer(mc, (Stage) mc.level, client, new StatsCounter(), new ClientRecipeBook(), false, false);
@@ -392,6 +414,7 @@ final class Screens {
         var codec = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(Stage.access)).codec();
         var in = java.nio.ByteBuffer.wrap(wire).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         Screen screen = name.equals("inventory_open") ? new InventoryScreen(me) : null; // opened by its key: the server never hears of it
+        if (screen != null) screen.init(mc, W, H);
         AbstractContainerMenu menu = me.inventoryMenu;
         int self = -1;
         while (in.remaining() > 4) {
@@ -428,27 +451,57 @@ final class Screens {
                     me.containerMenu = menu = p.getType().create(p.getContainerId(), me.getInventory());
                     Object make = Vanilla.call(net.minecraft.client.gui.screens.MenuScreens.class, null, "getConstructor", p.getType());
                     for (var m : make.getClass().getMethods()) if (m.getName().equals("create") && m.getParameterCount() == 3) { m.setAccessible(true); screen = (Screen) m.invoke(make, menu, me.getInventory(), p.getTitle()); break; }
+                    screen.init(mc, W, H); // at once: what comes after changes an open screen
                 }
                 case ClientboundMerchantOffersPacket p -> { var m = (net.minecraft.world.inventory.MerchantMenu) menu; m.setOffers(p.getOffers()); m.setXp(p.getVillagerXp()); m.setMerchantLevel(p.getVillagerLevel()); m.setShowProgressBar(p.showProgress()); m.setCanRestock(p.canRestock()); }
-                case ClientboundPlayerCombatKillPacket p -> screen = new net.minecraft.client.gui.screens.DeathScreen(p.message(), false);
+                case ClientboundPlayerCombatKillPacket p -> { screen = new net.minecraft.client.gui.screens.DeathScreen(p.message(), false); screen.init(mc, W, H); }
                 default -> {} // nothing a screen or the HUD is drawn from
             }
         }
         Vanilla.set(gui, Gui.class, "titleTime", 60); // between fading in and fading out
-        var g = new GuiGraphics(mc, new RenderBuffers(1).bufferSource());
-        BitSet solid = new BitSet();
-        // Not the crosshair: it is the world behind it, turned to its opposite colour.
-        for (String part : new String[] { "renderHotbarAndDecorations", "renderExperienceLevel", "renderEffects", "renderTitle", "renderOverlayMessage", "renderScoreboardSidebar", "renderChat" }) Vanilla.call(Gui.class, gui, part, g, DeltaTracker.ONE);
-        gui.getBossOverlay().render(g);
-        g.flush(); mark(solid);
-        if (screen != null) { screen.init(mc, W, H); screen.renderWithTooltip(g, -1000, -1000, 1f); g.flush(); mark(solid); }
+        // Hearts shake when few are left, and food when it runs low, by a clock the recording does not give: what moves with it says nothing.
+        Glass window = null;
+        for (int tick = 0; tick < 20; tick++) {
+            Vanilla.set(gui, Gui.class, "tickCount", tick);
+            var now = new Glass();
+            var g = new GuiGraphics(mc, new RenderBuffers(1).bufferSource());
+            // Not the crosshair: it is the world behind it, turned to its opposite colour.
+            for (String part : new String[] { "renderHotbarAndDecorations", "renderExperienceLevel", "renderEffects", "renderTitle", "renderOverlayMessage", "renderScoreboardSidebar", "renderChat" }) Vanilla.call(Gui.class, gui, part, g, DeltaTracker.ONE);
+            gui.getBossOverlay().render(g);
+            g.flush(); paint(now);
+            if (window == null) window = now;
+            else for (int i = 0; i < now.solid.length; i++) if (!now.same(window, i)) window.solid[i] = 3;
+        }
+        if (screen != null) {
+            for (int t = 0; t < 13; t++) screen.tick(); // the death screen's buttons wait 20, and the recording was made before that
+            // The mouse stands in the middle, where opening a screen puts it. A villager's offers show from the second frame on.
+            for (int frame = 0; frame < 2; frame++) {
+                var g = new GuiGraphics(mc, new RenderBuffers(1).bufferSource());
+                BufferUploader.KEPT.forEach(k -> ((MeshData) k[0]).close()); BufferUploader.KEPT.clear();
+                screen.renderWithTooltip(g, W / 2, H / 2, 1f);
+                g.flush();
+            }
+            paint(window);
+        }
+        for (int i = 0; i < window.solid.length; i++) if (window.solid[i] == 3) window.solid[i] = 0;
         byte[] own = new byte[W * H / 8];
-        int n = 0;
+        int n = 0, other = 0;
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
             int at = 2 * y * 2 * W + 2 * x;
-            if (solid.get(at) && solid.get(at + 1) && solid.get(at + 2 * W) && solid.get(at + 2 * W + 1)) { own[(y * W + x) >> 3] |= (byte) (1 << (x & 7)); n++; }
+            int[] four = { at, at + 1, at + 2 * W, at + 2 * W + 1 };
+            boolean solid = true, known = true;
+            for (int i : four) { solid &= window.solid[i] != 0; known &= window.solid[i] == 1; }
+            if (!solid) continue;
+            // What the picture shows otherwise is left from before the scene, or was moving: a client given the same scene cannot know it.
+            Integer shown = points.get(y * W + x);
+            if (shown != null && known) {
+                float off = 0;
+                for (int d = 0; d < 3; d++) { float c = 0; for (int i : four) c += window.colour[3 * i + d] / 4; off += Math.abs(c - (shown >> 8 * d & 255)) / 3; }
+                if (off > 0.14f * 255) { other++; continue; } // as near as the scorer asks of a point
+            }
+            own[(y * W + x) >> 3] |= (byte) (1 << (x & 7)); n++;
         }
-        System.out.println("  " + name + ": " + n + " of " + W * H + " pixels are " + (screen == null ? "the HUD's" : "the HUD's or " + screen.getClass().getSimpleName() + "'s"));
+        System.out.println("  " + name + ": " + n + " of " + W * H + " pixels are " + (screen == null ? "the HUD's" : "the HUD's or " + screen.getClass().getSimpleName() + "'s") + "; " + other + " sharp points show something else");
         return own;
     }
     // Entities, chunks and light: nothing drawn here comes from them, and they are most of what is sent.
@@ -458,11 +511,27 @@ final class Screens {
         start();
         Path recordings = to.toAbsolutePath().normalize().getParent();
         var scenes = com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(recordings.resolve("stock_1_21_1_truth.json"))).getAsJsonObject().getAsJsonObject("scenes");
+        // The sharp points of each recorded picture, by where they are.
+        Map<String, Map<Integer, Integer>> points = new HashMap<>();
+        try (var z = new java.util.zip.GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(java.nio.file.Files.readString(recordings.resolve("stock_1_21_1_fine.pack.gz.b64")).strip())))) {
+            var in = java.nio.ByteBuffer.wrap(z.readAllBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            for (int n = in.getInt(); n > 0; n--) {
+                byte[] name = new byte[in.getShort()];
+                int end = in.getInt() + name.length + in.position();
+                in.get(name); in.getShort();
+                var of = new HashMap<Integer, Integer>();
+                while (in.position() < end) {
+                    int cx = in.get() & 255, cy = in.get() & 255;
+                    for (int k = in.get(); k > 0; k--) { int at = in.get(); of.put((cy * 8 + (at >> 4 & 7)) * W + cx * 8 + (at & 7), in.get() & 255 | (in.get() & 255) << 8 | (in.get() & 255) << 16); }
+                }
+                points.put(new String(name), of);
+            }
+        }
         var body = new ByteArrayOutputStream(); var o = new DataOutputStream(body);
         for (var s : scenes.entrySet()) {
             if (!s.getKey().matches(".*_screen|.*_ui|hud_.*|.*_hud|chest_open|crafting_table|inventory_open|villager_trading")) continue;
             String wire = java.nio.file.Files.readString(recordings.resolve(s.getValue().getAsJsonObject().getAsJsonObject("wire").get("file").getAsString())).strip();
-            try (var z = new java.util.zip.GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(wire)))) { byte[] own = scene(s.getKey(), z.readAllBytes()); o.writeUTF(s.getKey()); o.write(own); }
+            try (var z = new java.util.zip.GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(wire)))) { byte[] own = scene(s.getKey(), z.readAllBytes(), points.get(s.getKey())); o.writeUTF(s.getKey()); o.write(own); }
         }
         AskEntities.write(to.resolve("screens.own.gz"), body);
     }
