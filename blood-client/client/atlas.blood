@@ -1628,6 +1628,67 @@ pub fn DynamicAtlasPacker.get_or_load_tile(
     res
 }
 
+/// Added to the tile id of a 32-pixel sprite, held as four 16-pixel quarters in a row (`shaders.blood`).
+pub const TILE_QUARTERED: u32 = 2048u32
+
+/// Loads a 32-pixel animated strip (`water_flow`, `lava_flow`) whole: four tiles side by side in one atlas
+/// row, in reading order, each with its own animation.
+pub fn DynamicAtlasPacker.get_or_load_quartered_tile(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    tex_rel_path: str,
+) -> u32 {
+    let key = tex_rel_path.clone()
+    if packer.tile_cache.lookup(key) is .Some(cached) { return cached.0 }
+    let entry_path = "assets/minecraft/textures/${tex_rel_path}.png"
+    let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, entry_path) else { return TILE_MISSING }
+    if img.w != 32u32 || img.h < 32u32 { return TILE_MISSING }
+    let frame_count = img.h / img.w
+    png_buf.clear()
+    let mcmeta_path = "assets/minecraft/textures/${tex_rel_path}.png.mcmeta"
+    let .Ok(_mn) = (try archive.bytes_into(mcmeta_path, opts, mut scratch, mut png_buf)) else { return TILE_MISSING }
+    let .Some(anim) = parse_mcmeta_animation(png_buf.view_of(), frame_count) else { return TILE_MISSING }
+    if packer.next_tile % 64u32 > 60u32 { packer.next_tile += 64u32 - packer.next_tile % 64u32 }
+    if packer.next_tile + 4u32 > ATLAS_MAX_TILES { return TILE_MISSING }
+    let first = packer.next_tile
+    packer.next_tile += 4u32
+    let total = packer.pixels.len()
+    let total_ticks: u32 = 0u32
+    for si in 0u64..anim.seq_times.len() { total_ticks += anim.seq_times[si] }
+    for quarter in 0u32..4u32 {
+        let frames_rgba: Vec<Vec<u8>> = Vec.with_capacity(frame_count.to_u64())
+        for fi in 0u32..frame_count {
+            let out: Vec<u8> = Vec.with_capacity(1_024u64)
+            for y in 0u32..16u32 {
+                let row = fi * 32u32 + (quarter / 2u32) * 16u32 + y
+                let at = (row.to_u64() * 32u64 + ((quarter % 2u32) * 16u32).to_u64()) * 4u64
+                for b in 0u64..64u64 { out.push(img.pixels[at + b]) }
+            }
+            frames_rgba.push(move out)
+        }
+        blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), first + quarter, frames_rgba[0u64].view_of())
+        packer.jar_tiles_loaded += 1u64
+        if total_ticks > 0u32 {
+            packer.animated_tiles.push(AnimatedTile {
+                tile_id: first + quarter,
+                name: tex_rel_path.clone(),
+                frames_rgba,
+                seq_frames: anim.seq_frames.clone(),
+                seq_times: anim.seq_times.clone(),
+                total_ticks,
+                interpolate: anim.interpolate,
+                last_tick_uploaded: -1i64,
+            })
+        }
+    }
+    let id = first | TILE_QUARTERED
+    packer.tile_cache.insert(move key, (id, false, true))
+    id
+}
+
 /// Loads a sub-rectangle `(sx, sy, sw, sh)` of any Mojang PNG (e.g. `entity/skeleton/skeleton`,
 /// `entity/signs/oak`, `entity/bed/red`) into a 16x16 dynamic block atlas tile.
 /// @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer & BedRenderer & SignRenderer
