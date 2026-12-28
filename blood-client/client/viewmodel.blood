@@ -432,25 +432,42 @@ pub fn Pose4.transform_pt(p: Pose4, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
 }
 
 /// Right-handed camera-space (`+X = right, +Y = up, -Z = forward`) to world-space frame.
-/// Compensates `right`/`up` by `tan(cam.fov_y_rad / 2) / tan(35 deg)` so `VIEWMODEL_GPU_SLOT`
-/// projects at Vanilla's fixed 70 deg hand FOV (`GameRenderer.getFov(..., false)`) even when
-/// Speed/Slowness/Bow modifies world `u.vp`.
+/// Before the eyes and swaying with them, where the hand is drawn. It is seen `hand_fov_rad` high whatever the world is.
 /// @derived net/minecraft/client/renderer/GameRenderer.renderItemInHand & net/minecraft/client/renderer/GameRenderer.getFov
 pub fn Pose4.from_camera(cam: Camera) -> Pose4 {
-    let fwd = cam.forward()
-    let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
-    let up = right.cross(fwd).normalize_or_zero()
-    let hand_half_rad: f32 = 35.0f32 * 0.0174532925f32
-    let world_half_rad: f32 = cam.fov_y_rad * 0.5f32
-    let k: f32 = if world_half_rad > 0.05f32 && (world_half_rad - hand_half_rad).abs() > 0.001f32 {
-        std.f32.tan(world_half_rad) / std.f32.tan(hand_half_rad)
-    } else {
-        1.0f32
-    }
+    let k = std.f32.tan(cam.fov_y_rad * 0.5f32) / std.f32.tan(cam.hand_fov_rad * 0.5f32)
+    let .Some(all) = cam.unsteady() else { return Pose4.steady(cam, k) }
+    Pose4.undone(cam, all, k).mul(Pose4.of_mat4(cam.sway()))
+}
+
+/// Laid on the screen itself, seen 70 degrees high: what the view does leaves it where it is.
+pub fn Pose4.from_screen(cam: Camera) -> Pose4 {
+    let k = std.f32.tan(cam.fov_y_rad * 0.5f32) / std.f32.tan(0.61086524f32)
+    match cam.unsteady() { .Some(all) => Pose4.undone(cam, all, k), .None => Pose4.steady(cam, k) }
+}
+
+priv fn Pose4.steady(cam: Camera, k: f32) -> Pose4 {
+    let (right, up, fwd) = (cam.right(), cam.up(), cam.forward())
+    let grown: f32 = if (k - 1.0f32).abs() > 0.00001f32 { k } else { 1.0f32 }
     Pose4 {
-        m00: right.x * k, m01: up.x * k, m02: -fwd.x, m03: cam.position.x,
-        m10: right.y * k, m11: up.y * k, m12: -fwd.y, m13: cam.position.y,
-        m20: right.z * k, m21: up.z * k, m22: -fwd.z, m23: cam.position.z,
+        m00: right.x * grown, m01: up.x * grown, m02: -fwd.x, m03: cam.position.x,
+        m10: right.y * grown, m11: up.y * grown, m12: -fwd.y, m13: cam.position.y,
+        m20: right.z * grown, m21: up.z * grown, m22: -fwd.z, m23: cam.position.z,
+    }
+}
+
+/// `steady` with what `all` does to the view taken back first.
+priv fn Pose4.undone(cam: Camera, all: math.Mat4, k: f32) -> Pose4 {
+    let still = Pose4.steady(cam, 1.0f32)
+    let .Some(back) = all.try_inverse() else { return still.mul(Pose4.scaling(k, k, 1.0f32)) }
+    still.mul(Pose4.of_mat4(back)).mul(Pose4.scaling(k, k, 1.0f32))
+}
+
+priv fn Pose4.of_mat4(m: math.Mat4) -> Pose4 {
+    Pose4 {
+        m00: m.x_axis.x, m01: m.y_axis.x, m02: m.z_axis.x, m03: m.w_axis.x,
+        m10: m.x_axis.y, m11: m.y_axis.y, m12: m.z_axis.y, m13: m.w_axis.y,
+        m20: m.x_axis.z, m21: m.y_axis.z, m22: m.z_axis.z, m23: m.w_axis.z,
     }
 }
 

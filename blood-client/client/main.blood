@@ -714,6 +714,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let live_armor = if armor_override >= 0 { armor_override } else if conn.got_armor { conn.armor } else { worn_armor_points(conn.container.player_slots.view_of()) }
     let live_air = if air_override >= 0 { air_override } else { conn.air }
     let live_using_item = conn.self_using_item
+    // `speed` as the server says it, for a picture of somebody standing: not sprinting.
+    let live_pace = ViewPace { speed: conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()].to_f32(), walking: conn.combat.walk_speed, flying: (conn.combat.abilities_flags & 2u8) != 0u8 }
     if conn.combat.border_updates > 0u64 {
         world.border_cx = conn.combat.border_cx
         world.border_cz = conn.combat.border_cz
@@ -738,7 +740,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let respawn_cnt = conn.respawn_count
     let live_self_id = conn.entity_id
     let live_container = conn.container.clone_snapshot()
-    let live_boss_bar = conn.boss_bar.clone_snapshot(); let live_sidebar = conn.scoreboard.sidebar(); let live_mob_effects = conn.mob_effects; let live_speed_amp = live_mob_effects.speed_amp
+    let live_boss_bar = conn.boss_bar.clone_snapshot(); let live_sidebar = conn.scoreboard.sidebar(); let live_mob_effects = conn.mob_effects
     let live_rain_level = conn.rain_level
     let live_thunder_level = conn.thunder_level
     let live_weather_events = conn.weather_events_received
@@ -835,10 +837,19 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     world.view_yaw_deg = cam.yaw_rad * 57.29578f32
     world.view_pitch_deg = cam.pitch_rad * 57.29578f32
     world.sky_darken_levels = sky_darken_levels(active_dim, if time_of_day_override >= 0i64 { time_of_day_override } else { live_time_of_day }, live_rain_level, live_thunder_level)
-    // One still picture: columns this camera does not see are not built. A shadow can come from one of those, and speed and
-    // death change the view further down, so then all of them are.
-    let view_changes = (got_hp && live_health <= 0.0f32) || live_mob_effects.has(MOB_EFFECT_SPEED)
-    let unseen = if enable_shadows || view_changes { 0u64 } else { world.leave_out_unseen_columns(cam.frustum(), assets.registry) }
+    let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let held_item_id = live_container.hotbar_item(selected_slot).item_id
+    let is_scoping = live_using_item && held_item_id == ITEM_ID_SPYGLASS
+    // The view as it is once settled: a bow drawn all the way, and whoever died lying down.
+    live_pace.scoping = is_scoping
+    if live_using_item && held_item_id == ITEM_ID_BOW { live_pace.drawn = .Some(20) }
+    let lying: f32 = if got_hp && live_health <= 0.0f32 { 20.0f32 } else { -1.0f32 }
+    let eye_in_fluid = is_water_state(eye_blk) || is_lava_state(eye_blk)
+    cam.fov_y_rad = ViewClock.at_rest(live_pace.width(1.0f32)).degrees(70.0f32, 1.0f32, eye_in_fluid, lying, 1.0f32) * 0.017453292f32
+    cam.hand_fov_rad = view_height(70.0f32, 1.0f32, eye_in_fluid, lying) * 0.017453292f32
+    if lying >= 0.0f32 { cam.blow = .Some(blow_matrix(-1.0f32, HURT_LASTS.to_f32(), 0.0f32, 1.0f32, lying)) }
+    // One still picture: columns this camera does not see are not built, unless a shadow can come from one of those.
+    let unseen = if enable_shadows { 0u64 } else { world.leave_out_unseen_columns(cam.frustum(), assets.registry) }
     let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu(assets.registry, 0.75f32)
     let t_mesh1 = std.sys.Clock.now()
 
@@ -862,42 +873,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
     sync_crack_overlay(mut world, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
 
-    // Apply world-only FOV modifiers (Speed/Slowness/Bow/Spyglass/Death) BEFORE building the
-    // first-person viewmodel so `Pose4.from_camera` compensates back to Vanilla's fixed 70 deg
-    // hand FOV (`GameRenderer.getFov(..., false)`), then apply submerged 60/70 scaling to both.
-    let live_player_dead = got_hp && live_health <= 0.0f32
-    let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
-    let eye_in_water = eye_blk >= 80u16 && eye_blk <= 95u16
-    let eye_in_lava = eye_blk >= 96u16 && eye_blk <= 111u16
-    let held_item_id = live_container.hotbar_item(selected_slot).item_id
-    let is_scoping = live_using_item && held_item_id == 933
-    let is_drawing_bow = live_using_item && held_item_id == 801
-    if live_player_dead {
-        // Mojang GameRenderer.getFov (bc 83..124) & GameRenderer.bobHurt (bc 39..77) at steady-state deathTime=20:
-        let death_t: f32 = 20.0f32
-        cam.fov_y_rad = cam.fov_y_rad / ((1.0f32 - 500.0f32 / (death_t + 500.0f32)) * 2.0f32 + 1.0f32)
-        cam.roll_rad = (40.0f32 - 8000.0f32 / (death_t + 200.0f32)) * 0.0174532925f32
-    } else if is_scoping {
-        // Mojang GameRenderer.getFov: spyglass multiplies FOV by 0.1
-        cam.fov_y_rad = cam.fov_y_rad * 0.1f32
-    } else if is_drawing_bow {
-        // Mojang AbstractClientPlayer.getFieldOfViewModifier: full-draw bow multiplies FOV by 0.85
-        cam.fov_y_rad = cam.fov_y_rad * 0.85f32
-    } else if (live_mob_effects.has(MOB_EFFECT_SPEED) || live_mob_effects.has(1)) && !live_using_item {
-        // Mojang AbstractClientPlayer.getFieldOfViewModifier: (speed / 0.1 + 1) / 2
-        let sm_sp = if live_mob_effects.has(MOB_EFFECT_SPEED) {
-            let amp = if live_speed_amp >= 0i8 { live_speed_amp.to_i32() } else { 0 }
-            1.0f32 + 0.2f32 * (amp + 1).to_f32()
-        } else { 1.0f32 }
-        let sm_sl = if live_mob_effects.has(1) {
-            let amp = if live_mob_effects.slowness_amp >= 0i8 { live_mob_effects.slowness_amp.to_i32() } else { 0 }
-            let v = 1.0f32 - 0.15f32 * (amp + 1).to_f32()
-            if v < 0.0f32 { 0.0f32 } else { v }
-        } else { 1.0f32 }
-        let speed_mult = sm_sp * sm_sl
-        cam.fov_y_rad = cam.fov_y_rad * ((speed_mult + 1.0f32) * 0.5f32)
-    }
-
     // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
     let vm_swing: f32 = if world.crack_active { 0.35f32 } else { 0.0f32 }
     let player_is_slim = upload_player_skin_from_jar(assets_path.clone(), live_uuid_hi, live_uuid_lo)
@@ -911,10 +886,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         main_raised: 1.0f32, off_raised: 1.0f32, swing: vm_swing, slim_arms: player_is_slim,
     }
     let vm_tris = upload_hand(cam, mut world, assets.registry, mut hand, height.to_f32())
-    if !live_player_dead && !is_scoping && (eye_in_water || eye_in_lava) {
-        // Mojang GameRenderer.getFov: submerged FOV scales from 70 deg to 60 deg (60/70) for both world and hand
-        cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
-    }
 
     // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
     let effective_tod: i64 = if time_of_day_override >= 0i64 {
@@ -959,7 +930,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let part_total = particles.frame(mut world, assets.registry, who, 0.0f32, (pr.x, pr.y, pr.z), (pu.x, pu.y, pu.z), mut part_bytes)
     let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_total)
 
-    let is_underwater = eye_in_water || live_air < 300
+    let is_underwater = is_water_state(eye_blk) || live_air < 300
     let show_surv_hud = live_game_mode == 0u8 || live_game_mode == 2u8 || got_hp || live_armor > 0
     let chat_count = live_chat.len()
     let live_nameplates = project_all_entity_nameplates(world, cam, width.to_f32(), height.to_f32())
@@ -1284,6 +1255,7 @@ priv fn run_interactive_window_client(
     let author: str = username.clone()
     let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
     let eye_clock = EyeClock {}
+    let view_clock = ViewClock {}
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
     let shown_background = ""
@@ -1483,14 +1455,22 @@ priv fn run_interactive_window_client(
         if held_now != held_name_item { held_name_item = held_now; held_name_left = 2.0f32 } else if held_name_left > 0.0f32 { held_name_left -= dt }
         let held_name_alpha = if held_name_left >= 0.5f32 { 1.0f32 } else if held_name_left > 0.0f32 { held_name_left / 0.5f32 } else { 0.0f32 }
         anim_time_sec += dt
-        cam.roll_rad = conn.combat.step_hurt_tilt(dt); cam.step_sprint_fov(own.mover.sprinting, dt); world.items_bob_apart = true; step_entity_lerps(mut world, dt)
+        world.items_bob_apart = true; step_entity_lerps(mut world, dt)
         ease_axolotls(mut world, anim_time_sec * 20.0f32)
         // Ten ticks at most are caught up with after a stall.
         tick_accum_sec += if raw_dt > 0.5 { 0.5f32 } else { raw_dt.to_f32() }
         let ui_open = conn.container.is_open() || chat_input.open || paused || switcher.open || credits.open
+        let (fov_option, fov_effects) = (setting_view_degrees(settings.view_of()), setting_number(settings.view_of(), "fovEffectScale", 1.0f32))
+        let used_item = if use_key.held == 2u8 { conn.container.off_hand_item().item_id } else { conn.container.hotbar_item(selected_slot).item_id }
+        let in_use = conn.self_using_item || use_key.held != 0u8
+        let scoping = in_use && used_item == ITEM_ID_SPYGLASS
         let auto_jump = (setting_value(settings.view_of(), "autoJump") ?? "false") == "true"
         let given: Vec<SoundCue> = []
-        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; world.tick_cracks(); needle_ticks += 1u32
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32
+            let speed = conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()] * (if own.mover.sped { 1.3 } else { 1.0 })
+            let pace = ViewPace { speed: speed.to_f32(), walking: conn.combat.walk_speed, flying: own.mover.flying, drawn: if in_use && used_item == ITEM_ID_BOW { .Some(use_ticks.to_i32()) } else { .None }, scoping }
+            view_clock.tick(pace.width(fov_effects))
+            conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; world.tick_cracks(); needle_ticks += 1u32
             if connected { connected = tick_own(mut own, mut world, assets.registry, mut particles.engine, mut conn, mut followers, mut given, st, mut cam, selected_slot, ui_open, auto_jump) }
             tick_own_rockets(mut own, mut world, assets.registry, mut particles.engine)
             vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
@@ -1502,6 +1482,7 @@ priv fn run_interactive_window_client(
                 chat_input.open = false
                 if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
             }
+            portal.was = portal.intensity
             portal.intensity = own.mover.spin
             let swirl: Vec<SoundCue> = []
             let v = own.mover.v
@@ -1575,7 +1556,9 @@ priv fn run_interactive_window_client(
             }
         } else if !chat_input.open && !paused {
             conn.container.recipes.typing = false; conn.container.recipes.button_focused = false
-            cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32 })
+            // `MouseHandler.turnPlayer`: a spyglass turns an eighth as fast.
+            let steadied: f32 = if scoping { 0.125f32 } else { 1.0f32 }
+            cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: st.mouse_dx.to_f32() * steadied, mouse_dy: st.mouse_dy.to_f32() * steadied, dt_sec: 0.0f32 })
             own.hold_view(mut cam)
         }
         let part = tick_accum_sec * 20.0f32
@@ -1585,6 +1568,19 @@ priv fn run_interactive_window_client(
         let (stride, swing) = own.stride(part)
         cam.stride = stride
         cam.swing = if (setting_value(settings.view_of(), "bobView") ?? "true") == "true" { swing } else { 0.0f32 }
+        let seen_from = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+        let in_fluid = is_water_state(seen_from) || is_lava_state(seen_from)
+        let lying: f32 = if conn.combat.player_dead { conn.combat.dead_ticks.to_f32() + part } else { -1.0f32 }
+        cam.fov_y_rad = view_clock.degrees(fov_option, fov_effects, in_fluid, lying, part) * 0.017453292f32
+        cam.hand_fov_rad = view_height(70.0f32, fov_effects, in_fluid, lying) * 0.017453292f32
+        let blow_left = conn.combat.hurt_left.to_f32() - part
+        cam.blow = if lying >= 0.0f32 || blow_left >= 0.0f32 { .Some(blow_matrix(blow_left, HURT_LASTS.to_f32(), conn.combat.hurt_yaw_deg, setting_number(settings.view_of(), "damageTiltStrength", 1.0f32), lying)) } else { .None }
+        // Nausea and portals swim the view as far as the options let them, and what nausea may not swim it tints.
+        let queasy = conn.mob_effects.has(EFFECT_NAUSEA)
+        let swirl = portal.at(part)
+        let distortion = setting_number(settings.view_of(), "screenEffectScale", 1.0f32)
+        let swims = swirl * distortion * distortion
+        cam.swim = if swims > 0.0f32 { .Some(swim_matrix(swims, view_clock.ticks.to_f32() + part, queasy)) } else { .None }
 
         let hit_opt = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
         let ent_max_d = match hit_opt { .Some(h) => if h.dist < ENTITY_REACH_BLOCKS { h.dist } else { ENTITY_REACH_BLOCKS }, .None => ENTITY_REACH_BLOCKS }
@@ -1664,7 +1660,7 @@ priv fn run_interactive_window_client(
             let held = world.line_points.len()
             world.line_points.clear()
             world.line_eye = cam.position
-            fishing_line_points(world, conn.entity_id, cam, cam.fov_y_rad * 57.29578f32, mining.swing_progress, conn.container.hotbar_item(selected_slot).item_id == ITEM_ID_ROD_HELD.to_u32().to_u64().to_i32(), mut world.line_points)
+            fishing_line_points(world, conn.entity_id, cam, fov_option, mining.swing_progress, conn.container.hotbar_item(selected_slot).item_id == ITEM_ID_ROD_HELD.to_u32().to_u64().to_i32(), mut world.line_points)
             if held > 0u64 || world.line_points.len() > 0u64 { world.entities_dirty = true }
             world.view_pitch_deg = cam.pitch_rad * 57.29578f32
             world.sky_darken_levels = sky_darken_levels(world.dimension, conn.time_of_day, conn.rain_level, conn.thunder_level)
@@ -1767,19 +1763,12 @@ priv fn run_interactive_window_client(
         push_game_mode_switcher(mut menu_mesh, switcher, cur_w, cur_h, if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, assets.registry)
         push_win_ground(mut menu_mesh, credits, cur_w, cur_h)
         push_win_screen(mut menu_mesh, credits, cur_w, cur_h, if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, now / 1_000_000u64, assets.registry)
-        // Nausea warps the view instead of showing the portal.
+        // Nausea tints the view instead of showing the portal.
         hud.sleep_ticks = eye_clock.sleep_ticks
-        hud.portal_intensity = if conn.mob_effects.has(EFFECT_NAUSEA) { 0.0f32 } else { portal.intensity }
-        upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
+        hud.portal_intensity = if queasy { 0.0f32 } else { swirl }
+        hud.nausea = if queasy { swirl * (1.0f32 - distortion) } else { 0.0f32 }
+        upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, scoping, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
 
-        let live_held_id = conn.container.hotbar_item(selected_slot).item_id
-        if conn.self_using_item && live_held_id == 933 {
-            cam.fov_y_rad = cam.fov_y_rad * 0.1f32
-        } else if conn.self_using_item && live_held_id == 801 {
-            cam.fov_y_rad = cam.fov_y_rad * 0.85f32
-        } else if is_water_state(eye_blk) || is_lava_state(eye_blk) {
-            cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
-        }
         eye_clock.advance(now, is_water_state(eye_blk))
         let bolts: Vec<i32> = []
         for id in world.entities.keys_view() {
