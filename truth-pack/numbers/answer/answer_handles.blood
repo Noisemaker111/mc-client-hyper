@@ -113,7 +113,12 @@ priv fn held_after(name: str, conn: McClientConn, world: VoxelWorld) -> Vec<str>
 /// The game event's two kinds asked here: how hard it rains, and the game mode.
 priv fn held_after_event(raw: [u8], conn: McClientConn) -> Vec<str> {
     if raw.len() > 1u64 && raw[1u64] == 7u8 { return ["rain ${part_of(conn.rain_level.to_f64())}"] }
-    ["mode ${conn.game_mode}"]
+    let mode = conn.game_mode
+    let flags = conn.combat.abilities_flags
+    let before: i64 = match conn.previous_game_mode { .Some(b) => b.to_i64(), .None => -1i64 }
+    ["mode ${mode}", "before ${before}", "hurt ${flag_of(mode_can_hurt(mode))}", "experience ${flag_of(mode_can_hurt(mode))}",
+        "infinite ${flag_of(mode_has_infinite_items(mode))}", "misses ${flag_of(mode_has_miss_time(mode))}", "flies ${flag_of(mode_always_flies(mode))}",
+        "invulnerable ${flag_of(flags & 1u8 != 0u8)}", "flying ${flag_of(flags & 2u8 != 0u8)}", "mayfly ${flag_of(flags & 4u8 != 0u8)}", "instabuild ${flag_of(flags & 8u8 != 0u8)}"]
 }
 
 /// The cells a block packet names, and what stands in them now.
@@ -253,6 +258,28 @@ priv fn held_status(conn: McClientConn) -> Vec<str> {
     ["motd ${s.motd}", "online ${s.online}", "max ${s.max}", "version ${s.version}", "protocol ${s.protocol}"]
 }
 
+/// What the client holds of the sign there: each side's lines, dye and glow.
+priv fn held_sign(world: VoxelWorld, x: i32, y: i32, z: i32) -> Vec<str> {
+    let said: Vec<str> = []
+    let .Some(held) = world.block_entities.lookup(mc_pack_block_pos_1211(x, y, z)) else { return ["no sign"] }
+    for side in 0u32..2u32 {
+        let front = side == 0u32
+        let sign = SignEdit.of(world, x, y, z, front)
+        for k in 0u64..4u64 { said.push("line ${sign.lines[k]}") }
+        said.push("dye ${if front { held.sign_front_dye.clone() } else { held.sign_back_dye.clone() }}")
+        said.push("glows ${flag_of(if front { held.sign_front_glows } else { held.sign_back_glows })}")
+    }
+    said
+}
+
+/// What the server has offered to finish the line with.
+priv fn held_offers(conn: McClientConn) -> Vec<str> {
+    let said: Vec<str> = []
+    for i in 0u64..conn.completions.len() { said.push("offer ${conn.completion_at} ${conn.completion_over} ${conn.completions[i]}") }
+    if said.len() == 0u64 { said.push("nothing taken") }
+    said
+}
+
 priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
     let conn = McClientConn.offline()
     let world = VoxelWorld.new()
@@ -271,6 +298,8 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         // The player's own number, which the server would have said on joining.
         let mine = about.len() == 1u64 && about[0u64] == 99i32
         if mine || name == "set_passengers" { conn.entity_id = 99 }
+        // Which asking this client last made.
+        if name == "command_suggestions" { conn.completing = about[0u64]; conn.completions = [] }
         conn.combat.pushes.clear()
         world.sounds.clear()
         let configuring = name.starts_with("configuration/")
@@ -280,8 +309,10 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         else { conn.apply_play_packet(mut world, raw[0u64].to_i32(), body.view_of()) }
         let lines: Vec<str> = if name == "game_event" { held_after_event(raw.view_of(), conn) }
             else if name == "status/status_response" { held_status(conn) }
+            else if name == "command_suggestions" { held_offers(conn) }
+            else if name == "block_entity_data" { held_sign(world, about[0u64], about[1u64], about[2u64]) }
             else if name == "status/pong_response" { ["pinged ${flag_of(conn.ping_answered)}"] }
-            else if name == "set_passengers" { ["riding ${conn.combat.riding_vehicle_eid}", "ridden ${flag_of(world.ridden.contains(about[0u64]))}"] }
+            else if name == "set_passengers" { ["riding ${conn.combat.riding_vehicle_eid}", "ridden ${flag_of(world.ridden.contains(about[0u64]))}", "opens ${flag_of(rides_with_inventory(world, conn.combat.riding_vehicle_eid))}"] }
             else if name == "set_camera" { ["watches ${if conn.combat.watches == conn.entity_id { 0 } else { conn.combat.watches }}"] }
             else if name == "disconnect" || name == "configuration/disconnect" { ["reason ${conn.disconnect_reason}"] }
             else if name == "block_destruction" { held_crack(world, about[0u64]) }

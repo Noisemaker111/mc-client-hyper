@@ -35,6 +35,7 @@ public class AskHandles {
     static Gui gui;
     static int cases;
     static String disconnected;
+    static int suggested;
     static Supplier<List<String>> keeps = List::of;
     /** Nothing is read aloud: what a narrator would say is not what a packet leaves behind. */
     static final class Quiet extends net.minecraft.client.GameNarrator {
@@ -107,8 +108,12 @@ public class AskHandles {
         for (float level : new float[] { 0, 0.25f, 1 }) {
             say("game_event", new ClientboundGameEventPacket(ClientboundGameEventPacket.RAIN_LEVEL_CHANGE, level), () -> List.of("rain " + part(stage.getRainLevel(1))));
         }
-        for (int mode2 : new int[] { 1, 2, 3, 0 })
-            say("game_event", new ClientboundGameEventPacket(ClientboundGameEventPacket.CHANGE_GAME_MODE, mode2), () -> List.of("mode " + mode.getPlayerMode().getId()));
+        // A change of mode, and everything the game mode then answers about the player.
+        for (int mode2 : new int[] { 1, 2, 3, 0, 0, 1, 0, 3, 1 })
+            say("game_event", new ClientboundGameEventPacket(ClientboundGameEventPacket.CHANGE_GAME_MODE, mode2), () -> List.of("mode " + mode.getPlayerMode().getId(),
+                "before " + (mode.getPreviousPlayerMode() == null ? -1 : mode.getPreviousPlayerMode().getId()), "hurt " + flag(mode.canHurtPlayer()), "experience " + flag(mode.hasExperience()),
+                "infinite " + flag(mode.hasInfiniteItems()), "misses " + flag(mode.hasMissTime()), "flies " + flag(mode.isAlwaysFlying()),
+                "invulnerable " + flag(me.getAbilities().invulnerable), "flying " + flag(me.getAbilities().flying), "mayfly " + flag(me.getAbilities().mayfly), "instabuild " + flag(me.getAbilities().instabuild)));
         for (int[] c : new int[][] { { 0, 0 }, { 7, -3 }, { -1875000, 1875000 } })
             say("set_chunk_cache_center", new ClientboundSetChunkCacheCenterPacket(c[0], c[1]), () -> { try { var store = Vanilla.get(stage.getChunkSource(), net.minecraft.client.multiplayer.ClientChunkCache.class, "storage"); return List.of("center " + centre(store, "viewCenterX") + " " + centre(store, "viewCenterZ")); } catch (Exception e) { throw new RuntimeException(e); } });
         var border = new WorldBorder();
@@ -510,6 +515,67 @@ public class AskHandles {
             });
         }
 
+        // What is written on a sign, both sides, as the server sends it after the block.
+        var signs = new BlockPos[] { new BlockPos(3, 70, 5), new BlockPos(12, -20, 9) };
+        String[][] written = { { "hello", "", "a \u00a7cred word", "日本語 ✓" }, { "one", "two", "three", "four" }, { "", "", "", "" } };
+        for (int i = 0; i < 6; i++) {
+            var at = signs[i % 2];
+            if (i < 2) {
+                Collections.addAll(ABOUT, at.getX(), at.getY(), at.getZ());
+                say("block_update", new ClientboundBlockUpdatePacket(at, Blocks.OAK_SIGN.defaultBlockState()),
+                    () -> List.of("cells " + at.getX() + "," + at.getY() + "," + at.getZ() + ":" + Block.getId(stage.getBlockState(at))));
+            }
+            var tag = new net.minecraft.nbt.CompoundTag();
+            for (int side = 0; side < 2; side++) {
+                var text = new net.minecraft.nbt.CompoundTag();
+                var messages = new net.minecraft.nbt.ListTag();
+                for (String line : written[(i + side) % 3]) messages.add(net.minecraft.nbt.StringTag.valueOf(Component.Serializer.toJson(Component.literal(line), access)));
+                text.put("messages", messages);
+                text.putString("color", new String[] { "black", "red", "light_blue" }[(i + side) % 3]);
+                text.putBoolean("has_glowing_text", (i + side) % 2 == 0);
+                tag.put(side == 0 ? "front_text" : "back_text", text);
+            }
+            var buf = new net.minecraft.network.RegistryFriendlyByteBuf(Unpooled.buffer(), (net.minecraft.core.RegistryAccess) access);
+            buf.writeBlockPos(at);
+            net.minecraft.network.codec.ByteBufCodecs.registry(net.minecraft.core.registries.Registries.BLOCK_ENTITY_TYPE).encode(buf, net.minecraft.world.level.block.entity.BlockEntityType.SIGN);
+            buf.writeNbt(tag);
+            Collections.addAll(ABOUT, at.getX(), at.getY(), at.getZ());
+            say("block_entity_data", ClientboundBlockEntityDataPacket.STREAM_CODEC.decode(buf), () -> {
+                var sign = (net.minecraft.world.level.block.entity.SignBlockEntity) stage.getBlockEntity(at);
+                var lines = new ArrayList<String>();
+                for (boolean front : new boolean[] { true, false }) {
+                    var text = sign.getText(front);
+                    for (int k = 0; k < 4; k++) lines.add("line " + text.getMessage(k, false).getString());
+                    lines.add("dye " + text.getColor().getName());
+                    lines.add("glows " + flag(text.hasGlowingText()));
+                }
+                return lines;
+            });
+        }
+
+        // What the server offers to finish a command with. Only the answer to the last asking is taken.
+        var provider = new net.minecraft.client.multiplayer.ClientSuggestionProvider(Stage.connection, mc);
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "suggestionsProvider", provider);
+        var providing = net.minecraft.client.multiplayer.ClientSuggestionProvider.class;
+        for (Object[] offer : new Object[][] { { 0, 10, 1, new String[] { "spectator", "survival" } }, { 0, 1, 3, new String[] { "give" } }, { 0, 6, 0, new String[] {} }, { 0, 0, 0, new String[] { "日本語 ✓", "a b" } }, { 1, 3, 2, new String[] { "late" } } }) {
+            var taken = new java.util.concurrent.CompletableFuture<com.mojang.brigadier.suggestion.Suggestions>();
+            Vanilla.set(provider, providing, "pendingSuggestionsFuture", taken);
+            int asking = ++suggested;
+            Vanilla.set(provider, providing, "pendingSuggestionsId", asking);
+            var words = new ArrayList<net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket.Entry>();
+            for (String w : (String[]) offer[3]) words.add(new net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket.Entry(w, words.isEmpty() ? Optional.of(Component.literal("a note")) : Optional.empty()));
+            // The last answers an asking that has been passed by.
+            int number = asking - (int) offer[0];
+            ABOUT.add(asking);
+            say("command_suggestions", new ClientboundCommandSuggestionsPacket(number, (int) offer[1], (int) offer[2], words), () -> {
+                var lines = new ArrayList<String>();
+                var got = taken.getNow(null);
+                if (got == null) return List.of("nothing taken");
+                for (var one : got.getList()) lines.add("offer " + one.getRange().getStart() + " " + one.getRange().getLength() + " " + one.getText());
+                return lines.isEmpty() ? List.of("nothing taken") : lines;
+            });
+        }
+
         // Who sits on what, whose eyes are looked through, and being sent away.
         me.setId(99);
         stage.addEntity(me);
@@ -518,19 +584,20 @@ public class AskHandles {
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameRenderer", Vanilla.blank(net.minecraft.client.renderer.GameRenderer.class));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "narrator", Vanilla.blank(Quiet.class));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "cameraEntity", me);
-        for (int id : new int[] { 900, 901 }) {
+        for (int id : new int[] { 900, 901, 902, 903 }) {
+            var kind = id == 902 ? net.minecraft.world.entity.EntityType.HORSE : id == 903 ? net.minecraft.world.entity.EntityType.CHEST_BOAT : net.minecraft.world.entity.EntityType.PIG;
             ABOUT.add(id);
-            say("add_entity", new ClientboundAddEntityPacket(id, new UUID(1, id), id - 898.5, 70, 4.5, 0, 0, net.minecraft.world.entity.EntityType.PIG, 0, net.minecraft.world.phys.Vec3.ZERO, 0),
+            say("add_entity", new ClientboundAddEntityPacket(id, new UUID(1, id), id - 898.5, 70, 4.5, 0, 0, kind, 0, net.minecraft.world.phys.Vec3.ZERO, 0),
                 () -> { var e = stage.getEntity(id); return List.of("present 1", "type " + BuiltInRegistries.ENTITY_TYPE.getId(e.getType()), "at " + part(e.getX()) + " " + part(e.getY()) + " " + part(e.getZ()), "yaw 0", "pitch 0"); });
         }
-        for (int[] c : new int[][] { { 900, 99 }, { 900 }, { 901, 900, 99 }, { 901, 99 }, { 900, 99 }, { 900, 901 }, { 4040, 99 }, { 900 } }) {
+        for (int[] c : new int[][] { { 900, 99 }, { 900 }, { 901, 900, 99 }, { 901, 99 }, { 900, 99 }, { 900, 901 }, { 4040, 99 }, { 900 }, { 902, 99 }, { 902 }, { 903, 99 }, { 903 } }) {
             var buf = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer());
             buf.writeVarInt(c[0]);
             buf.writeVarIntArray(Arrays.copyOfRange(c, 1, c.length));
             ABOUT.add(c[0]);
             say("set_passengers", ClientboundSetPassengersPacket.STREAM_CODEC.decode(buf), () -> {
                 var vehicle = stage.getEntity(c[0]);
-                return List.of("riding " + (me.getVehicle() == null ? 0 : me.getVehicle().getId()), "ridden " + flag(vehicle != null && !vehicle.getPassengers().isEmpty()));
+                return List.of("riding " + (me.getVehicle() == null ? 0 : me.getVehicle().getId()), "ridden " + flag(vehicle != null && !vehicle.getPassengers().isEmpty()), "opens " + flag(mode.isServerControlledInventory()));
             });
         }
         for (int id : new int[] { 900, 901, 99, 4040 }) {

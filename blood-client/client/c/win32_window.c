@@ -44,7 +44,7 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE: case WM_DESTROY: set_capture_mode(0); g_win.closed = 1; return 0;
         case WM_SIZE: { uint32_t nw = (uint32_t)(lp & 0xFFFFu), nh = (uint32_t)((lp >> 16) & 0xFFFFu); if (nw > 0 && nh > 0 && (nw != g_win.width || nh != g_win.height)) { g_win.width = nw; g_win.height = nh; g_win.resized = 1; } return 0; }
         case WM_KEYDOWN: case WM_SYSKEYDOWN:
-            if (g_win.chat_mode) { if (wp == VK_ESCAPE) { g_win.chat_mode &= 2; push_chat_byte(0x1Bu); } else if (wp == VK_RETURN) { g_win.chat_mode &= 2; push_chat_byte(0x0Du); } else if (wp == VK_BACK) push_chat_byte(0x08u); return 0; }
+            if (g_win.chat_mode) { if (wp == VK_ESCAPE) { g_win.chat_mode &= 2; push_chat_byte(0x1Bu); } else if (wp == VK_RETURN) { g_win.chat_mode &= 2; push_chat_byte(0x0Du); } else if (wp == VK_BACK) push_chat_byte(0x08u); else if (wp == VK_TAB) push_chat_byte(0x09u); return 0; }
             if (wp == VK_ESCAPE) { set_capture_mode(0); g_win.escape_pressed = 1; return 0; }
             if ((lp & 0x40000000) == 0) {
                 if (wp == 'T' || wp == VK_OEM_2) { set_capture_mode(0); g_win.keys = 0; g_win.chat_mode = 1; push_chat_byte(wp == 'T' ? 0x02u : 0x03u); return 0; }
