@@ -1,6 +1,100 @@
 /// Animals drawn from vanilla's own model layers: each one's `setupAnim`, `prepareMobModel` and renderer scale.
 namespace voxel_client
 
+/// The looks a type has beyond its first, sixteen to a row of 64 pixel squares.
+pub const VARIANT_SHEETS_Y: u32 = 3_840u32
+priv const VARIANT_SHEETS: [str; 52] = [
+    "cat/tabby", "cat/black", "cat/red", "cat/siamese", "cat/british_shorthair", "cat/calico", "cat/persian", "cat/ragdoll",
+    "cat/white", "cat/jellie", "cat/all_black",
+    "rabbit/brown", "rabbit/white", "rabbit/black", "rabbit/white_splotched", "rabbit/gold", "rabbit/salt", "rabbit/caerbannog",
+    "fox/snow_fox", "fox/fox_sleep", "fox/snow_fox_sleep",
+    "wolf/wolf_angry", "wolf/wolf_tame", "wolf/wolf_ashen_angry", "wolf/wolf_ashen_tame", "wolf/wolf_black_angry",
+    "wolf/wolf_black_tame", "wolf/wolf_chestnut_angry", "wolf/wolf_chestnut_tame", "wolf/wolf_rusty_angry", "wolf/wolf_rusty_tame",
+    "wolf/wolf_snowy_angry", "wolf/wolf_snowy_tame", "wolf/wolf_spotted_angry", "wolf/wolf_spotted_tame",
+    "wolf/wolf_striped_angry", "wolf/wolf_striped_tame", "wolf/wolf_woods_angry", "wolf/wolf_woods_tame",
+    "bee/bee_angry", "bee/bee_angry_nectar",
+    "fish/tropical_b",
+    "fish/tropical_a_pattern_1", "fish/tropical_a_pattern_2", "fish/tropical_a_pattern_3", "fish/tropical_a_pattern_4",
+    "fish/tropical_a_pattern_5",
+    "fish/tropical_a_pattern_6", "fish/tropical_b_pattern_1", "fish/tropical_b_pattern_2", "fish/tropical_b_pattern_3",
+    "fish/tropical_b_pattern_4",
+]
+priv const VARIANT_SHEETS_TAIL: [str; 2] = ["fish/tropical_b_pattern_5", "fish/tropical_b_pattern_6"]
+
+pub fn variant_sheet_count() -> u32 { 54u32 }
+
+pub fn variant_sheet_name(slot: u32) -> str {
+    if slot < 52u32 { VARIANT_SHEETS[slot.to_u64()] } else { VARIANT_SHEETS_TAIL[(slot - 52u32).to_u64()] }
+}
+
+priv fn variant_sheet(slot: u32, w: u32, h: u32) -> ModelSheet {
+    model_sheet((slot % 16u32) * 64u32, VARIANT_SHEETS_Y + (slot / 16u32) * 64u32, w, h)
+}
+
+/// `DyeColor.getTextureDiffuseColor`, by dye id.
+priv const DYE_DIFFUSE: [(u8, u8, u8); 16] = [
+    (249u8, 255u8, 254u8), (249u8, 128u8, 29u8), (199u8, 78u8, 189u8), (58u8, 179u8, 218u8), (254u8, 216u8, 61u8),
+    (128u8, 199u8, 31u8), (243u8, 139u8, 170u8), (71u8, 79u8, 82u8), (157u8, 157u8, 151u8), (22u8, 156u8, 156u8),
+    (137u8, 50u8, 184u8), (60u8, 68u8, 170u8), (131u8, 84u8, 50u8), (94u8, 124u8, 22u8), (176u8, 46u8, 38u8), (29u8, 29u8, 33u8),
+]
+
+/// Whether the entity's feet are in water, which is how a fish knows it is not flopping on land.
+pub fn stands_in_water(world: VoxelWorld, ent: RemoteEntity) -> bool {
+    is_water_state(world.get_block(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.1f32), floor_f32_to_i32(ent.z.to_f32())))
+}
+
+/// `setupRotations` of a fish: its body wagged `sway` degrees, then moved by `(x, y, z)` and laid on its side
+/// when it is out of water.
+/// @derived net/minecraft/client/renderer/entity/CodRenderer.setupRotations & SalmonRenderer & TropicalFishRenderer
+priv fn fish_root(ent: RemoteEntity, sway: f32, shift: f32, lie: bool, x: f32, y: f32, z: f32) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    let turned = living_turn(ent, ent.yaw_deg).mul(Pose4.rot_y(sway * d2r)).mul(Pose4.translation(0.0f32, 0.0f32, shift))
+    if lie { turned = turned.mul(Pose4.translation(x, y, z)).mul(Pose4.rot_z(90.0f32 * d2r)) }
+    turned.mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32)).mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+}
+
+/// Cod, salmon and tropical fish, with the tail each beats.
+/// @derived net/minecraft/client/model/CodModel & SalmonModel & TropicalFishModelA & TropicalFishModelB
+priv fn fish(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, wet: bool, sky8: u8, blk8: u8) -> u64 {
+    let et = ent.entity_type
+    let dry = !wet
+    let sway = 4.3f32 * std.f32.sin(0.6f32 * age)
+    if et == ENTITY_TYPE_SALMON {
+        let hard: f32 = if dry { 1.3f32 } else { 1.0f32 }
+        let fast: f32 = if dry { 1.7f32 } else { 1.0f32 }
+        let poses = model_poses(MODEL_SALMON)
+        turn_part(MODEL_SALMON, mut poses, "body_back", 0.0f32, -hard * 0.25f32 * std.f32.sin(fast * 0.6f32 * age), 0.0f32)
+        let root = fish_root(ent, hard * 4.3f32 * std.f32.sin(fast * 0.6f32 * age), -0.4f32, dry, 0.2f32, 0.1f32, 0.0f32)
+        return render_model(mut verts, mut inds, MODEL_SALMON, root, poses, model_sheet(ENTITY_SHEET_SALMON_X, ENTITY_SHEET_SALMON_Y, 64u32, 32u32), sky8, blk8)
+    }
+    let beat = -(if dry { 1.5f32 } else { 1.0f32 }) * 0.45f32 * std.f32.sin(0.6f32 * age)
+    if et == ENTITY_TYPE_COD {
+        let poses = model_poses(MODEL_COD)
+        turn_part(MODEL_COD, mut poses, "tail_fin", 0.0f32, beat, 0.0f32)
+        let root = fish_root(ent, sway, 0.0f32, dry, 0.1f32, 0.1f32, -0.1f32)
+        return render_model(mut verts, mut inds, MODEL_COD, root, poses, model_sheet(ENTITY_SHEET_COD_X, ENTITY_SHEET_COD_Y, 32u32, 32u32), sky8, blk8)
+    }
+    // `TropicalFish.Variant`: body shape, pattern, body colour and pattern colour, a byte each.
+    let v = if ent.variant < 0 { 0 } else { ent.variant }
+    let large = (v & 0xff) == 1
+    let pattern = ((v >> 8) & 0xff).to_u32() % 6u32
+    let body = DYE_DIFFUSE[((v >> 16) & 0xff).to_u64() % 16u64]
+    let marks = DYE_DIFFUSE[((v >> 24) & 0xff).to_u64() % 16u64]
+    let l = if large { MODEL_TROPICAL_FISH_LARGE } else { MODEL_TROPICAL_FISH_SMALL }
+    let over = if large { MODEL_TROPICAL_FISH_LARGE_PATTERN } else { MODEL_TROPICAL_FISH_SMALL_PATTERN }
+    let root = fish_root(ent, sway, 0.0f32, dry, 0.2f32, 0.1f32, 0.0f32)
+    let base = if large { variant_sheet(41u32, 32u32, 32u32) } else { model_sheet(ENTITY_SHEET_TROPICAL_FISH_X, ENTITY_SHEET_TROPICAL_FISH_Y, 32u32, 32u32) }
+    base.tint = body
+    let poses = model_poses(l)
+    turn_part(l, mut poses, "tail", 0.0f32, beat, 0.0f32)
+    let q = render_model(mut verts, mut inds, l, root, poses, base, sky8, blk8)
+    let top = variant_sheet((if large { 48u32 } else { 42u32 }) + pattern, 32u32, 32u32)
+    top.tint = marks
+    let worn = model_poses(over)
+    turn_part(over, mut worn, "tail", 0.0f32, beat, 0.0f32)
+    q + render_model(mut verts, mut inds, over, root, worn, top, sky8, blk8)
+}
+
 /// `Entity.tickCount` driven limbs and head, the arguments `setupAnim` is given.
 @derive(Copy, Eq)
 priv struct Gait {
@@ -239,12 +333,13 @@ priv fn llama(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, lay
 pub fn is_animal_model(et: i32) -> bool {
     et == ENTITY_TYPE_WOLF || et == ENTITY_TYPE_CAT || et == ENTITY_TYPE_OCELOT || et == ENTITY_TYPE_FOX
         || et == ENTITY_TYPE_GOAT || et == ENTITY_TYPE_RABBIT || et == ENTITY_TYPE_BEE || et == ENTITY_TYPE_LLAMA
-        || et == ENTITY_TYPE_TRADER_LLAMA
+        || et == ENTITY_TYPE_TRADER_LLAMA || et == ENTITY_TYPE_COD || et == ENTITY_TYPE_SALMON
+        || et == ENTITY_TYPE_TROPICAL_FISH || et == ENTITY_TYPE_TADPOLE || et == ENTITY_TYPE_DOLPHIN || et == ENTITY_TYPE_TURTLE
 }
 
 /// The animals this file draws; `.None` leaves the entity to the other emitters.
 pub fn emit_animal_model(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, wet: bool, sky8: u8, blk8: u8,
 ) -> Option<u64> {
     let et = ent.entity_type
     if !is_animal_model(et) { return .None }
@@ -252,12 +347,49 @@ pub fn emit_animal_model(
     let one = (1.0f32, 1.0f32, 1.0f32)
     let none = (0.0f32, 0.0f32, 0.0f32)
     let root = model_root(ent, ent.yaw_deg, 0.0f32, one, none)
+    if et == ENTITY_TYPE_COD || et == ENTITY_TYPE_SALMON || et == ENTITY_TYPE_TROPICAL_FISH {
+        return .Some(fish(mut verts, mut inds, ent, age, wet, sky8, blk8))
+    }
+    if et == ENTITY_TYPE_TADPOLE {
+        let poses = model_poses(MODEL_TADPOLE)
+        turn_part(MODEL_TADPOLE, mut poses, "tail", 0.0f32, -(if wet { 1.0f32 } else { 1.5f32 }) * 0.25f32 * std.f32.sin(0.3f32 * age), 0.0f32)
+        return .Some(render_model(mut verts, mut inds, MODEL_TADPOLE, root, poses, model_sheet(ENTITY_SHEET_TADPOLE_X, ENTITY_SHEET_TADPOLE_Y, 16u32, 16u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_DOLPHIN {
+        let poses = model_poses(MODEL_DOLPHIN)
+        let swim: f32 = if g.amount > 0.0f32 { std.f32.cos(age * 0.3f32) } else { 0.0f32 }
+        turn_part(MODEL_DOLPHIN, mut poses, "body", g.head_x + (if g.amount > 0.0f32 { -0.05f32 - 0.05f32 * swim } else { 0.0f32 }), g.head_y, 0.0f32)
+        if g.amount > 0.0f32 {
+            pitch_part(MODEL_DOLPHIN, mut poses, "tail", -0.1f32 * swim)
+            pitch_part(MODEL_DOLPHIN, mut poses, "tail_fin", -0.2f32 * swim)
+        }
+        return .Some(render_model(mut verts, mut inds, MODEL_DOLPHIN, root, poses, model_sheet(ENTITY_SHEET_DOLPHIN_X, ENTITY_SHEET_DOLPHIN_Y, 64u32, 64u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_TURTLE {
+        let poses = model_poses(MODEL_TURTLE)
+        turn_part(MODEL_TURTLE, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+        let paddle = std.f32.cos(g.swing * 0.6662f32 * 0.6f32) * 0.5f32 * g.amount
+        pitch_part(MODEL_TURTLE, mut poses, "right_hind_leg", paddle)
+        pitch_part(MODEL_TURTLE, mut poses, "left_hind_leg", -paddle)
+        turn_part(MODEL_TURTLE, mut poses, "right_front_leg", 0.0f32, 0.0f32, -paddle)
+        turn_part(MODEL_TURTLE, mut poses, "left_front_leg", 0.0f32, 0.0f32, paddle)
+        hide_part(MODEL_TURTLE, mut poses, "egg_belly")
+        let sheet = model_sheet(ENTITY_SHEET_TURTLE_X, ENTITY_SHEET_TURTLE_Y, 128u32, 64u32)
+        if !ent.baby { return .Some(render_model(mut verts, mut inds, MODEL_TURTLE, root, poses, sheet, sky8, blk8)) }
+        let head = root.mul(Pose4.scaling(1.5f32 / 9.0f32, 1.5f32 / 9.0f32, 1.5f32 / 9.0f32)).mul(Pose4.translation(0.0f32, 7.5f32, 0.0f32))
+        let body = root.mul(Pose4.scaling(1.0f32 / 6.0f32, 1.0f32 / 6.0f32, 1.0f32 / 6.0f32)).mul(Pose4.translation(0.0f32, 7.5f32, 0.0f32))
+        let apart: Vec<(str, Pose4)> = [("head", head)]
+        return .Some(render_model_apart(mut verts, mut inds, MODEL_TURTLE, body, apart, poses, sheet, sky8, blk8))
+    }
     if et == ENTITY_TYPE_WOLF {
         let variant = (ent.villager_prof & 0x0fu8).to_u32()
-        let sheet = if variant >= 1u32 && variant <= 9u32 && variant != 4u32 {
-            let slot = if variant < 4u32 { variant - 1u32 } else { variant - 2u32 }
-            model_sheet(ENTITY_SHEET_WOLF_VAR_X + slot * 64u32, ENTITY_SHEET_WOLF_VAR_Y, 64u32, 32u32)
-        } else { model_sheet(ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, 64u32, 32u32) }
+        // Which of the nine looks, pale first: the registry's ids are one past their place, and pale is 4.
+        let slot: u32 = if variant >= 1u32 && variant <= 9u32 && variant != 4u32 { if variant < 4u32 { variant } else { variant - 1u32 } } else { 0u32 }
+        let angry = (ent.mob_flags & 0x80u8) != 0u8
+        let tame = (ent.mob_flags & 0x04u8) != 0u8
+        let sheet = if tame || angry { variant_sheet(21u32 + slot * 2u32 + (if tame { 1u32 } else { 0u32 }), 64u32, 32u32) }
+            else if slot > 0u32 { model_sheet(ENTITY_SHEET_WOLF_VAR_X + (slot - 1u32) * 64u32, ENTITY_SHEET_WOLF_VAR_Y, 64u32, 32u32) }
+            else { model_sheet(ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, 64u32, 32u32) }
         let poses = model_poses(MODEL_WOLF)
         pose_wolf(ent, mut poses, g)
         return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_WOLF, root, "head", 0.0f32, 5.0f32, 2.0f32, 2.0f32, poses, sheet, sky8, blk8) }
@@ -267,7 +399,7 @@ pub fn emit_animal_model(
         let ocelot = et == ENTITY_TYPE_OCELOT
         let l = if ocelot { MODEL_OCELOT } else { MODEL_CAT }
         let sheet = if ocelot { model_sheet(ENTITY_SHEET_OCELOT_X, ENTITY_SHEET_OCELOT_Y, 64u32, 32u32) }
-            else { model_sheet(ENTITY_SHEET_CAT_X, ENTITY_SHEET_CAT_Y, 64u32, 32u32) }
+            else { variant_sheet(if ent.variant >= 0 && ent.variant <= 10 { ent.variant.to_u32() } else { 1u32 }, 64u32, 32u32) }
         let size: f32 = if ocelot { 1.0f32 } else { 0.8f32 }
         let at = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), none)
         let poses = model_poses(l)
@@ -276,7 +408,11 @@ pub fn emit_animal_model(
             else { render_model(mut verts, mut inds, l, at, poses, sheet, sky8, blk8) })
     }
     if et == ENTITY_TYPE_FOX {
-        let sheet = model_sheet(ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, 48u32, 32u32)
+        let snow = ent.variant == 1
+        let asleep = (ent.mob_flags & 0x20u8) != 0u8
+        let sheet = if asleep { variant_sheet(if snow { 20u32 } else { 19u32 }, 48u32, 32u32) }
+            else if snow { variant_sheet(18u32, 48u32, 32u32) }
+            else { model_sheet(ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, 48u32, 32u32) }
         let poses = model_poses(MODEL_FOX)
         pose_fox(ent, mut poses, g, age)
         return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_FOX, root, "head", 2.0f32, 8.0f32, 3.35f32, 2.0f32, poses, sheet, sky8, blk8) }
@@ -291,7 +427,8 @@ pub fn emit_animal_model(
             else { render_model(mut verts, mut inds, MODEL_GOAT, root, poses, sheet, sky8, blk8) })
     }
     if et == ENTITY_TYPE_RABBIT {
-        let sheet = model_sheet(ENTITY_SHEET_RABBIT_X, ENTITY_SHEET_RABBIT_Y, 64u32, 32u32)
+        let coat: u32 = if ent.variant >= 0 && ent.variant <= 5 { ent.variant.to_u32() } else if ent.variant == 99 { 6u32 } else { 0u32 }
+        let sheet = variant_sheet(11u32 + coat, 64u32, 32u32)
         let poses = model_poses(MODEL_RABBIT)
         pose_rabbit(mut poses, g)
         if !ent.baby {
@@ -304,7 +441,9 @@ pub fn emit_animal_model(
         return .Some(render_model_apart(mut verts, mut inds, MODEL_RABBIT, body, apart, poses, sheet, sky8, blk8))
     }
     if et == ENTITY_TYPE_BEE {
-        let sheet = if (ent.villager_prof & 0x08u8) != 0u8 { model_sheet(ENTITY_SHEET_BEE_NECTAR_X, ENTITY_SHEET_BEE_NECTAR_Y, 64u32, 64u32) }
+        let nectar = (ent.villager_prof & 0x08u8) != 0u8
+        let sheet = if (ent.mob_flags & 0x80u8) != 0u8 { variant_sheet(if nectar { 40u32 } else { 39u32 }, 64u32, 64u32) }
+            else if nectar { model_sheet(ENTITY_SHEET_BEE_NECTAR_X, ENTITY_SHEET_BEE_NECTAR_Y, 64u32, 64u32) }
             else { model_sheet(ENTITY_SHEET_BEE_X, ENTITY_SHEET_BEE_Y, 64u32, 64u32) }
         let poses = model_poses(MODEL_BEE)
         pose_bee(ent, mut poses, age)
