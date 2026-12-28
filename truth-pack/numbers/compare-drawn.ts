@@ -90,7 +90,8 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
     };
     const drawn = piled(own.filter((q) => q.seen)), whole = new Map<Quad, Quad>(), there = new ByHeight(drawn), all = new ByHeight(own.filter((q) => q.seen));
     // A texture that repeats along one quad is right too as several quads, cut where it starts over: an atlas cannot repeat.
-    const visible = piled(theirs.filter((q) => q.seen && shimmers(q, theirs)).flatMap((q) => {
+    // A long quad whose sixteen points all fall in holes may still show in one of the runs its texture repeats in.
+    const visible = piled(theirs.filter((q) => (q.seen || q.pieces?.some((p) => p.seen)) && shimmers(q, theirs)).flatMap((q) => {
       if (!q.pieces || there.near(q.pos).some((o) => corners(q.pos, o.pos))) return [q];
       for (const p of q.pieces) whole.set(p, q);
       return q.pieces.filter((p) => p.seen);
