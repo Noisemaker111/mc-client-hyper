@@ -195,6 +195,21 @@ public class AskSends {
             for (float[] at : new float[][] { { 0f, 0f, 0f }, { 0.25f, 1.5f, -0.5f }, { -0.75f, 0.25f, 1.75f } })
                 did("interactAt", ServerboundInteractPacket.class, () -> mode.interactAt(me, entity, new net.minecraft.world.phys.EntityHitResult(entity, new Vec3(8.5 + at[0], 65 + at[1], 8.5 + at[2])), InteractionHand.MAIN_HAND), id, at[0], at[1], at[2], sneaks);
         }
+        // Letting go of a half dug block, and turning from it to another, asked of the game mode's own two functions.
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "level", level);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "tutorial", Vanilla.blank(net.minecraft.client.tutorial.Tutorial.class));
+        for (int[] c : CELLS) {
+            var held = new BlockPos(c[0], c[1], c[2]);
+            Vanilla.set(mode, type, "isDestroying", true);
+            Vanilla.set(mode, type, "destroyBlockPos", held);
+            did("stopDestroyBlock", ServerboundPlayerActionPacket.class, () -> mode.stopDestroyBlock(), c[0], c[1], c[2], 0);
+            for (Direction face : Direction.values()) {
+                Vanilla.set(mode, type, "isDestroying", true);
+                Vanilla.set(mode, type, "destroyBlockPos", held);
+                did("startDestroyBlock", ServerboundPlayerActionPacket.class, () -> mode.startDestroyBlock(held.above(), face), c[0], c[1], c[2], face.get3DDataValue());
+            }
+        }
+        Vanilla.set(mode, type, "isDestroying", false);
         Vanilla.set(mode, type, "localPlayerMode", net.minecraft.world.level.GameType.CREATIVE);
         for (String[] stack : new String[][] { { "stone", "1" }, { "diamond_sword", "1" }, { "egg", "16" } }) {
             var item = BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(stack[0]));
