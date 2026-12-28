@@ -303,13 +303,43 @@ priv fn read_words(raw: [u8], mut out: Vec<(str, str)>) fails { std.json.Bad } {
     }
 }
 
+/// The renderer, version, and vendor patterns from `assets/minecraft/gpu_warnlist.json`.
+/// @derived net/minecraft/client/renderer/GpuWarnlistManager.prepare
+pub struct GpuWarnlist {
+    pub renderer: Vec<str> = []
+    pub version: Vec<str> = []
+    pub vendor: Vec<str> = []
+}
+
+/// Reads `assets/minecraft/gpu_warnlist.json` from `archive`.
+/// @derived net/minecraft/client/renderer/GpuWarnlistManager.parseJson
+pub fn read_gpu_warnlist(archive: zip.Archive, opts: zip.Options) -> GpuWarnlist {
+    let out = GpuWarnlist {}
+    let .Ok(raw) = try archive.bytes("assets/minecraft/gpu_warnlist.json", opts) else { return out }
+    let _ = try parse_gpu_warnlist(raw.view_of(), mut out)
+    out
+}
+
+priv fn parse_gpu_warnlist(raw: [u8], mut out: GpuWarnlist) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    while c.next_field()? is .Some(field) {
+        let target = if field.key_eq("renderer") { 0u8 } else if field.key_eq("version") { 1u8 } else if field.key_eq("vendor") { 2u8 } else { 3u8 }
+        if target == 3u8 { field.value.skip()?; continue }
+        let arr = field.value
+        while arr.next_elem()? is .Some(item) {
+            let pat = item.as_str()?
+            if target == 0u8 { out.renderer.push(pat) } else if target == 1u8 { out.version.push(pat) } else { out.vendor.push(pat) }
+        }
+    }
+}
+
 /// The folders and files of `assets/minecraft` this client reads anything from.
 priv fn is_read(kind: str) -> bool {
     match kind {
-        "atlases" | "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "regional_compliancies.json" | "sounds" | "sounds.json" | "texts" => true,
+        "atlases" | "blockstates" | "font" | "font/include" | "gpu_warnlist.json" | "lang" | "models/block" | "models/item" | "particles" | "regional_compliancies.json" | "sounds" | "sounds.json" | "texts" => true,
         "textures/block" | "textures/colormap" | "textures/entity" | "textures/environment" | "textures/font" | "textures/gui" => true,
         "textures/item" | "textures/map" | "textures/misc" | "textures/mob_effect" | "textures/models" | "textures/painting" | "textures/particle" | "textures/trims" => true,
-        "shaders/post" | "shaders/program" | "textures/effect" => true,
+        "shaders/core" | "shaders/include" | "shaders/post" | "shaders/program" | "textures/effect" => true,
         _ => false,
     }
 }

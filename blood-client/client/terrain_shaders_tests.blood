@@ -61,6 +61,38 @@ test "the ground drawn by the game's own shaders looks as it does drawn by the c
         // The jar's own shaders draw what the client's did, to a few levels, but for a score of pixels.
         assert apart(own.view_of(), games.view_of(), 3u8) <= 20u64
 
+        // Check night, Nether, and End lighting/fog under the game's own terrain shaders vs our own WGSL.
+        let night = SkyMoment.clear_noon()
+        night.time_of_day = 18_000i64
+        let nether = SkyMoment.clear_noon()
+        nether.dim = DIM_NETHER
+        let the_end = SkyMoment.clear_noon()
+        the_end.dim = DIM_END
+        let moments: [SkyMoment; 3] = [night, nether, the_end]
+        for mi in 0u64..3u64 {
+            let m = moments[mi]
+            let mu = frame_uniforms(cam, m, frame_sky(cam, m), 0.0f32)
+            assert WgpuHost.shutdown() == 0
+            assert init_wgpu_renderer(w, h) == 0
+            assert WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h) == 0
+            upload_or_clear_slot(0u32, meshes.opaque)
+            upload_or_clear_slot(1u32, meshes.cutout)
+            upload_or_clear_slot(2u32, meshes.translucent)
+            for pass in 0u32..3u32 {
+                let list: [u8; 4] = [pass.to_u8(), 0u8, 0u8, 0u8]
+                assert WgpuHost.set_pass_draw_list(pass, list, 1u32) == 0
+            }
+            let own_m: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
+            assert WgpuHost.render_frame(mu.view_of(), 0u32, mut own_m.items.slice_mut(0u64, bytes), w * 4u32) == 0
+            assert use_terrain_shaders(assets.terrain.view_of())
+            let games_m: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
+            assert WgpuHost.render_frame(mu.view_of(), 0u32, mut games_m.items.slice_mut(0u64, bytes), w * 4u32) == 0
+            assert apart(own_m.view_of(), games_m.view_of(), 3u8) <= 20u64
+        }
+        // Re-upload AVATAR_GPU_SLOT for the pack shader test below.
+        upload_or_clear_slot(AVATAR_GPU_SLOT, mesh_section_job(SectionMeshJob.alone(other), assets.registry).opaque)
+        assert WgpuHost.set_pass_draw_list(1u32, cut.view_of(), 2u32) == 0
+
         // A pack's fragment shader in place of the jar's: all the ground turns green, and nothing else changes.
         let changed: Vec<str> = []
         let green = "#version 150\nout vec4 fragColor;\nvoid main() { fragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n"
