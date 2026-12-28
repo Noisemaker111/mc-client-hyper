@@ -65,6 +65,7 @@ public class AskUses {
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "level", stage);
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameMode", mode);
         hands();
+        breaks();
         for (Item item : BuiltInRegistries.ITEM) {
             if (!(item instanceof BlockItem b)) continue;
             looks = BuiltInRegistries.ITEM.getId(item);
@@ -264,6 +265,65 @@ public class AskUses {
             where = "an item in the air";
             for (Block g : List.of(Blocks.AIR, Blocks.WATER, Blocks.LAVA, Blocks.STONE)) attempt("item " + name + " use", new Scene().floor(of(g)), item, null, Direction.UP);
         }
+    }
+
+    /** Every block with something of its own to do when a player breaks it, broken: the block, its other half beside it. */
+    static void breaks() throws Exception {
+        for (Block b : BuiltInRegistries.BLOCK) {
+            if (!answers(b, "playerWillDestroy")) continue;
+            String thing = "block " + BuiltInRegistries.BLOCK.getKey(b).getPath() + " playerWillDestroy";
+            var states = b.getStateDefinition().getPossibleStates();
+            int step = Math.max(1, states.size() / 24);
+            where = "a block broken";
+            for (int i = 0; i < states.size(); i += step) {
+                BlockState s = states.get(i);
+                Scene scene = new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, s);
+                var half = net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF;
+                if (s.hasProperty(half)) {
+                    boolean low = s.getValue(half) == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER;
+                    scene.put(0, low ? 1 : -1, 0, s.setValue(half, low ? net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER : net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER));
+                }
+                if (b instanceof BedBlock) {
+                    var part = s.getValue(BedBlock.PART);
+                    boolean foot = part == net.minecraft.world.level.block.state.properties.BedPart.FOOT;
+                    var to = BlockPos.ZERO.relative(foot ? s.getValue(BedBlock.FACING) : s.getValue(BedBlock.FACING).getOpposite());
+                    scene.put(to.getX(), 0, to.getZ(), s.setValue(BedBlock.PART, foot ? net.minecraft.world.level.block.state.properties.BedPart.HEAD : net.minecraft.world.level.block.state.properties.BedPart.FOOT));
+                }
+                try { broken(thing, scene); }
+                catch (Throwable e) { AskUses.broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+            }
+        }
+    }
+
+    /** The block in the middle broken, as a finished dig leaves it on the client. */
+    static void broken(String thing, Scene scene) throws Exception {
+        int n = looks++;
+        lay(scene);
+        me.getInventory().clearContent();
+        me.setPos(MID.getX() + 0.5, MID.getY() + 20, MID.getZ() + 0.5);
+        var before = look();
+        stage.random.setSeed(0);
+        mode.destroyBlock(MID);
+        var changed = new ArrayList<Map.Entry<BlockPos, Integer>>();
+        for (var e : look().entrySet()) if (!e.getValue().equals(before.get(e.getKey()))) changed.add(e);
+        var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
+        var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
+        ask.writeShort(0);
+        ask.writeByte(0);
+        ask.writeByte(scene.stands.size());
+        for (var e : scene.stands.entrySet()) { cell(ask, e.getKey()); ask.writeShort(Block.getId(e.getValue())); }
+        // Two: broken, where one is a click on a block and nought a use into the air.
+        ask.writeByte(2);
+        cell(ask, BlockPos.ZERO);
+        ask.writeByte(1);
+        for (int i = 0; i < 5; i++) ask.writeInt(0);
+        ask.writeByte(0);
+        say.writeUTF(where);
+        say.writeUTF("press " + n + ": break " + scene.stands.get(BlockPos.ZERO).toString().replace("Block{minecraft:", "").replace("}", ""));
+        say.writeByte(changed.size());
+        for (var e : changed) { cell(say, e.getKey()); say.writeShort(e.getValue()); say.writeUTF(Block.stateById(e.getValue()).toString().replace("Block{minecraft:", "").replace("}", "")); }
+        say.writeByte(0);
+        clicks.add(new Object[] { new LinkedHashSet<>(List.of(thing)), q.toByteArray(), a.toByteArray() });
     }
 
     static void attempt(String thing, Scene scene, Item item, BlockPos at, Direction face) {
