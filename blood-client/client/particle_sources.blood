@@ -112,13 +112,23 @@ pub fn ParticleEngine.animate_block(mut e: ParticleEngine, world: VoxelWorld, re
     let fluid = s.fluid & 3u32
     if fluid == FLUID_WATER {
         // Still or falling water; flowing water only makes a sound.
-        if (s.fluid & 12u32) != 0u32 && e.random.below(10u32) == 0 {
-            e.at_rest(world, reg, "underwater", fx + e.random.double(), fy + e.random.double(), fz + e.random.double())
+        if (s.fluid & 12u32) != 0u32 {
+            if e.random.below(10u32) == 0 { e.at_rest(world, reg, "underwater", fx + e.random.double(), fy + e.random.double(), fz + e.random.double()) }
+        } else if e.random.below(64u32) == 0 {
+            let volume = e.random.float() * 0.25f32 + 0.75f32
+            let pitch = e.random.float() + 0.5f32
+            e.hear("block.water.ambient", fx + 0.5, fy + 0.5, fz + 0.5, volume, pitch)
         }
     } else if fluid == FLUID_LAVA {
         let above = art.facts.state(world.get_block(x, y + 1, z))
-        if (above.flags & FACT_AIR) != 0u32 && (above.flags & FACT_SOLID_RENDER) == 0u32 && e.random.below(100u32) == 0 {
-            e.at_rest(world, reg, "lava", fx + e.random.double(), fy + 1.0, fz + e.random.double())
+        if (above.flags & FACT_AIR) != 0u32 && (above.flags & FACT_SOLID_RENDER) == 0u32 {
+            if e.random.below(100u32) == 0 {
+                let px = fx + e.random.double()
+                let pz = fz + e.random.double()
+                e.at_rest(world, reg, "lava", px, fy + 1.0, pz)
+                e.hear_softly("block.lava.pop", px, fy + 1.0, pz)
+            }
+            if e.random.below(200u32) == 0 { e.hear_softly("block.lava.ambient", fx, fy, fz) }
         }
     }
     if fluid != FLUID_NONE && e.random.below(10u32) == 0 {
@@ -240,6 +250,17 @@ priv fn is_free(art: ParticleArt, st: u16) -> bool {
     name == "fire" || name == "soul_fire"
 }
 
+priv fn ParticleEngine.hear(mut e: ParticleEngine, name: str, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
+    e.sounds.push(SoundCue { name: name.clone(), source: SOUND_BLOCKS, x, y, z, volume, pitch })
+}
+
+/// `BubbleColumnBlock`, `LavaFluid`: quiet and near its own pitch.
+priv fn ParticleEngine.hear_softly(mut e: ParticleEngine, name: str, x: f64, y: f64, z: f64) {
+    let volume = 0.2f32 + e.random.float() * 0.2f32
+    let pitch = 0.9f32 + e.random.float() * 0.15f32
+    e.hear(name, x, y, z, volume, pitch)
+}
+
 /// Each block's `animateTick`.
 priv fn ParticleEngine.block_tick(
     mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, st: u16, x: i32, y: i32, z: i32,
@@ -274,9 +295,17 @@ priv fn ParticleEngine.block_tick(
     } else if name == "candle_cake" || name.ends_with("candle_cake") {
         if lit { e.candle(world, reg, fx + 0.5, fy + 1.0, fz + 0.5) }
     } else if name == "fire" || name == "soul_fire" {
+        if e.random.below(24u32) == 0 {
+            let volume = 1.0f32 + e.random.float()
+            let pitch = e.random.float() * 0.7f32 + 0.3f32
+            e.hear("block.fire.ambient", fx + 0.5, fy + 0.5, fz + 0.5, volume, pitch)
+        }
         e.fire_smoke(world, reg, x, y, z)
     } else if name == "furnace" || name == "blast_furnace" {
         if lit {
+            if e.random.double() < 0.1 {
+                e.hear(if name == "furnace" { "block.furnace.fire_crackle" } else { "block.blastfurnace.fire_crackle" }, fx + 0.5, fy, fz + 0.5, 1.0f32, 1.0f32)
+            }
             let d = facing
             let side = e.random.double() * 0.6 - 0.3
             let along_x = d == DIR_WEST || d == DIR_EAST
@@ -287,13 +316,22 @@ priv fn ParticleEngine.block_tick(
             if name == "furnace" { e.at_rest(world, reg, "flame", px, py, pz) }
         }
     } else if name == "smoker" {
-        if lit { e.at_rest(world, reg, "smoke", fx + 0.5, fy + 1.1, fz + 0.5) }
+        if lit {
+            if e.random.double() < 0.1 { e.hear("block.smoker.smoke", fx + 0.5, fy, fz + 0.5, 1.0f32, 1.0f32) }
+            e.at_rest(world, reg, "smoke", fx + 0.5, fy + 1.1, fz + 0.5)
+        }
     } else if name == "brewing_stand" {
         e.at_rest(world, reg, "smoke", fx + 0.4 + e.random.double() * 0.2, fy + 0.7 + e.random.double() * 0.3, fz + 0.4 + e.random.double() * 0.2)
     } else if name == "beehive" || name == "bee_nest" {
         if number_of(art.facts.prop(st, "honey_level")) >= 5 { e.honey_drip(world, reg, st, x, y, z) }
-    } else if name == "campfire" {
-        if lit && e.random.below(5u32) == 0 {
+    } else if name == "campfire" || name == "soul_campfire" {
+        if lit && e.random.below(10u32) == 0 {
+            let volume = 0.5f32 + e.random.float()
+            let pitch = e.random.float() * 0.7f32 + 0.6f32
+            e.hear("block.campfire.crackle", fx + 0.5, fy + 0.5, fz + 0.5, volume, pitch)
+        }
+        // A soul campfire spits no lava.
+        if lit && name == "campfire" && e.random.below(5u32) == 0 {
             e.emit(world, reg, "lava", fx + 0.5, fy + 0.5, fz + 0.5, (e.random.float() / 2.0f32).to_f64(), 5.0e-5, (e.random.float() / 2.0f32).to_f64())
         }
     } else if name.ends_with("_leaves") {
@@ -389,6 +427,10 @@ priv fn ParticleEngine.block_tick(
             e.at_rest(world, reg, "mycelium", fx + e.random.double(), fy + 1.1, fz + e.random.double())
         }
     } else if name == "nether_portal" {
+        if e.random.below(100u32) == 0 {
+            let pitch = e.random.float() * 0.4f32 + 0.8f32
+            e.hear("block.portal.ambient", fx + 0.5, fy + 0.5, fz + 0.5, 0.5f32, pitch)
+        }
         e.portal_block(world, reg, x, y, z)
     } else if name == "pointed_dripstone" {
         e.dripstone(world, reg, st, x, y, z)
@@ -435,6 +477,7 @@ priv fn ParticleEngine.block_tick(
         }
     } else if name == "respawn_anchor" {
         if number_of(art.facts.prop(st, "charges")) != 0 {
+            if e.random.below(100u32) == 0 { e.hear("block.respawn_anchor.ambient", fx + 0.5, fy + 0.5, fz + 0.5, 1.0f32, 1.0f32) }
             let px = fx + 0.5 + (0.5 - e.random.double())
             let pz = fz + 0.5 + (0.5 - e.random.double())
             e.emit(world, reg, "reverse_portal", px, fy + 1.0, pz, 0.0, (e.random.float() * 0.04f32).to_f64(), 0.0)
@@ -489,9 +532,11 @@ priv fn ParticleEngine.block_tick(
     } else if name == "bubble_column" {
         if art.facts.prop(st, "drag") == "true" {
             e.at_rest(world, reg, "current_down", fx + 0.5, fy + 0.8, fz)
+            if e.random.below(200u32) == 0 { e.hear_softly("block.bubble_column.whirlpool_ambient", fx, fy, fz) }
         } else {
             e.emit(world, reg, "bubble_column_up", fx + 0.5, fy, fz + 0.5, 0.0, 0.04, 0.0)
             e.emit(world, reg, "bubble_column_up", fx + e.random.float().to_f64(), fy + e.random.float().to_f64(), fz + e.random.float().to_f64(), 0.0, 0.04, 0.0)
+            if e.random.below(200u32) == 0 { e.hear_softly("block.bubble_column.upwards_ambient", fx, fy, fz) }
         }
     }
 }
