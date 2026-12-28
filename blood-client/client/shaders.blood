@@ -329,11 +329,29 @@ fn light_texel(sky_level: f32, block_level: f32) -> vec3<f32> {
 """
 }
 
+/// `rendertype_glint`: the glint texture over the item's own atlas coordinates, drifting, turned ten degrees and
+/// eight times over vanilla's 1024 pixel item atlas; blended `SRC_COLOR, ONE`, so what is added is its square.
+/// @derived net/minecraft/client/renderer/RenderStateShard.setupGlintTexturing & assets/minecraft/shaders/core/rendertype_glint.fsh
+priv fn wgsl_glint_function() -> str {
+    """
+fn glint_added(uv: vec2<f32>) -> vec3<f32> {
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let p = uv * vec2<f32>(1024.0, ah) / 128.0;
+  let turned = vec2<f32>(0.9848078 * p.x - 0.1736482 * p.y, 0.1736482 * p.x + 0.9848078 * p.y);
+  let g = turned + vec2<f32>(-fract(u.weather_params.y / 27.5), fract(u.weather_params.y / 7.5));
+  let at = (vec2<f32>(736.0, 3456.0) + fract(g) * 128.0) / vec2<f32>(1024.0, ah);
+  let c = textureSampleLevel(atlas_tex, atlas_samp, at, 0.0).rgb * 0.75;
+  return c * c;
+}
+"""
+}
+
 /// 3-pass voxel terrain + cutout + translucent + 3D clouds shader with Vanilla 1.21.1 LightTexture + smooth AO + fog.
 /// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture & assets/minecraft/shaders/core/rendertype_solid.fsh & assets/minecraft/shaders/core/rendertype_cutout.fsh & assets/minecraft/shaders/core/rendertype_translucent.fsh
 pub fn wgsl_voxel_shader() -> str {
     let s = wgsl_uniforms_header()
     s.push(wgsl_light_map())
+    s.push(wgsl_glint_function())
     s.push("""
 @group(0) @binding(3) var shadow_tex: texture_depth_2d;
 @group(0) @binding(4) var shadow_samp: sampler_comparison;
@@ -541,7 +559,9 @@ fn cloud_colour(f: VOut) -> vec3<f32> {
   if (tex.a < 0.5) {
     discard;
   }
-  return vec4<f32>(shade_and_fog(tex.rgb, f, sun_vis), 1.0);
+  var lit = shade_and_fog(tex.rgb, f, sun_vis);
+  if (f.tile_id == 4092u && (f.flags & 64u) != 0u) { lit += glint_added(f.uv); }
+  return vec4<f32>(lit, 1.0);
 }
 @fragment fn fs_translucent(f: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
   if (f.tile_id == 4093u) {
@@ -750,6 +770,7 @@ struct POut {
 /// @derived net/minecraft/client/gui/GuiGraphics & assets/minecraft/shaders/core/position_tex_color.fsh & assets/minecraft/shaders/core/position_color.fsh
 pub fn wgsl_hud_shader() -> str {
     let s = wgsl_uniforms_header()
+    s.push(wgsl_glint_function())
     s.push("""
 struct HIn {
   @location(0) pos: vec2<f32>,
@@ -771,6 +792,12 @@ struct HOut {
 @fragment fn fs_hud(f: HOut) -> @location(0) vec4<f32> {
   let sample_uv = clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
   let tex = textureSample(atlas_tex, atlas_samp, sample_uv);
+  if (f.uv.x < -2.0) {
+    // A glinting icon's second layer: its own texel again with the glint added.
+    let at = f.uv + vec2<f32>(4.0, 0.0);
+    let own = textureSampleLevel(atlas_tex, atlas_samp, at, 0.0);
+    return vec4<f32>(own.rgb * f.color.rgb + glint_added(at), own.a);
+  }
   if (f.uv.x < 0.0) {
     // Screen.renderTransparentBackground: Mojang 0xC0101010 (0.753) -> 0xD0101010 (0.816) vertical gradient
     if (f.color.a > 0.50 && f.color.a < 0.60 && f.color.r < 0.08 && f.color.g < 0.08 && f.color.b < 0.08) {
