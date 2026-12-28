@@ -2650,6 +2650,79 @@ pub fn append_creeper_power_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     }
 }
 
+/// A lightning bolt's quads are their own colour, three tenths opaque, with no picture.
+pub const LIGHTNING_TILE: u32 = 4_089u32
+
+/// Each bolt: a trunk and two forks, sixteen blocks a step up to 128 above where it strikes, each drawn as four ever
+/// wider tubes added over what is behind.
+/// @derived net/minecraft/client/renderer/entity/LightningBoltRenderer.render
+/// @derived net/minecraft/client/renderer/entity/LightningBoltRenderer.quad
+pub fn append_lightning_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
+    for b in 0u64..world.bolts.len() {
+        let (id, seed) = world.bolts[b]
+        let .Some(ent) = world.entities.lookup(id) else { continue }
+        let (ox, oy, oz) = (ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        let xs: [f32; 8] = [0.0f32; 8]
+        let zs: [f32; 8] = [0.0f32; 8]
+        let (x, z) = (0.0f32, 0.0f32)
+        let walk = JavaRandom.seeded(seed)
+        for up in 0u64..8u64 {
+            let i = 7u64 - up
+            xs[i] = x
+            zs[i] = z
+            x += bolt_step(mut walk, 11u64)
+            z += bolt_step(mut walk, 11u64)
+        }
+        for shell in 0u32..4u32 {
+            let luck = JavaRandom.seeded(seed)
+            for fork in 0u32..3u32 {
+                let top: u32 = 7u32 - fork
+                let bottom: u32 = if fork > 0u32 { top - 2u32 } else { 0u32 }
+                let px = xs[top.to_u64()] - x
+                let pz = zs[top.to_u64()] - z
+                for below in 0u32..(top - bottom + 1u32) {
+                    let n = top - below
+                    let (sx, sz) = (px, pz)
+                    let wide: u64 = if fork == 0u32 { 11u64 } else { 31u64 }
+                    px += bolt_step(mut luck, wide)
+                    pz += bolt_step(mut luck, wide)
+                    let over = 0.1f32 + shell.to_f32() * 0.2f32
+                    let under = over
+                    if fork == 0u32 {
+                        over *= n.to_f32() * 0.1f32 + 1.0f32
+                        under *= (n.to_f32() - 1.0f32) * 0.1f32 + 1.0f32
+                    }
+                    for side in [(false, false, true, false), (true, false, true, true), (true, true, false, true), (false, true, false, false)] {
+                        let (a, c, d, e) = side
+                        push_bolt_quad(mut mesh, [
+                            (ox + px + if a { under } else { -under }, oy + (n * 16u32).to_f32(), oz + pz + if c { under } else { -under }),
+                            (ox + sx + if a { over } else { -over }, oy + ((n + 1u32) * 16u32).to_f32(), oz + sz + if c { over } else { -over }),
+                            (ox + sx + if d { over } else { -over }, oy + ((n + 1u32) * 16u32).to_f32(), oz + sz + if e { over } else { -over }),
+                            (ox + px + if d { under } else { -under }, oy + (n * 16u32).to_f32(), oz + pz + if e { under } else { -under }),
+                        ])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `nextInt(bound) - bound / 2`.
+priv fn bolt_step(mut r: JavaRandom, bound: u64) -> f32 { r.below(bound).to_u32().to_f32() - (bound / 2u64).to_u32().to_f32() }
+
+priv fn push_bolt_quad(mut mesh: ChunkMesh, at: [(f32, f32, f32); 4]) {
+    let base = mesh.vertices.len().to_u32()
+    for k in 0u64..4u64 {
+        mesh.vertices.push(Vertex {
+            x: at[k].0, y: at[k].1, z: at[k].2, u: 0.0f32, v: 0.0f32, tile_id: LIGHTNING_TILE,
+            packed_color: pack_vertex_color(114u8, 114u8, 127u8, 1.0f32), packed_meta: pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, 255u8, 255u8),
+        })
+    }
+    for n in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { mesh.indices.push(base + n) }
+    mesh.raw_exposed_faces += 1u64
+    mesh.greedy_quads += 1u64
+}
+
 /// Marks the quads among an entity mesh's see-through ones that are drawn in the additive slot instead.
 pub const ADDITIVE_TILE: u32 = 4_090u32
 
