@@ -282,28 +282,10 @@ struct ShCutOut {
     s
 }
 
-/// 3-pass voxel terrain + cutout + translucent + 3D clouds shader with Vanilla 1.21.1 LightTexture + smooth AO + fog.
-/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture & assets/minecraft/shaders/core/rendertype_solid.fsh & assets/minecraft/shaders/core/rendertype_cutout.fsh & assets/minecraft/shaders/core/rendertype_translucent.fsh
-pub fn wgsl_voxel_shader() -> str {
-    let s = wgsl_uniforms_header()
-    s.push("""
-@group(0) @binding(3) var shadow_tex: texture_depth_2d;
-@group(0) @binding(4) var shadow_samp: sampler_comparison;
-struct VIn {
-  @location(0) pos: vec3<f32>, @location(1) uv_packed: u32,
-  @location(2) packed_color: u32, @location(3) packed_tm: u32,
-};
-struct VOut {
-  @builtin(position) clip: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) @interpolate(flat) tile_id: u32,
-  @location(2) shade_ao: f32,
-  @location(3) world_pos: vec3<f32>,
-  @location(4) sky_level: f32,
-  @location(5) @interpolate(flat) flags: u32,
-  @location(6) tint_rgb: vec3<f32>,
-  @location(7) light: vec3<f32>,
-};
+/// The light map, worked out texel by texel, for every shader that lights something.
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
+priv fn wgsl_light_map() -> str {
+    """
 fn not_gamma_ch(x: f32) -> f32 {
   let inv = 1.0 - clamp(x, 0.0, 1.0);
   let inv2 = inv * inv;
@@ -343,6 +325,32 @@ fn light_texel(sky_level: f32, block_level: f32) -> vec3<f32> {
   col = mix(col, vec3<f32>(not_gamma_ch(col.x), not_gamma_ch(col.y), not_gamma_ch(col.z)), u.shadow_params.w);
   return clamp(mix(col, vec3<f32>(0.75), 0.04), vec3<f32>(0.0), vec3<f32>(1.0));
 }
+"""
+}
+
+/// 3-pass voxel terrain + cutout + translucent + 3D clouds shader with Vanilla 1.21.1 LightTexture + smooth AO + fog.
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture & assets/minecraft/shaders/core/rendertype_solid.fsh & assets/minecraft/shaders/core/rendertype_cutout.fsh & assets/minecraft/shaders/core/rendertype_translucent.fsh
+pub fn wgsl_voxel_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push(wgsl_light_map())
+    s.push("""
+@group(0) @binding(3) var shadow_tex: texture_depth_2d;
+@group(0) @binding(4) var shadow_samp: sampler_comparison;
+struct VIn {
+  @location(0) pos: vec3<f32>, @location(1) uv_packed: u32,
+  @location(2) packed_color: u32, @location(3) packed_tm: u32,
+};
+struct VOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) @interpolate(flat) tile_id: u32,
+  @location(2) shade_ao: f32,
+  @location(3) world_pos: vec3<f32>,
+  @location(4) sky_level: f32,
+  @location(5) @interpolate(flat) flags: u32,
+  @location(6) tint_rgb: vec3<f32>,
+  @location(7) light: vec3<f32>,
+};
 // Vanilla's terrain shaders sample the light map between its texels (`minecraft_sample_lightmap` divides by 256, so level 15
 // lands half way from 14 to it); its entity shaders fetch one.
 fn world_light(sky: f32, blk: f32, whole: bool) -> vec3<f32> {
@@ -566,69 +574,58 @@ fn cloud_colour(f: VOut) -> vec3<f32> {
 /// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain & assets/minecraft/shaders/core/particle.fsh
 pub fn wgsl_weather_shader() -> str {
     let s = wgsl_uniforms_header()
+    s.push(wgsl_light_map())
     s.push("""
 struct WIn {
   @location(0) local_pos: vec3<f32>,
   @location(1) local_uv: vec2<f32>,
-  @location(2) col_bounds: vec4<f32>,
-  @location(3) col_meta: vec4<f32>,
+  @location(2) col_bounds: vec4<f32>, // x, foot + light / 256, z, top + 0.5 for snow
+  @location(3) col_meta: vec4<f32>, // rain: speed, lead; snow: start and speed across, start and speed along
 };
 struct WOut {
   @builtin(position) clip: vec4<f32>,
-  @location(0) local_u: f32,
-  @location(1) world_y: f32,
-  @location(2) world_xz: vec2<f32>,
-  @location(3) @interpolate(flat) wmeta: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) sheet_x: f32,
+  @location(3) dist: f32,
 };
 @vertex fn vs_weather(v: WIn) -> WOut {
   var o: WOut;
-  let is_snow = v.col_meta.x;
-  let phase = v.col_meta.z;
-  let anim_t = u.weather_params.y;
-  let wy = mix(v.col_bounds.y, v.col_bounds.w, v.local_pos.y);
-  let drift = select(0.0, sin(anim_t * 1.35 + phase * 6.28318 + wy * 0.15) * 0.24, is_snow > 0.5);
-  let d_xz = v.col_bounds.xz - u.cam_pos.xz;
-  let d_len = max(length(d_xz), 0.001);
-  let rx = -d_xz.y / d_len;
-  let rz = d_xz.x / d_len;
-  let wp = vec3<f32>(v.col_bounds.x + rx * v.local_pos.x + drift, wy, v.col_bounds.z + rz * v.local_pos.x);
+  let foot = floor(v.col_bounds.y);
+  let top = floor(v.col_bounds.w);
+  let is_snow = fract(v.col_bounds.w) > 0.25;
+  let packed = fract(v.col_bounds.y) * 256.0;
+  let sky = floor(packed / 16.0);
+  let block = packed - sky * 16.0;
+  let ticks = u.weather_params.y * 20.0;
+  // `rainSizeX` and `rainSizeZ`: across the line between the eye's block and the column's, in whole blocks.
+  let away = floor(v.col_bounds.xz) - floor(u.cam_pos.xz);
+  let side = vec2<f32>(-away.y, away.x) / length(away) * v.local_pos.x;
+  let wp = vec3<f32>(v.col_bounds.x + side.x, mix(foot, top, v.local_pos.y), v.col_bounds.z + side.y);
   o.clip = u.vp * vec4<f32>(wp, 1.0);
-  o.local_u = v.local_uv.x;
-  o.world_y = wy;
-  o.world_xz = wp.xz;
-  o.wmeta = v.col_meta;
+  o.dist = fog_distance(wp - u.cam_pos.xyz);
+  let d = length(v.col_bounds.xz - u.cam_pos.xz) / 10.0;
+  let strength = clamp(u.weather_params.x, 0.0, 1.0);
+  // The picture hangs upside down: its foot is drawn at the top's height.
+  let along = mix(top, foot, v.local_pos.y) * 0.25;
+  if (is_snow) {
+    o.uv = vec2<f32>(v.local_uv.x + v.col_meta.x + ticks * v.col_meta.y, along - fract(ticks / 512.0) + v.col_meta.z + ticks * v.col_meta.w);
+    o.color = vec4<f32>(light_texel(floor((sky * 12.0 + 60.0) / 16.0), floor((block * 12.0 + 60.0) / 16.0)), ((1.0 - d * d) * 0.3 + 0.5) * strength);
+    o.sheet_x = 960.0;
+  } else {
+    let fallen = ticks - floor(ticks / 131072.0) * 131072.0 + v.col_meta.y;
+    o.uv = vec2<f32>(v.local_uv.x, along - fract(fallen / 32.0 * v.col_meta.x));
+    o.color = vec4<f32>(light_texel(sky, block), ((1.0 - d * d) * 0.5 + 0.5) * strength);
+    o.sheet_x = 896.0;
+  }
   return o;
 }
 @fragment fn fs_weather(f: WOut) -> @location(0) vec4<f32> {
-  let is_snow = f.wmeta.x;
-  let stripe = f.wmeta.y;
-  let phase = f.wmeta.z;
-  let inst_alpha = f.wmeta.w;
-  let ah = max(u.atlas_info.y * 16.0, 1024.0);
-  let anim_t = u.weather_params.y;
-  let speed = select(3.1, 0.42, is_snow > 0.5);
-  let v_rep = fract(f.world_y * 0.25 + anim_t * speed + phase);
-  let sheet_x = select(896.0, 960.0, is_snow > 0.5);
-  let u_wrap = fract(f.local_u + stripe * 0.25);
-  // LevelRenderer.renderSnowAndRain: rain.png / snow.png atlas sub-rect inset
-  let au = (sheet_x + clamp(u_wrap, 0.01, 0.99) * 64.0) / 1024.0;
-  let av = (512.0 + clamp(v_rep, 0.004, 0.996) * 256.0) / ah;
-  let tex = textureSample(atlas_tex, atlas_samp, vec2<f32>(au, av));
-  if (tex.a < 0.08) { discard; }
-  let hdist = length(f.world_xz - u.cam_pos.xz);
-  // Exact Vanilla `LevelRenderer.renderSnowAndRain` (`bc 1050..1077`): snow alpha `((1 - (d/r)^2) * 0.3 + 0.5) * rainLevel`.
-  let snow_dn = clamp(hdist / 10.0, 0.0, 1.0);
-  let snow_dfade = (1.0 - snow_dn * snow_dn) * 0.3 + 0.5;
-  let rain_dfade = smoothstep(1.2, 2.4, hdist) * (1.0 - smoothstep(6.0, 14.5, hdist));
-  let dfade = select(rain_dfade, snow_dfade, is_snow > 0.5);
-  // Exact Vanilla `LevelRenderer.renderSnowAndRain` (`bc 1096..1105`): snow uses `(skyLight * 3 + 240) / 4` through LightTexture (`notGamma` at gamma=0.5).
-  let s_sky = clamp(u.sky_cycle.x * (1.0 - 0.22 * clamp(u.weather_params.x, 0.0, 1.0)) * 0.75 + 0.25, 0.0, 1.0);
-  let s_inv = 1.0 - s_sky;
-  let snow_lit = mix(s_sky, 1.0 - (s_inv * s_inv) * (s_inv * s_inv), 0.50);
-  let rain_lit = mix(0.25, 0.55, u.sky_cycle.x) * (1.0 - 0.35 * clamp(u.weather_params.z, 0.0, 1.0));
-  let tint = select(vec3<f32>(0.76, 0.82, 0.90) * rain_lit, vec3<f32>(0.97, 0.99, 1.00) * snow_lit, is_snow > 0.5);
-  let a = tex.a * inst_alpha * dfade * select(0.55, 1.0, is_snow > 0.5);
-  return vec4<f32>(tex.rgb * tint, a);
+  let rows = max(u.atlas_info.y * 16.0, 1024.0);
+  let at = floor(fract(f.uv) * vec2<f32>(64.0, 256.0)) + vec2<f32>(0.5, 0.5);
+  let c = textureSampleLevel(atlas_tex, atlas_samp, vec2<f32>((f.sheet_x + at.x) / 1024.0, (512.0 + at.y) / rows), 0.0) * f.color;
+  if (c.a < 0.1) { discard; }
+  return vec4<f32>(mix(c.rgb, u.fog_color.rgb, fog_share(f.dist, u.sun_dir.w, u.cam_pos.w)), c.a);
 }
 """)
     s
