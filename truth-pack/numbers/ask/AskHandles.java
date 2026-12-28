@@ -299,6 +299,64 @@ public class AskHandles {
             }
         }
 
+        // Who the tab list holds.
+        var people = new ArrayList<UUID>();
+        Supplier<List<String>> listed = () -> {
+            var lines = new ArrayList<String>();
+            for (var p : Stage.connection.getOnlinePlayers())
+                lines.add("who " + (p.getTabListDisplayName() == null ? p.getProfile().getName() : p.getTabListDisplayName().getString()) + " " + p.getGameMode().getId() + " " + p.getLatency() + " " + flag(Stage.connection.getListedOnlinePlayers().contains(p)));
+            Collections.sort(lines);
+            return lines;
+        };
+        // No sign-in service stands behind this client, so it has no keys to check a chat signature against.
+        var keys = Vanilla.blank(com.mojang.authlib.yggdrasil.YggdrasilAuthenticationService.class);
+        Vanilla.set(keys, keys.getClass(), "servicesKeySet", com.mojang.authlib.yggdrasil.ServicesKeySet.EMPTY);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "authenticationService", keys);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "playerSocialManager", new net.minecraft.client.gui.screens.social.PlayerSocialManager(mc, com.mojang.authlib.minecraft.UserApiService.OFFLINE));
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "playerInfoMap", new HashMap<UUID, net.minecraft.client.multiplayer.PlayerInfo>());
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "listedPlayers", new HashSet<net.minecraft.client.multiplayer.PlayerInfo>());
+        String[] names = { "Alex", "bob", "Carol" };
+        for (int i = 0; i < names.length; i++) {
+            people.add(new UUID(3, i));
+            var update = playerInfo(EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER, ClientboundPlayerInfoUpdatePacket.Action.UPDATE_GAME_MODE, ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LISTED, ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LATENCY),
+                new ClientboundPlayerInfoUpdatePacket.Entry(people.get(i), new com.mojang.authlib.GameProfile(people.get(i), names[i]), true, 40 + i * 200, net.minecraft.world.level.GameType.byId(i), null, null));
+            say("player_info_update", update, listed);
+        }
+        say("player_info_update", playerInfo(EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_GAME_MODE, ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LATENCY),
+            new ClientboundPlayerInfoUpdatePacket.Entry(people.get(0), null, false, 999, net.minecraft.world.level.GameType.SPECTATOR, null, null)), listed);
+        say("player_info_update", playerInfo(EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LISTED, ClientboundPlayerInfoUpdatePacket.Action.UPDATE_DISPLAY_NAME),
+            new ClientboundPlayerInfoUpdatePacket.Entry(people.get(1), null, false, 0, net.minecraft.world.level.GameType.SURVIVAL, Component.literal("Bob the Builder"), null)), listed);
+        say("player_info_update", playerInfo(EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_DISPLAY_NAME),
+            new ClientboundPlayerInfoUpdatePacket.Entry(people.get(1), null, false, 0, net.minecraft.world.level.GameType.SURVIVAL, null, null)), listed);
+        say("player_info_remove", new ClientboundPlayerInfoRemovePacket(List.of(people.get(0))), listed);
+        say("player_info_remove", new ClientboundPlayerInfoRemovePacket(List.of(people.get(1), people.get(2))), listed);
+
+        // The statistics the server counts.
+        var stats = new it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<net.minecraft.stats.Stat<?>>();
+        stats.put(net.minecraft.stats.Stats.CUSTOM.get(net.minecraft.stats.Stats.JUMP), 12);
+        stats.put(net.minecraft.stats.Stats.BLOCK_MINED.get(Blocks.STONE), 3000);
+        stats.put(net.minecraft.stats.Stats.ENTITY_KILLED.get(net.minecraft.world.entity.EntityType.ZOMBIE), 7);
+        say("award_stats", new ClientboundAwardStatsPacket(stats), () -> {
+            var lines = new ArrayList<String>();
+            for (var e : stats.object2IntEntrySet()) {
+                var stat = e.getKey();
+                lines.add("stat " + BuiltInRegistries.STAT_TYPE.getId(stat.getType()) + " " + statId(stat) + " " + me.getStats().getValue(stat));
+            }
+            Collections.sort(lines);
+            return lines;
+        });
+
+        // A mob hurt, by each of the two ways the server says it.
+        for (int i = 0; i < 2; i++) {
+            int id = 600 + i;
+            ABOUT.add(id);
+            say("add_entity", new ClientboundAddEntityPacket(id, new UUID(4, id), 1.5, 70, 1.5, 0, 0, net.minecraft.world.entity.EntityType.ZOMBIE, 0, net.minecraft.world.phys.Vec3.ZERO, 0), () -> List.of());
+            var e = (net.minecraft.world.entity.LivingEntity) stage.getEntity(id);
+            ABOUT.add(id);
+            if (i == 0) say("hurt_animation", new ClientboundHurtAnimationPacket(id, 90f), () -> List.of("hurt " + e.hurtTime));
+            else say("damage_event", new ClientboundDamageEventPacket(e, stage.damageSources().generic()), () -> List.of("hurt " + e.hurtTime, "kick " + part(e.walkAnimation.speed(1))));
+        }
+
         for (long n : new long[] { 0, 7, -1, 123456789012L })
             say("keep_alive", new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(n), () -> List.of());
         for (int n : new int[] { 0, 7, -1, 2000000000 })
@@ -332,6 +390,15 @@ public class AskHandles {
             return (float) to.getDouble(e);
         } catch (Exception x) { throw new RuntimeException(x); }
     }
+
+    static ClientboundPlayerInfoUpdatePacket playerInfo(EnumSet<ClientboundPlayerInfoUpdatePacket.Action> actions, ClientboundPlayerInfoUpdatePacket.Entry entry) {
+        var packet = new ClientboundPlayerInfoUpdatePacket(actions, List.<net.minecraft.server.level.ServerPlayer>of());
+        try { Vanilla.set(packet, ClientboundPlayerInfoUpdatePacket.class, "entries", List.of(entry)); } catch (Exception e) { throw new RuntimeException(e); }
+        return packet;
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T> int statId(net.minecraft.stats.Stat<T> stat) { return stat.getType().getRegistry().getId(stat.getValue()); }
 
     static Object centre(Object of, String name) throws Exception { var f = of.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(of); }
     /** What the next packet is about, for the client's values to be read by. */
