@@ -278,10 +278,10 @@ final class Drawing implements MultiBufferSource {
                 for (int i = 0; i < (even ? 1 : 4); i++) { int[] l = b.look.get(f[i]); o.writeInt(l[0]); o.writeByte(l[1]); o.writeByte(l[2]); o.writeByte(l[3]); o.writeByte(l[4]); }
                 for (int i : f) {
                     float[] p = b.at.get(i);
-                    for (int k = 0; k < 3; k++) o.writeShort(Math.clamp(Math.round(p[k] * 1024), -32768, 32767));
+                    for (int k = 0; k < 3; k++) o.writeInt(Math.round(p[k] * 1024)); // an arrow falls 73 blocks in three seconds
                     float u = p[3], v = p[4];
                     if (sprite != null) { u = (u - sprite.getU0()) / (sprite.getU1() - sprite.getU0()); v = (v - sprite.getV0()) / (sprite.getV1() - sprite.getV0()); }
-                    o.writeShort(Math.clamp(Math.round(u * 8192), -32768, 32767)); o.writeShort(Math.clamp(Math.round(v * 8192), -32768, 32767));
+                    o.writeInt(Math.round(u * 8192)); o.writeInt(Math.round(v * 8192));
                 }
                 under.add(b.under.get(f[0]));
                 n++;
@@ -370,6 +370,7 @@ final class AskEntities {
             if (!(e instanceof LeashFenceKnotEntity)) Vanilla.call(HangingEntity.class, e, "setDirection", Direction.SOUTH);
         }
         if (e instanceof FallingBlockEntity) Vanilla.set(e, FallingBlockEntity.class, "blockState", Blocks.SAND.defaultBlockState());
+        if (e instanceof net.minecraft.world.entity.monster.ZombieVillager z) z.setVillagerData(z.getVillagerData().setProfession(net.minecraft.world.entity.npc.VillagerProfession.NONE)); // it starts with one drawn by lot
         if (e instanceof ItemEntity i) i.setItem(new ItemStack(Items.DIAMOND));
         return e;
     }
@@ -460,10 +461,16 @@ final class AskEntities {
     /** Keeps a case when it draws something no kept case of this entity drew, and draws the same every time it is asked. */
     static boolean keep(Case c, Set<String> seen) {
         try {
-            byte[] once = c.draw();
-            if (once == null || once.length <= 4 && !c.kind.equals("standing")) return false;
+            byte[] once = null;
+            // A horse flicks its tail once in a while: what is seldom otherwise is asked again, what always is has no one answer.
+            for (int tries = 0, same = 0; same < (c.ticks > 0 ? 7 : 2); ) {
+                byte[] now = c.draw();
+                if (now == null || now.length <= 4 && !c.kind.equals("standing")) return false;
+                if (once != null && Arrays.equals(once, now)) { same++; continue; }
+                if (tries++ == 5) { drop("differs each time it is asked", c.type.toShortString() + " " + c.kind); return false; }
+                once = now; same = 0;
+            }
             if (!seen.add(Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-1").digest(once)))) return false;
-            for (int i = 0; i < (c.ticks > 0 ? 7 : 2); i++) if (!Arrays.equals(once, c.draw())) { drop("differs each time it is asked", c.type.toShortString() + " " + c.kind); return false; }
             c.drawn = once;
             kept.add(c);
             return true;
