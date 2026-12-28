@@ -215,13 +215,16 @@ priv fn dress(layer: u64, mut poses: Vec<ModelPose>, over: str, under: str) {
     poses[model_part(layer, over)] = poses[model_part(layer, under)]
 }
 
-/// `PiglinModel.setupAnim` for a piglin standing about, over `HumanoidModel`'s head, legs and arm bob.
+/// `PiglinModel.setupAnim` for a piglin walking or standing, over `HumanoidModel`'s head, limbs and arm bob.
 /// @derived net/minecraft/client/model/PiglinModel.setupAnim & AnimationUtils.bobModelPart
-priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, swing: f32, head_x: f32, head_y: f32, zombified: bool) {
+priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, head_x: f32, head_y: f32, zombified: bool) {
     turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
-    let flap = age * 0.1f32 * 1.2f32
-    turn_part(layer, mut poses, "left_ear", 0.0f32, 0.0f32, -0.5235988f32 - model_cos(flap) * 0.08f32)
-    turn_part(layer, mut poses, "right_ear", 0.0f32, 0.0f32, 0.5235988f32 + model_cos(age * 0.1f32) * 0.08f32)
+    // The ears flap with time and with the walk, wider the faster it goes.
+    let flap = age * 0.1f32 + g.swing * 0.5f32
+    let wide = 0.08f32 + g.amount * 0.4f32
+    turn_part(layer, mut poses, "left_ear", 0.0f32, 0.0f32, -0.5235988f32 - model_cos(flap * 1.2f32) * wide)
+    turn_part(layer, mut poses, "right_ear", 0.0f32, 0.0f32, 0.5235988f32 + model_cos(flap) * wide)
+    let stride = model_cos(g.swing * 0.6662f32) * g.amount
     let roll = model_cos(age * 0.09f32) * 0.05f32 + 0.05f32
     let nod = model_sin(age * 0.067f32) * 0.05f32
     if zombified {
@@ -230,11 +233,11 @@ priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, swing: f32,
         turn_part(layer, mut poses, "right_arm", reach + nod, -0.1f32, roll)
         turn_part(layer, mut poses, "left_arm", reach - nod, 0.1f32, -roll)
     } else {
-        turn_part(layer, mut poses, "right_arm", -swing + nod, 0.0f32, roll)
-        turn_part(layer, mut poses, "left_arm", swing - nod, 0.0f32, -roll)
+        turn_part(layer, mut poses, "right_arm", -stride + nod, 0.0f32, roll)
+        turn_part(layer, mut poses, "left_arm", stride - nod, 0.0f32, -roll)
     }
-    turn_part(layer, mut poses, "right_leg", swing, 0.005f32, 0.005f32)
-    turn_part(layer, mut poses, "left_leg", -swing, -0.005f32, -0.005f32)
+    turn_part(layer, mut poses, "right_leg", stride * 1.4f32, 0.005f32, 0.005f32)
+    turn_part(layer, mut poses, "left_leg", -stride * 1.4f32, -0.005f32, -0.005f32)
     dress(layer, mut poses, "hat", "head")
     for (over, under) in [("right_sleeve", "right_arm"), ("left_sleeve", "left_arm"), ("right_pants", "right_leg"), ("left_pants", "left_leg"), ("jacket", "body")] {
         dress(layer, mut poses, over, under)
@@ -464,8 +467,8 @@ pub fn emit_vanilla_model_mob(
     if et == ENTITY_TYPE_HOGLIN || et == ENTITY_TYPE_ZOGLIN {
         let l = MODEL_HOGLIN
         let poses = model_poses(l)
-        let swing = std.f32.sin(ent.walk_phase) * 0.42f32
-        let ear = swing
+        let g = gait(ent)
+        let ear = g.amount * model_sin(g.swing)
         for (name, lean) in [("right_ear", -0.6981317f32 - ear), ("left_ear", 0.6981317f32 + ear)] {
             let p = poses[model_part(l, name)]
             turn_part(l, mut poses, name, p.xr, p.yr, lean)
@@ -475,8 +478,8 @@ pub fn emit_vanilla_model_mob(
         place_part(l, mut poses, "head", head.x, 2.0f32, head.z)
         let mane = poses[model_part(l, "mane")]
         place_part(l, mut poses, "mane", mane.x, mane.y, -7.0f32)
-        let front = swing
-        let other = -swing
+        let front = model_cos(g.swing) * 1.2f32 * g.amount
+        let other = -front
         for (name, x) in [("right_front_leg", front), ("left_front_leg", other), ("right_hind_leg", other), ("left_hind_leg", front)] {
             turn_part(l, mut poses, name, x, 0.0f32, 0.0f32)
         }
@@ -540,7 +543,7 @@ pub fn emit_vanilla_model_mob(
             else if et == ENTITY_TYPE_PIGLIN_BRUTE { (MODEL_PIGLIN_BRUTE, ENTITY_SHEET_PIGLIN_BRUTE_X, ENTITY_SHEET_PIGLIN_BRUTE_Y) }
             else { (MODEL_ZOMBIFIED_PIGLIN, ENTITY_SHEET_ZOMBIFIED_PIGLIN_X, ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y) }
         let poses = model_poses(l)
-        pose_piglin(l, mut poses, age, std.f32.sin(ent.walk_phase) * 0.42f32, head_x, head_y, et == ENTITY_TYPE_ZOMBIFIED_PIGLIN)
+        pose_piglin(l, mut poses, age, gait(ent), head_x, head_y, et == ENTITY_TYPE_ZOMBIFIED_PIGLIN)
         // Out of the Nether a piglin is turning into a zombified one, and shakes.
         if et != ENTITY_TYPE_ZOMBIFIED_PIGLIN && dimension != DIM_NETHER { yaw += model_cos((age - 1.0f32) * 3.25f32) * pi * 0.4f32 }
         return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(sx, sy, 64u32, 64u32), sky8, blk8))

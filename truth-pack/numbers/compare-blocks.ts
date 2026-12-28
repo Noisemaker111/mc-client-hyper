@@ -169,10 +169,12 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
       }
       // What found no partner: the nearest of ours facing the same way is the same quad in the wrong place.
       const spare = own.filter((q) => !q.used);
+      // Nor can anything else be said of it: the other checks wait for the same cause.
+      const lost = (t: Quad, what: string, detail: string) => { for (const check of ["shape", "texture", "tint", "shade", "light", "layer"]) if (check !== "shade" || !t.fluid) wrong(check, what, check === "shape" ? detail : `cannot be told: ${detail}`, t.fluid); };
       for (const t of left) {
         const same = spare.filter((q) => !q.used && q.sprite === t.sprite).map((q) => ({ q, d: apart(t, q) })).sort((a, b) => a.d - b.d)[0];
-        if (same && same.d < 0.5) { same.q.used = true; wrong("shape", "quad in the wrong place", `${t.sprite} ${show(t.pos)}, ours ${show(same.q.pos)}`, t.fluid); }
-        else wrong("shape", "quad missing", `${t.sprite} ${show(t.pos)}`, t.fluid);
+        if (same && same.d < 0.5) { same.q.used = true; lost(t, "quad in the wrong place", `${t.sprite} ${show(t.pos)}, ours ${show(same.q.pos)}`); }
+        else lost(t, "quad missing", `${t.sprite} ${show(t.pos)}`);
       }
       if (!byRenderer) for (const q of spare) if (!q.used) wrong("shape", "quad vanilla does not draw", `${q.sprite} ${show(q.pos)}`, q.fluid);
     }
