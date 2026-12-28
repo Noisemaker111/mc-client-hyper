@@ -67,7 +67,13 @@ public class AskList {
         "sends play/cookie_response",
         "sends handshake/intention");
     /** What the sends family has the client's own senders say, to compare with vanilla's bytes. */
-    static final Set<String> SAID = Set.of("sends play/chat_command",
+    static final Set<String> SAID = Set.of("sends play/move_player_pos",
+        "sends play/move_player_rot",
+        "sends play/move_player_status_only",
+        "sends play/move_vehicle",
+        "sends play/player_abilities",
+        "sends play/player_input",
+        "sends play/chat_command",
         "sends play/client_command",
         "sends play/command_suggestion",
         "sends play/container_button_click",
