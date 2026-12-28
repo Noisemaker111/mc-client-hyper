@@ -667,14 +667,16 @@ priv fn breeze_poses(l: u64, ent: RemoteEntity, age: f32) -> Vec<ModelPose> {
 /// The wind is unlit by faces, drawn from both sides and scrolls 0.02 of its texture a tick.
 /// @derived net/minecraft/client/renderer/entity/BreezeRenderer & layers/BreezeWindLayer & layers/BreezeEyesLayer
 pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
-    let age = anim_time_sec * 20.0f32
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        // `tickCount + partialTick`.
+        let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
         let first_mesh = mesh.vertices.len()
-        let first_translucent = translucent.vertices.len()
         if ent.entity_type == ENTITY_TYPE_WIND_CHARGE || ent.entity_type == ENTITY_TYPE_BREEZE_WIND_CHARGE {
-            append_wind_charge(mut translucent, world, ent, age)
+            let first = translucent.vertices.len()
+            append_wind_charge(mut translucent, world, ent)
+            redden_hurt(mut translucent.vertices, first, ent)
             continue
         }
         if ent.entity_type == ENTITY_TYPE_SHULKER_BULLET {
@@ -697,9 +699,13 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
         let q = render_model(mut mesh.vertices, mut mesh.indices, MODEL_BREEZE, root, poses, model_sheet(ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, 32u32, 32u32), sky8, blk8)
         let eyes = breeze_poses(MODEL_BREEZE, ent, age)
         hide_part(MODEL_BREEZE, mut eyes, "rods"); hide_part(MODEL_BREEZE, mut eyes, "wind_body")
+        let first_eyes = mesh.vertices.len()
         q += render_model(mut mesh.vertices, mut mesh.indices, MODEL_BREEZE, root, eyes, model_sheet(ENTITY_SHEET_BREEZE_EYES_X, ENTITY_SHEET_BREEZE_EYES_Y, 32u32, 32u32), 255u8, 255u8)
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
+        // `BreezeEyesLayer` and `BreezeWindLayer` draw with `NO_OVERLAY`: a hurt breeze's eyes and wind keep their colour.
+        never_redden(mut mesh.vertices, first_eyes)
+        redden_hurt(mut mesh.vertices, first_mesh, ent)
 
         let first = translucent.vertices.len()
         let wind = breeze_poses(MODEL_BREEZE_WIND, ent, age)
@@ -708,17 +714,15 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
         mark_see_through(mut translucent.vertices, first)
         let turns = age * 0.02f32
         let shift = (turns - turns.to_u32().to_f32()) * 128.0f32
-        let added = scroll_wrapped_quads(mut translucent.vertices, mut translucent.indices, first, ENTITY_SHEET_BREEZE_WIND_X, 128u32, shift)
-        translucent.raw_exposed_faces += w + added
-        translucent.greedy_quads += w + added
-        redden_hurt(mut mesh.vertices, first_mesh, ent)
-        redden_hurt(mut translucent.vertices, first_translucent, ent)
+        scroll_quads(mut translucent.vertices, mut translucent.indices, first, shift)
+        translucent.raw_exposed_faces += w
+        translucent.greedy_quads += w
     }
 }
 
 /// `WindChargeRenderer`: two shells spinning against each other, blended, scrolling 0.03 of the texture a tick.
 /// @derived net/minecraft/client/renderer/entity/WindChargeRenderer.render & model/WindChargeModel.setupAnim
-priv fn append_wind_charge(mut translucent: ChunkMesh, world: VoxelWorld, ent: RemoteEntity, age: f32) {
+priv fn append_wind_charge(mut translucent: ChunkMesh, world: VoxelWorld, ent: RemoteEntity) {
     let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32()), floor_f32_to_i32(ent.z.to_f32()))
     let own = ent.age.to_f32() + 1.0f32
     let l = MODEL_WIND_CHARGE
@@ -731,10 +735,10 @@ priv fn append_wind_charge(mut translucent: ChunkMesh, world: VoxelWorld, ent: R
     let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
     let q = render_model(mut translucent.vertices, mut translucent.indices, l, root, poses, model_sheet(ENTITY_SHEET_WIND_CHARGE_X, ENTITY_SHEET_WIND_CHARGE_Y, 64u32, 32u32), vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
     mark_see_through(mut translucent.vertices, first)
-    let turns = age * 0.03f32
-    let added = scroll_wrapped_quads(mut translucent.vertices, mut translucent.indices, first, ENTITY_SHEET_WIND_CHARGE_X, 64u32, (turns - turns.to_u32().to_f32()) * 64.0f32)
-    translucent.raw_exposed_faces += q + added
-    translucent.greedy_quads += q + added
+    let turns = (own + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)) * 0.03f32
+    scroll_quads(mut translucent.vertices, mut translucent.indices, first, (turns - turns.to_u32().to_f32()) * 64.0f32)
+    translucent.raw_exposed_faces += q
+    translucent.greedy_quads += q
 }
 
 /// Says the vertices from `first` on blend (`entity_translucent`), keeping their texture's own alpha.
@@ -797,53 +801,21 @@ pub fn append_allay_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_tim
     }
 }
 
-/// Slides the u of the unshaded quads from `first` on by `shift` pixels, splitting any that run off the
-/// right edge of their `width`-pixel texture (an atlas tile cannot repeat). Returns the quads added.
-priv fn scroll_wrapped_quads(mut verts: Vec<Vertex>, mut inds: Vec<u32>, first: u64, sheet_x: u32, width: u32, shift: f32) -> u64 {
-    let aw = ATLAS_WIDTH.to_f32()
-    let left = sheet_x.to_f32() / aw
-    let span = width.to_f32() / aw
-    let right = left + span
-    let by = shift / aw
-    let end = verts.len()
-    let added = 0u64
+/// Slides the u of the quads from `first` on by `shift` pixels, into the second copy of their texture, and draws
+/// each from both sides (`breezeWind` culls nothing).
+priv fn scroll_quads(mut verts: Vec<Vertex>, mut inds: Vec<u32>, first: u64, shift: f32) {
+    let by = shift / ATLAS_WIDTH.to_f32()
     let at = first
-    while at + 3u64 < end {
-        let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+    while at + 3u64 < verts.len() {
         for k in 0u64..4u64 {
             let v = verts[at + k]
-            verts[at + k] = Vertex { x: v.x, y: v.y, z: v.z, u: v.u + by, v: v.v, tile_id: v.tile_id, packed_color: col, packed_meta: v.packed_meta }
-        }
-        // Corner order is (right, left, left, right) in u.
-        let p0 = verts[at]; let p1 = verts[at + 1u64]; let p2 = verts[at + 2u64]; let p3 = verts[at + 3u64]
-        if p1.u >= right {
-            for k in 0u64..4u64 {
-                let v = verts[at + k]
-                verts[at + k] = Vertex { x: v.x, y: v.y, z: v.z, u: v.u - span, v: v.v, tile_id: v.tile_id, packed_color: v.packed_color, packed_meta: v.packed_meta }
-            }
-        } else if p0.u > right {
-            let f = (right - p1.u) / (p0.u - p1.u)
-            let top = vertex_between(p1, p0, f, right)
-            let bottom = vertex_between(p2, p3, f, right)
-            verts[at] = top
-            verts[at + 3u64] = bottom
-            let base = verts.len().to_u32()
-            verts.push(Vertex { x: p0.x, y: p0.y, z: p0.z, u: p0.u - span, v: p0.v, tile_id: p0.tile_id, packed_color: p0.packed_color, packed_meta: p0.packed_meta })
-            verts.push(Vertex { x: top.x, y: top.y, z: top.z, u: left, v: top.v, tile_id: top.tile_id, packed_color: top.packed_color, packed_meta: top.packed_meta })
-            verts.push(Vertex { x: bottom.x, y: bottom.y, z: bottom.z, u: left, v: bottom.v, tile_id: bottom.tile_id, packed_color: bottom.packed_color, packed_meta: bottom.packed_meta })
-            verts.push(Vertex { x: p3.x, y: p3.y, z: p3.z, u: p3.u - span, v: p3.v, tile_id: p3.tile_id, packed_color: p3.packed_color, packed_meta: p3.packed_meta })
-            for n in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { inds.push(base + n) }
-            added += 1u64
+            v.u += by
+            verts[at + k] = v
         }
         let base = at.to_u32()
         for n in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { inds.push(base + n) }
         at += 4u64
     }
-    added
-}
-
-priv fn vertex_between(a: Vertex, b: Vertex, f: f32, u: f32) -> Vertex {
-    Vertex { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f, u, v: a.v, tile_id: a.tile_id, packed_color: a.packed_color, packed_meta: a.packed_meta }
 }
 
 /// `DyeColor.getTextureDiffuseColor`.
