@@ -1213,7 +1213,8 @@ priv fn humanoid_anim(ent: RemoteEntity) -> MobAnimPose {
     if et == ENTITY_TYPE_PLAYER { return default_mob_anim(head_y, swing * 0.40f32) }
     let anim = default_mob_anim(head_y, swing)
     if et == ENTITY_TYPE_SKELETON || et == ENTITY_TYPE_STRAY || et == ENTITY_TYPE_BOGGED || et == ENTITY_TYPE_WITHER_SKELETON {
-        // `ArmPose.BOW_AND_ARROW`
+        // `ArmPose.BOW_AND_ARROW`, only while `Mob.isAggressive`; a resting skeleton's arms hang.
+        if (ent.villager_prof & 0x04u8) == 0u8 { return anim }
         anim.r_arm_x = -1.5707963f32
         anim.r_arm_y = -0.1f32 + head_y
         anim.r_arm_z = 0.0f32
@@ -1323,11 +1324,7 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     if ent.gear == 0u16 { return 0u64 }
     let et = ent.entity_type
     let stand = et == ENTITY_TYPE_ARMOR_STAND
-    let s: f32 = if et == ENTITY_TYPE_PLAYER { 0.9375f32 } else { 1.0f32 }
-    let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
-        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
-        .mul(Pose4.scaling(-s, -s, s))
-        .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+    let root = biped_root_pose(ent)
     let anim = humanoid_anim(ent)
     let q: u64 = 0u64
     for slot in 0u32..4u32 {
@@ -1415,12 +1412,106 @@ pub fn worn_armor_material(item_id: i32) -> u16 {
     else { 0u16 }
 }
 
-priv fn rot_y_item_pt(cx: f32, cy: f32, cz: f32, lx: f32, ly: f32, lz: f32, sy: f32, cy_r: f32) -> (f32, f32, f32) {
-    (cx + lx * cy_r + lz * sy, cy + ly, cz - lx * sy + lz * cy_r)
+priv fn biped_root_pose(ent: RemoteEntity) -> Pose4 {
+    // `PlayerRenderer.scale`
+    let s: f32 = if ent.entity_type == ENTITY_TYPE_PLAYER { 0.9375f32 } else { 1.0f32 }
+    Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
+        .mul(Pose4.scaling(-s, -s, s))
+        .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
 }
 
-/// Emits a rotating, gently bobbing 3D miniature block cube (`0.28` blocks) for a dropped
-/// `minecraft:item` entity sampled straight from `BakedRegistry`.
+/// `ItemInHandLayer.renderArmWithItem` for one hand: the item hangs from the posed arm and takes its
+/// model's `thirdperson_*hand` display transform; the left hand mirrors it.
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer & net/minecraft/client/renderer/block/model/ItemTransform.apply
+priv fn emit_hand_item(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, item: u16, left: bool,
+    reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    if item == 0u16 { return 0u64 }
+    let id = item.to_u32().to_u64().to_i32()
+    let trident = id == ITEM_ID_TRIDENT
+    let shield = id == ITEM_ID_SHIELD
+    let (tile, block) = reg.item_visual(id)
+    if !trident && !shield && tile == 0u32 && block == 0u16 { return 0u64 }
+    let kind: u64 = if trident { HELD_TRIDENT }
+        else if shield { HELD_SHIELD }
+        else if tile == 0u32 { HELD_BLOCK }
+        else if item.to_u64() < reg.handheld_items.len() && reg.handheld_items[item.to_u64()] { HELD_HANDHELD }
+        else { HELD_GENERATED }
+    let index = kind * 2u64 + if left { 1u64 } else { 0u64 }
+    if index >= reg.held_transforms.len() { return 0u64 }
+    let disp = reg.held_transforms[index]
+    // A model without its own left-hand entry uses the right-hand one.
+    if !disp.loaded { disp = reg.held_transforms[kind * 2u64] }
+    if left {
+        disp.tx = -disp.tx
+        disp.rot_y = -disp.rot_y
+        disp.rot_z = -disp.rot_z
+    }
+    let stand = ent.entity_type == ENTITY_TYPE_ARMOR_STAND
+    let anim = humanoid_anim(ent)
+    let arm = biped_part_pose(if left { 3u8 } else { 2u8 }, stand)
+    let xr = arm.x_rot + if left { anim.l_arm_x } else { anim.r_arm_x }
+    let yr = arm.y_rot + if left { anim.l_arm_y } else { anim.r_arm_y }
+    let zr = arm.z_rot + if left { anim.l_arm_z } else { anim.r_arm_z }
+    let side: f32 = if left { -1.0f32 } else { 1.0f32 }
+    let pose = biped_root_pose(ent)
+        .apply_model_part(arm.x, arm.y, arm.z, xr, yr, zr)
+        .mul(Pose4.rot_x(-1.5707963f32))
+        .mul(Pose4.rot_y(3.1415927f32))
+        .mul(Pose4.translation(side / 16.0f32, 0.125f32, -0.625f32))
+        .apply_item_transform(disp)
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    if trident || shield {
+        // `BlockEntityWithoutLevelRenderer`: `scale(1, -1, -1)` over the entity model.
+        let model = pose.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
+        if shield {
+            return emit_extra_uv_box(mut verts, mut inds, model, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
+                + emit_extra_uv_box(mut verts, mut inds, model, [26, 0, -1, -3, -1, 2, 6, 6], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
+        }
+        // `TridentModel.createLayer`: pole, crossbar and three tines (boxes on half pixels in x and z).
+        let half = model.mul(Pose4.translation(-0.5f32 / 16.0f32, 0.0f32, -0.5f32 / 16.0f32))
+        let boxes: [[i32; 8]; 5] = [
+            [0, 6, 0, 2, 0, 1, 25, 1],
+            [4, 0, -1, 0, 0, 3, 2, 1],
+            [4, 3, -2, -3, 0, 1, 4, 1],
+            [0, 0, 0, -4, 0, 1, 4, 1],
+            [4, 3, 2, -3, 0, 1, 4, 1],
+        ]
+        let q: u64 = 0u64
+        for i in 0u64..boxes.len() {
+            q += emit_extra_uv_box(mut verts, mut inds, half, boxes[i], TRIDENT_SHEET_X, TRIDENT_SHEET_Y, sky8, blk8, false)
+        }
+        return q
+    }
+    if tile > 0u32 {
+        return emit_item_model_generator_mesh(pose, tile, sky8, blk8, reg, mut verts, mut inds)
+    }
+    append_posed_block_model(mut verts, mut inds, reg, block, pose, sky8, blk8)
+}
+
+/// Both hands of one biped. A skeleton's bow is emitted with its body.
+pub fn emit_held_items(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    let main: u16 = if ent.entity_type == ENTITY_TYPE_SKELETON && ent.main_item == 801u16 { 0u16 } else { ent.main_item }
+    emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
+        + emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+}
+
+priv const ITEM_ID_SHIELD: i32 = 1_162
+priv const ITEM_ID_TRIDENT: i32 = 1_188
+/// `BakedRegistry.held_transforms` holds a (right, left) pair for each of these, in this order.
+pub const HELD_GENERATED: u64 = 0u64
+pub const HELD_HANDHELD: u64 = 1u64
+pub const HELD_TRIDENT: u64 = 2u64
+pub const HELD_SHIELD: u64 = 3u64
+pub const HELD_BLOCK: u64 = 4u64
+/// `entity/trident.png`
+pub const TRIDENT_SHEET_X: u32 = 256u32
+pub const TRIDENT_SHEET_Y: u32 = 3_136u32
+
+/// A dropped `minecraft:item`: bobbing and spinning, its model under the `ground` display transform
+/// (`item/generated`: up 2px at half size; `block/block`: up 3px at quarter size).
 /// @derived net/minecraft/client/renderer/entity/ItemEntityRenderer.render
 priv fn emit_dropped_item_entity(
     mut verts: Vec<Vertex>,
@@ -1431,40 +1522,24 @@ priv fn emit_dropped_item_entity(
     sky8: u8,
     blk8: u8,
 ) -> u64 {
-    // An item this client has no block for draws nothing rather than someone else's cube.
-    if ent.item_state == STATE_AIR { return 0u64 }
-    let st = ent.item_state
-    let m = reg.model_for_state(st)
-    let cx = ent.x.to_f32()
-    let cy = ent.y.to_f32() + 0.24f32 + std.f32.sin(anim_time_sec * 3.0f32 + ent.entity_id.to_f32()) * 0.08f32
-    let cz = ent.z.to_f32()
-    let ang = anim_time_sec * 1.4f32 + ent.entity_id.to_f32() * 0.7f32
-    let sy = std.f32.sin(ang)
-    let cy_r = std.f32.cos(ang)
-    let hs: f32 = 0.14f32
-
-    let (tr, tg, tb) = reg.biomes.tint_for_mode(BIOME_PLAINS, m.tint_mode)
-    let side_tinted = m.overlay_side_tile == 0u32
-    let sr = if side_tinted { tr } else { 255u8 }
-    let sg = if side_tinted { tg } else { 255u8 }
-    let sb = if side_tinted { tb } else { 255u8 }
-
-    let p000 = rot_y_item_pt(cx, cy, cz, -hs, -hs, -hs, sy, cy_r)
-    let p001 = rot_y_item_pt(cx, cy, cz, -hs, -hs,  hs, sy, cy_r)
-    let p010 = rot_y_item_pt(cx, cy, cz, -hs,  hs, -hs, sy, cy_r)
-    let p011 = rot_y_item_pt(cx, cy, cz, -hs,  hs,  hs, sy, cy_r)
-    let p100 = rot_y_item_pt(cx, cy, cz,  hs, -hs, -hs, sy, cy_r)
-    let p101 = rot_y_item_pt(cx, cy, cz,  hs, -hs,  hs, sy, cy_r)
-    let p110 = rot_y_item_pt(cx, cy, cz,  hs,  hs, -hs, sy, cy_r)
-    let p111 = rot_y_item_pt(cx, cy, cz,  hs,  hs,  hs, sy, cy_r)
-
-    push_lit_quad(mut verts, mut inds, p010, p011, p111, p110, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(0u32), 0u32, PASS_CUTOUT, true, true, tr, tg, tb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p001, p000, p100, p101, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(1u32), 1u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p111, p101, p100, p110, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(2u32), 2u32, PASS_CUTOUT, true, true, sr, sg, sb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p010, p000, p001, p011, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(3u32), 3u32, PASS_CUTOUT, true, true, sr, sg, sb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p011, p001, p101, p111, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(4u32), 4u32, PASS_CUTOUT, true, true, sr, sg, sb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p110, p100, p000, p010, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(5u32), 5u32, PASS_CUTOUT, true, true, sr, sg, sb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    6u64
+    // An item this client has no model for draws nothing rather than someone else's cube.
+    let shown = reg.resolve_item_state(ent.item_state)
+    if shown == STATE_AIR { return 0u64 }
+    let flat = shown >= 30_000u16
+    let scale: f32 = if flat { 0.5f32 } else { 0.25f32 }
+    let lift: f32 = if flat { 2.0f32 } else { 3.0f32 }
+    // `ItemEntity.bobOffs` is a client-side random phase; the entity id stands in for it.
+    let phase = ent.entity_id.to_f32() * 0.7f32
+    let bob = std.f32.sin(anim_time_sec * 2.0f32 + phase) * 0.1f32 + 0.1f32
+    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + bob + 0.25f32 * scale, ent.z.to_f32())
+        .mul(Pose4.rot_y(anim_time_sec + phase))
+        .mul(Pose4.translation(0.0f32, lift / 16.0f32, 0.0f32))
+        .mul(Pose4.scaling(scale, scale, scale))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    if flat {
+        return emit_item_model_generator_mesh(pose, (shown - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
+    }
+    append_posed_block_model(mut verts, mut inds, reg, shown, pose, sky8, blk8)
 }
 
 // -----------------------------------------------------------------------------
