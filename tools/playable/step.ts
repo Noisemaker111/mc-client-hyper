@@ -163,13 +163,16 @@ async function play(who: "vanilla" | "ours", server: string, name: string): Prom
       for (let i = 0; i < 40; i++) await beat("");
       const remote = await rcon(srv.console, PASSWORD);
       for (const command of step.setup ?? []) await remote.run(command.replaceAll("{u}", NAME));
-      remote.close();
       for (let i = 0; i < 20; i++) await beat("");
       run.from = tick;
-      for (let t = 0; t < step.ticks; t++) run.held.push(await beat((step.press ?? []).filter(([at]) => at === t).map(([, what]) => what).join(" ")));
+      for (let t = 0; t < step.ticks; t++) {
+        for (const [at, command] of step.during ?? []) if (at === t) await remote.run(command.replaceAll("{u}", NAME));
+        run.held.push(await beat((step.press ?? []).filter(([at]) => at === t).map(([, what]) => what).join(" ")));
+      }
+      remote.close();
     } else for (let i = 0; i < 20; i++) await beat("");
   } catch (error) {
-    run.stopped = `${(error as Error).message}; ${readFileSync(join(dir, "client-err.txt"), "utf8").trim().split("\n").slice(-3).join(" | ")}`;
+    run.stopped = `${(error as Error).message}; ${readFileSync(join(dir, "client-err.txt"), "utf8").trim().split("\n").filter((l) => /Exception|Error|Caused/.test(l)).slice(0, 4).join(" | ")}`;
   } finally {
     proc.kill(9);
     wire.close();
@@ -232,7 +235,8 @@ function held(run: Run): string[] {
       if (out.findLast((l) => l.startsWith(`holds ${key} `)) !== said) out.push(said);
     }
   }
-  return out;
+  // Each thing's own changes in order: which of two things a tick shows first is the server's timing.
+  return out.sort((a, b) => a.split(" ")[1]!.localeCompare(b.split(" ")[1]!));
 }
 
 /** The lines only one side has, in order. */
@@ -258,7 +262,7 @@ if (import.meta.main) {
   const theirs = await play("vanilla", server, name), ours = await play("ours", server, name);
   // What vanilla's own client could not do on this server says nothing about ours.
   if (theirs.stopped) { console.error(`vanilla's client ${theirs.stopped.slice(0, 600)}`); process.exit(3); }
-  if (process.env.STEP_WIRE) writeFileSync(process.env.STEP_WIRE, theirs.packets.map((p) => `${p.tick} ${p.to} ${p.state} ${p.id.toString(16)} ${p.body.length}`).join("\n"));
+  if (process.env.STEP_WIRE) for (const [who, run] of [["vanilla", theirs], ["ours", ours]] as const) writeFileSync(`${process.env.STEP_WIRE}.${who}`, run.packets.map((p) => `${p.tick} ${p.to} ${p.state} ${p.id.toString(16)} ${p.body.length} ${p.body.subarray(0, 40).toString("hex")}`).join("\n"));
   const sends = differ(sent(theirs, table, name), sent(ours, table, name));
   const holds = STEPS[name].from === "join" ? [] : differ(held(theirs), held(ours));
   const all = [...(ours.stopped ? [`our client ${ours.stopped}`] : []), ...sends, ...holds];
