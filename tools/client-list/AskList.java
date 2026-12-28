@@ -207,8 +207,11 @@ public class AskList {
         methods("sky renderer", net.minecraft.client.renderer.LevelRenderer.class, "");
         lines.keySet().removeIf(k -> k.startsWith("sky renderer\t") && !k.matches("(?i).*(sky|star|cloud|rain|snow|weather|border|outline|breaking|global|levelevent).*"));
         String[][] sky = { { "renderSnowAndRain", "^weather\\." }, { "tickRain", "^rainfall\\." }, { "renderClouds", "^clouds\\." }, { "buildClouds", "^clouds\\." }, { "playJukeboxSong", "^block-sounds\\.level event 1010/" },
-            { "renderSky", "^sky\\..*/(sky|sun|moon|sunrise|stars|where the stars are|below the horizon)$" }, { "createStars", "^sky\\..*/where the stars are$" }, { "drawStars", "^sky\\..*/where the stars are$" }, { "createLightSky", "^sky\\..*/sky$" }, { "createDarkSky", "^sky\\..*/below the horizon$" }, { "renderEndSky", "^sky\\..*the_end.*/sky$" } };
+            { "renderSky", "^sky\\..*/(sky|sun|moon|sunrise|stars|where the stars are|below the horizon)$" }, { "createStars", "^sky\\..*/where the stars are$" }, { "drawStars", "^sky\\..*/where the stars are$" }, { "createLightSky", "^sky\\..*/sky$" }, { "createDarkSky", "^sky\\..*/below the horizon$" }, { "renderEndSky", "^sky\\..*the_end.*/sky$" },
+            { "globalLevelEvent", "^block-sounds\\.level event (1023|1028|1038)/" } };
         for (String[] w : sky) add("sky renderer", "LevelRenderer." + w[0], "net/minecraft/client/renderer/LevelRenderer." + w[0], w[1]);
+        // `PistonHeadRenderer` is asked among the pistons, not the block entities.
+        add("block entity renderer", "piston", "net/minecraft/client/renderer/blockentity/PistonHeadRenderer", "^pistons\\..*how it is drawn$");
         methods("camera effect", net.minecraft.client.renderer.GameRenderer.class, "");
         lines.keySet().removeIf(k -> k.startsWith("camera effect\t") && !k.matches("(?i)camera effect\tGameRenderer\\.(getFov|tickFov|bobHurt|bobView|getNightVisionScale|getDarkenWorldAmount|displayItemActivation|renderItemActivationAnimation|renderConfusionOverlay|renderItemInHand|pick|checkEntityPostEffect)\t.*"));
     }
