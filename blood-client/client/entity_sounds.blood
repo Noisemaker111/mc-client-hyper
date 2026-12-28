@@ -11,10 +11,13 @@ pub const EVENT_SNIFFER_DIG: u8 = 63u8
 pub struct Rider {
     pub vehicle: i32
     pub underwater: bool
+    pub gliding: bool = false
+    /// How fast this player moves, squared, in blocks a tick.
+    pub rush: f32 = 0.0f32
 }
 
 @derive(Copy, Eq)
-enum Instance { Minecart, Riding, Bee, Guardian, Sniffer }
+enum Instance { Glide, Under, Minecart, Riding, Bee, Guardian, Sniffer }
 
 struct Playing {
     what: Instance
@@ -68,6 +71,8 @@ pub fn EntitySounds.tick(mut s: EntitySounds, mut world: VoxelWorld, me: Rider, 
     let playing = std.mem.take(mut s.playing)
     while (try playing.pop()) is .Ok(p) {
         match p.what {
+            .Glide => tick_glide(move p, me, mut next, mut cues),
+            .Under => tick_under(move p, me, mut next, mut cues),
             .Minecart => tick_minecart(move p, world, mut next, mut cues),
             .Riding => tick_riding(move p, world, me, mut next, mut cues),
             .Bee => tick_bee(move p, world, mut next, mut cues),
@@ -117,6 +122,42 @@ pub fn EntitySounds.tick(mut s: EntitySounds, mut world: VoxelWorld, me: Rider, 
         }
     }
     s.playing = move next
+}
+
+/// A sound of this player's own that goes on: the wind over an elytra, or the deep.
+pub fn EntitySounds.starts(mut s: EntitySounds, name: str, volume: f32, pitch: f32, mut cues: Vec<SoundCue>) {
+    let glides = name == "item.elytra.flying"
+    // The portal's rush plays once.
+    if !glides && name != "ambient.underwater.loop" {
+        cues.push(SoundCue { name: name.clone(), source: SOUND_AMBIENT, volume, pitch, relative: true })
+        return
+    }
+    let p = Playing { what: if glides { .Glide } else { .Under }, entity: 0, name: name.clone(), source: if glides { SOUND_PLAYERS } else { SOUND_AMBIENT }, age: 0.0f32, other: false }
+    // Heard once, however often it is begun.
+    let kept: Vec<Playing> = []
+    while (try s.playing.pop()) is .Ok(q) { if q.what == p.what { end(q, mut cues) } else { kept.push(move q) } }
+    s.playing = move kept
+    begin(mut s.playing, mut cues, move p, 0.0f32, true, true)
+}
+
+/// @derived net/minecraft/client/resources/sounds/ElytraOnPlayerSoundInstance.tick
+fn tick_glide(move p: Playing, me: Rider, mut next: Vec<Playing>, mut cues: Vec<SoundCue>) {
+    p.age += 1.0f32
+    if p.age > 20.0f32 && !me.gliding { end(p, mut cues); return }
+    let volume = if me.rush >= 0.0000001f32 { clamp(me.rush / 4.0f32, 0.0f32, 1.0f32) } else { 0.0f32 }
+    if p.age < 20.0f32 { volume = 0.0f32 } else if p.age < 40.0f32 { volume = volume * ((p.age - 20.0f32) / 20.0f32) }
+    steer(p, volume, if volume > 0.8f32 { 1.0f32 + (volume - 0.8f32) } else { 1.0f32 }, mut cues)
+    next.push(move p)
+}
+
+/// Comes up over two seconds, and goes twice as fast.
+/// @derived net/minecraft/client/resources/sounds/UnderwaterAmbientSoundInstances$UnderwaterAmbientSoundInstance.tick
+fn tick_under(move p: Playing, me: Rider, mut next: Vec<Playing>, mut cues: Vec<SoundCue>) {
+    if p.age < 0.0f32 { end(p, mut cues); return }
+    p.age = if me.underwater { p.age + 1.0f32 } else { p.age - 2.0f32 }
+    if p.age > 40.0f32 { p.age = 40.0f32 }
+    steer(p, clamp(p.age / 40.0f32, 0.0f32, 1.0f32), 1.0f32, mut cues)
+    next.push(move p)
 }
 
 fn bee(id: i32, angry: bool) -> Playing {
