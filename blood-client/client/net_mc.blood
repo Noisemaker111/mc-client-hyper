@@ -3047,7 +3047,7 @@ pub fn apply_player_listing_packet(
                 cur = k2 + ks_len.to_u64()
             }
         }
-        let status = match player_status_by_uuid.lookup(uuid_hex) { .Some(known) => known, .None => PlayerStatus { game_mode: 0, ping: 0, listed: (actions & 0x08u8) == 0u8 } }
+        let status = match player_status_by_uuid.lookup(uuid_hex) { .Some(known) => known.clone(), .None => PlayerStatus { game_mode: 0, ping: 0, listed: (actions & 0x08u8) == 0u8 } }
         if (actions & 0x04u8) != 0u8 {
             let (mode, n1) = mc_read_varint(payload, cur)?
             status.game_mode = mode
@@ -3063,21 +3063,18 @@ pub fn apply_player_listing_packet(
             status.ping = ping
             cur = n1
         }
-        player_status_by_uuid.insert(uuid_hex.clone(), status)
         if (actions & 0x20u8) != 0u8 {
+            // Only the list writes it; the name over the player's head stays their own.
             let (has_dn, n1) = mc_read_u8(payload, cur)?
             cur = n1
+            status.shown = ""
             if has_dn != 0u8 {
                 let (dname, n2) = extract_network_nbt_text(payload, cur)?
                 cur = n2
-                if !dname.is_empty() {
-                    if player_entity_by_uuid.lookup(uuid_hex) is .Some(eid) {
-                        world.set_entity_name(eid, dname)
-                    }
-                    player_names_by_uuid.insert(uuid_hex.clone(), dname)
-                }
+                status.shown = dname
             }
         }
+        player_status_by_uuid.insert(uuid_hex.clone(), status)
         processed += 1u64
     }
     processed
