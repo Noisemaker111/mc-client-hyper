@@ -87,7 +87,7 @@ public class AskList {
         var entities = (Map<?, ?>) Vanilla.get(Drawing.entities, net.minecraft.client.renderer.entity.EntityRenderDispatcher.class, "renderers");
         for (var e : entities.entrySet()) {
             var type = (net.minecraft.world.entity.EntityType<?>) e.getKey();
-            String name = id(BuiltInRegistries.ENTITY_TYPE.getKey(type)), proof = "^entities\\." + quote(name) + " ";
+            String name = id(BuiltInRegistries.ENTITY_TYPE.getKey(type)), proof = (Set.of("fishing_bobber", "lightning_bolt", "text_display").contains(name) ? "^figures\\." : "^entities\\.") + quote(name) + " ";
             rendered(name, "entity renderer", e.getValue(), proof);
             if (e.getValue() instanceof net.minecraft.client.renderer.entity.LivingEntityRenderer<?, ?> living)
                 for (Object layer : (List<?>) Vanilla.get(living, net.minecraft.client.renderer.entity.LivingEntityRenderer.class, "layers")) add("render layer", name + " " + simple(layer.getClass()), path(layer.getClass()), proof);
@@ -184,7 +184,13 @@ public class AskList {
                 case "BiomeAmbientSoundsHandler" -> "^sounds\\..*/(loops|mood|additions)$";
                 case "UnderwaterAmbientSoundHandler", "UnderwaterAmbientSoundInstances" -> "^sounds\\..*/water$";
                 case "BubbleColumnAmbientSoundHandler" -> "^sounds\\..*/bubbles$";
-                default -> "";
+                case "ElytraOnPlayerSoundInstance" -> "^moving-sounds\\.gliding";
+                case "MinecartSoundInstance" -> "^moving-sounds\\.[a-z_]*minecart ";
+                case "RidingMinecartSoundInstance" -> "^moving-sounds\\.(riding a|getting out of a) minecart";
+                case "BeeSoundInstance" -> "^moving-sounds\\.a bee ";
+                case "GuardianAttackSoundInstance" -> "^moving-sounds\\.(elder_)?guardian ";
+                case "SnifferSoundInstance" -> "^moving-sounds\\.a sniffer ";
+                default -> throw new IllegalStateException(c + " is asked nowhere");
             };
             try { methods("ambience", Class.forName("net.minecraft.client.resources.sounds." + c), asked); } catch (ClassNotFoundException e) { throw new IllegalStateException(e); }
         }
@@ -222,6 +228,8 @@ public class AskList {
         // `PistonHeadRenderer` is asked among the pistons, not the block entities.
         add("block entity renderer", "piston", "net/minecraft/client/renderer/blockentity/PistonHeadRenderer", "^pistons\\..*how it is drawn$");
         methods("camera effect", net.minecraft.client.renderer.GameRenderer.class, "");
+        String[][] view = { { "bobView", "stride" }, { "bobHurt", "blow" }, { "tickFov", "width of the view" }, { "getFov", "width of the view" }, { "getNightVisionScale", "night vision" }, { "getDarkenWorldAmount", "a boss's darkness" } };
+        for (String[] v : view) add("camera effect", "GameRenderer." + v[0], path(net.minecraft.client.renderer.GameRenderer.class) + "." + v[0], "^camera\\." + v[1] + ": ");
         lines.keySet().removeIf(k -> k.startsWith("camera effect\t") && !k.matches("(?i)camera effect\tGameRenderer\\.(getFov|tickFov|bobHurt|bobView|getNightVisionScale|getDarkenWorldAmount|displayItemActivation|renderItemActivationAnimation|renderConfusionOverlay|renderItemInHand|pick|checkEntityPostEffect)\t.*"));
     }
 
@@ -289,12 +297,12 @@ public class AskList {
                 if (e.isDirectory()) continue;
                 if (n.startsWith("assets/minecraft/")) {
                     String[] p = n.substring(17).split("/");
-                    add("resource pack kind", p.length == 1 ? p[0] : p.length == 2 ? p[0] : p[0] + "/" + p[1], "assets/minecraft");
+                    pack(p.length == 1 ? p[0] : p.length == 2 ? p[0] : p[0] + "/" + p[1]);
                 }
             }
         }
-        add("resource pack kind", "sounds.json", "assets/minecraft");
-        add("resource pack kind", "sounds", "assets/minecraft");
+        pack("sounds.json");
+        pack("sounds");
         for (var r : RegistryDataLoader.WORLDGEN_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
         for (var r : RegistryDataLoader.DIMENSION_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
         add("data pack kind", "tags", "net/minecraft/tags/TagLoader");
@@ -304,6 +312,8 @@ public class AskList {
         add("data pack kind", "function", "net/minecraft/server/ServerFunctionLibrary");
         add("data pack kind", "structure", "net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager");
     }
+
+    static void pack(String kind) { add("resource pack kind", kind, "assets/minecraft", "^packs\\." + quote(kind) + "/"); }
 
     public static void main(String[] args) throws Exception {
         Vanilla.start();
