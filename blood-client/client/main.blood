@@ -1087,8 +1087,9 @@ priv fn step_hotbar_selection(current: u32, hotbar_key: u32, scroll_delta: i32) 
 }
 
 /// The screen that is up: the book being written in, or else the menu `name`.
-priv fn screen_widgets(draft: BookDraft, author: str, name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions, turned: Vec<str>) -> Option<Vec<UiWidget>> {
+priv fn screen_widgets(draft: BookDraft, commanding: CommandEdit, author: str, name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions, turned: Vec<str>) -> Option<Vec<UiWidget>> {
     if draft.open { return .Some(draft.widgets(author, gui_w, reg)) }
+    if commanding.open { return .Some(command_widgets(commanding, gui_w, gui_h, reg)) }
     menu_widgets(name, words, gui_w, gui_h, scroll, reg, video, turned)
 }
 
@@ -1202,7 +1203,7 @@ priv fn run_interactive_window_client(
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
     let author: str = username.clone()
-    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
+    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let commanding = CommandEdit {}; let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
     if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
     let eye_clock = EyeClock {}
     let trims_told: u64 = 0u64
@@ -1255,8 +1256,15 @@ priv fn run_interactive_window_client(
         }
         let chat_bytes = if puppet.on { puppet.typed() } else { poll_win32_chat_bytes() }
         // A sign being written on takes the keys; Escape closes it and sends what it says.
-        let writing = conn.sign_edit.is_some() || draft.open
-        if draft.open {
+        let writing = conn.sign_edit.is_some() || draft.open || commanding.open
+        if commanding.open {
+            commanding.fill(world, assets.registry)
+            let done = commanding.type_bytes(chat_bytes.view_of())
+            if done != 0 || st.escape_pressed {
+                if done == 1 && (commanding.cart || commanding.told) && connected { connected = conn.send_command_edit(commanding) }
+                commanding.open = false; paused = false
+            }
+        } else if draft.open {
             // Escape leaves the book as it was.
             if draft.type_bytes(chat_bytes.view_of(), assets.registry) || st.escape_pressed { draft.open = false; paused = false }
         } else if writing {
@@ -1326,7 +1334,7 @@ priv fn run_interactive_window_client(
             }
         }
         if paused && st.lmb_clicked {
-            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
+            let shown = screen_widgets(draft, commanding, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
             if shown is .Some(widgets) {
                 let (action, opens) = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
                 focus_press(widgets.view_of(), mut menu_focus, st.cursor_x / 2, st.cursor_y / 2)
@@ -1343,6 +1351,13 @@ priv fn run_interactive_window_client(
                     if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
                 }
                 if action == ACTION_SLIDE { sliding = opens.clone() }
+                if commanding.open && (action == ACTION_TURN || action == ACTION_DONE) {
+                    let (closes, sends) = commanding.press(opens.clone())
+                    if closes {
+                        if sends && connected { connected = conn.send_command_edit(commanding) }
+                        commanding.open = false; paused = false
+                    }
+                }
                 // Done saves the book; signing it saves it too.
                 if draft.open {
                     let signed = action == ACTION_TURN && draft.press(opens.clone())
@@ -1655,6 +1670,13 @@ priv fn run_interactive_window_client(
                     sneaking: own.mover.keys.sneak, gliding: own.mover.gliding, yaw: cam.to_mc_yaw_deg(), pitch: cam.to_mc_pitch_deg(), feet: own.feet(),
                 }
                 let used = conn.start_use(mut world, selected_slot, aim)
+                if used.commands is .Some(opened) {
+                    // What an earlier opening left is not what the server holds now.
+                    if !opened.cart { let _ = world.block_entities.remove(mc_pack_block_pos_1211(opened.x, opened.y, opened.z)) }
+                    let cart = opened.cart
+                    commanding = opened
+                    paused = true; menu_name = if cart { "MinecartCommandBlockEditScreen" } else { "CommandBlockEditScreen" }; menu_turned.clear(); menu_scroll = 0
+                }
                 if used.swing { mining.trigger_swing() }
                 if used.held != 0u8 { use_key.held = used.held; use_key.ticks = 0.0f32; use_key.taken = item_name_of(if used.held == 2u8 { conn.container.off_hand_item() } else { conn.container.hotbar_item(selected_slot) }) }
                 if used.placed is .Some(put) { blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z)) }
@@ -1762,14 +1784,14 @@ priv fn run_interactive_window_client(
             upload_gui_background(jar_bytes.view_of(), conn.container)
         }
         // A screen takes the cursor from the world, and a sign the keys as well.
-        let wanted: i32 = if conn.sign_edit.is_some() || draft.open || (conn.container.kind == CONTAINER_CREATIVE && conn.container.creative.tab == 6u64) || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || switcher.open || credits.open || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
+        let wanted: i32 = if conn.sign_edit.is_some() || draft.open || commanding.open || (conn.container.kind == CONTAINER_CREATIVE && conn.container.creative.tab == 6u64) || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || switcher.open || credits.open || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
         if wanted != window_mode { window_mode = wanted; set_win32_mode(wanted) }
         // A screen newly shown has nothing focused.
         if !paused || menu_name != focused_screen { menu_focus = UiFocus {}; focused_screen = menu_name.clone() }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
         let blur = 0.0f32
         if paused {
-            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
+            let shown = screen_widgets(draft, commanding, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
             if shown is .Some(widgets) {
                 focus_show(mut widgets, menu_focus)
                 if blurs_behind(menu_name, widgets.view_of()) { blur = setting_number(settings.view_of(), "menuBackgroundBlurriness", 5.0f32) }

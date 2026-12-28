@@ -31,31 +31,35 @@ priv fn key(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, text: str, active: b
 
 /// Done and Cancel either side of the middle.
 priv fn footer(mut out: Vec<UiWidget>, cx: i32, y: i32, ready: bool, reg: BakedRegistry) {
-    out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 154, y, w: 150, h: 20, text: ui_lang(reg, "gui.done"), active: ready, action: ACTION_DONE })
-    out.push(UiWidget { kind: WIDGET_BUTTON, x: cx + 4, y, w: 150, h: 20, text: ui_lang(reg, "gui.cancel"), action: ACTION_DONE })
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 154, y, w: 150, h: 20, text: ui_lang(reg, "gui.done"), active: ready, action: ACTION_DONE, opens: "done" })
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: cx + 4, y, w: 150, h: 20, text: ui_lang(reg, "gui.cancel"), action: ACTION_DONE, opens: "cancel" })
 }
 
 priv fn on_off(reg: BakedRegistry, on: bool) -> str { ui_lang(reg, if on { "options.on" } else { "options.off" }) }
 
 /// A command block's buttons wait, greyed, for the server's copy of the block; a minecart's are ready.
-priv fn command_widgets(minecart: bool, turned: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+/// @derived net/minecraft/client/gui/screens/inventory/CommandBlockEditScreen.updateGui
+fn command_widgets(edit: CommandEdit, gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
     let out: Vec<UiWidget> = []
     let cx = gui_w / 2
-    footer(mut out, cx, gui_h / 4 + 132, minecart, reg)
-    let tracking = times(turned, "output") % 2 == 1
-    key(mut out, cx + 130, if minecart { 150 } else { 135 }, 20, if tracking { "X" } else { "O" }, minecart, "output")
-    if !minecart {
-        key(mut out, cx - 154, 165, 100, ui_lang(reg, "advMode.mode.redstone"), false, "")
-        key(mut out, cx - 50, 165, 100, ui_lang(reg, "advMode.mode.unconditional"), false, "")
-        key(mut out, cx + 54, 165, 100, ui_lang(reg, "advMode.mode.redstoneTriggered"), false, "")
+    let ready = edit.cart || edit.told
+    footer(mut out, cx, gui_h / 4 + 132, ready, reg)
+    key(mut out, cx + 130, if edit.cart { 150 } else { 135 }, 20, if edit.track { "O" } else { "X" }, ready, "output")
+    if !edit.cart {
+        let modes = ["advMode.mode.sequence", "advMode.mode.auto", "advMode.mode.redstone"]
+        key(mut out, cx - 154, 165, 100, ui_lang(reg, modes[edit.mode.to_u32().to_u64() % 3u64]), ready, "mode")
+        key(mut out, cx - 50, 165, 100, ui_lang(reg, if edit.conditional { "advMode.mode.conditional" } else { "advMode.mode.unconditional" }), ready, "conditional")
+        key(mut out, cx + 54, 165, 100, ui_lang(reg, if edit.auto { "advMode.mode.autoexec.bat" } else { "advMode.mode.redstoneTriggered" }), ready, "auto")
     }
     out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 20, w: gui_w, h: 9, text: ui_lang(reg, "advMode.setCommand") })
     note(mut out, cx - 149, 40, ui_lang(reg, "advMode.command"))
-    field(mut out, turned, "command", true, cx - 150, 50, 300, "")
-    if !tracking && !minecart { out.push(UiWidget { kind: WIDGET_UNSEEN, x: cx - 150, y: 135, w: 276, h: 20, text: "" }) }
-    if tracking {
+    out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: cx - 150, y: 50, w: 300, h: 20, text: edit.command.clone(), value: 1.0f32, action: ACTION_TURN, opens: "command" })
+    // The last output is not shown before the block has been heard of, unless its button is pressed.
+    let shown = edit.told || !edit.track
+    if !shown && !edit.cart { out.push(UiWidget { kind: WIDGET_UNSEEN, x: cx - 150, y: 135, w: 276, h: 20, text: "" }) }
+    if shown {
         note(mut out, cx - 149, 140, ui_lang(reg, "advMode.previousOutput"))
-        out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: cx - 150, y: 150, w: 276, h: 20, text: "-", active: false })
+        out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: cx - 150, y: 150, w: 276, h: 20, text: if edit.track { edit.output.clone() } else { "-" }, active: false })
     }
     out
 }
@@ -124,8 +128,9 @@ priv fn jigsaw_widgets(turned: [str], gui_w: i32, reg: BakedRegistry) -> Vec<UiW
 
 /// The widgets of a block editor, its buttons pressed as `turned` says; `.None` for any other screen.
 pub fn block_editor_widgets(name: str, turned: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
-    if name == "CommandBlockEditScreen" { return .Some(command_widgets(false, turned, gui_w, gui_h, reg)) }
-    if name == "MinecartCommandBlockEditScreen" { return .Some(command_widgets(true, turned, gui_w, gui_h, reg)) }
+    if name == "CommandBlockEditScreen" || name == "MinecartCommandBlockEditScreen" {
+        return .Some(command_widgets(CommandEdit { cart: name != "CommandBlockEditScreen", track: times(turned, "output") % 2 == 0 }, gui_w, gui_h, reg))
+    }
     if name == "StructureBlockEditScreen" { return .Some(structure_widgets(turned, gui_w, reg)) }
     if name == "JigsawBlockEditScreen" { return .Some(jigsaw_widgets(turned, gui_w, reg)) }
     .None
