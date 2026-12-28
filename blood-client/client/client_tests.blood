@@ -869,16 +869,22 @@ test "timed survival mining and destroy_stage_0..9 cracks" {
     let _ = dug.set_block(3, 64, -2, STATE_DIRT)
     let mining = MiningState.new()
     let hit = RaycastHit { bx: 3, by: 64, bz: -2, nx: 0, ny: 0, nz: 1, face_id: 3, state_id: STATE_DIRT, dist: 2.0f32, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 1.0f32 }
-    let a0 = mining.step_dig(true, .Some(hit), 0.05f32)
-    assert a0 == MiningAction.StartDig { bx: 3, by: 64, bz: -2, face_id: 3 }
-    assert mining.active && mining.stage == 0
-    let _ = mining.step_dig(true, .Some(hit), 0.35f32)
-    assert mining.stage >= 4 && mining.stage <= 6
+    let none: [f64; 32] = [std.f64.NAN; 32]
+    // Dirt takes a bare hand 0.5 hardness times 30 ticks.
+    let each = dig_per_tick(STATE_DIRT, 0, none, 1.0f32, false, true)
+    assert each > 0.0666f32 && each < 0.0667f32
+    let out: Vec<MiningAction> = []
+    mining.pressed = true
+    mining.step_dig(true, .Some(hit), each, mut out)
+    assert out.len() == 2u64 && out[0u64] == MiningAction.StartDig { bx: 3, by: 64, bz: -2, face_id: 3 } && out[1u64] == MiningAction.Swing
+    for _ in 0u64..7u64 { mining.step_dig(true, .Some(hit), each, mut out) }
+    assert mining.active && mining.stage == 5
     let crack = build_block_cracks(dug, make_test_assets().registry, mining.bx, mining.by, mining.bz, mining.stage)
     assert crack.greedy_quads == 6u64 && crack.vertices[0u64].tile_id == TILE_DESTROY_STAGE_0 + mining.stage.to_u32()
-    let a_fin = mining.step_dig(true, .Some(hit), 0.40f32)
-    assert a_fin == MiningAction.FinishDig { bx: 3, by: 64, bz: -2, face_id: 3 }
-    assert !mining.active && mining.stage == -1
+    out.clear()
+    for _ in 0u64..7u64 { mining.step_dig(true, .Some(hit), each, mut out) }
+    assert out[out.len() - 1u64] == MiningAction.FinishDig { bx: 3, by: 64, bz: -2, face_id: 3 }
+    assert !mining.active && mining.stage == -1 && mining.delay == 5u32
 }
 
 test "protocol 767 SetHealth, SetExperience, SystemChat NBT, and PlayerChat decoders" {
