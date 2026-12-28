@@ -1,0 +1,312 @@
+/// Menu screens as widgets: one layout per screen, drawn and clicked from the same list.
+namespace voxel_client
+
+pub const WIDGET_BUTTON: u8 = 0u8
+pub const WIDGET_SLIDER: u8 = 1u8
+/// Centred text in a box.
+pub const WIDGET_TEXT: u8 = 2u8
+/// `PlainTextButton`: text drawn from its own corner.
+pub const WIDGET_PLAIN_TEXT: u8 = 3u8
+pub const WIDGET_ICON_LANGUAGE: u8 = 4u8
+pub const WIDGET_ICON_ACCESSIBILITY: u8 = 5u8
+pub const WIDGET_SCROLLBAR: u8 = 6u8
+/// A text field; `value` 1 is focused.
+pub const WIDGET_EDIT_BOX: u8 = 7u8
+
+pub const ACTION_NONE: u8 = 0u8
+pub const ACTION_BACK_TO_GAME: u8 = 1u8
+/// Opens the screen named in `opens`.
+pub const ACTION_OPEN: u8 = 2u8
+pub const ACTION_DONE: u8 = 3u8
+pub const ACTION_DISCONNECT: u8 = 4u8
+
+pub struct UiWidget {
+    pub kind: u8
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub text: str
+    pub active: bool = true
+    pub action: u8 = 0u8
+    /// A slider's position, 0 to 1.
+    pub value: f32 = 0.0f32
+    pub opens: str = ""
+    /// Inside the scrolling list, which cuts it off at the header and footer.
+    pub listed: bool = false
+}
+
+/// The English string for `key`, or nothing.
+pub fn ui_lang(reg: BakedRegistry, key: str) -> str {
+    try { reg.lang_en_us.get(key)? } catch { std.NotFound { .. } => "" }
+}
+
+priv fn ui_text_width(text: str, reg: BakedRegistry) -> i32 {
+    (mc_text_width(text, 1.0f32, reg) + 0.5f32).to_i32()
+}
+
+priv fn button(x: i32, y: i32, w: i32, text: str, action: u8) -> UiWidget {
+    UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), action }
+}
+
+priv fn opener(x: i32, y: i32, w: i32, text: str, opens: str) -> UiWidget {
+    UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), action: ACTION_OPEN, opens: opens.clone() }
+}
+
+/// @derived net/minecraft/client/gui/screens/TitleScreen.init
+priv fn title_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let top = gui_h / 4 + 48
+    let cx = gui_w / 2
+    let credits = ui_lang(reg, "title.credits")
+    let credits_w = ui_text_width(credits.clone(), reg)
+    let out: Vec<UiWidget> = []
+    out.push(button(cx - 100, top, 200, ui_lang(reg, "menu.singleplayer"), ACTION_NONE))
+    out.push(button(cx - 100, top + 24, 200, ui_lang(reg, "menu.multiplayer"), ACTION_NONE))
+    out.push(button(cx - 100, top + 48, 200, ui_lang(reg, "menu.online"), ACTION_NONE))
+    out.push(UiWidget { kind: WIDGET_ICON_LANGUAGE, x: cx - 124, y: top + 84, w: 20, h: 20, text: "" })
+    out.push(opener(cx - 100, top + 84, 98, ui_lang(reg, "menu.options"), "OptionsScreen"))
+    out.push(button(cx + 2, top + 84, 98, ui_lang(reg, "menu.quit"), ACTION_NONE))
+    out.push(UiWidget { kind: WIDGET_ICON_ACCESSIBILITY, x: cx + 104, y: top + 84, w: 20, h: 20, text: "" })
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: 2, y: gui_h - 10, w: ui_text_width("Minecraft 1.21.1", reg), h: 10, text: "Minecraft 1.21.1" })
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: gui_w - credits_w - 2, y: gui_h - 10, w: credits_w, h: 10, text: credits })
+    out
+}
+
+/// @derived net/minecraft/client/gui/screens/options/OptionsScreen.init
+priv fn options_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let cx = gui_w / 2
+    let (left, right) = (cx - 154, cx + 4)
+    let out: Vec<UiWidget> = []
+    out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 12, w: gui_w, h: 9, text: ui_lang(reg, "options.title") })
+    // The default field of view, 70, is halfway along 30 to 110.
+    out.push(UiWidget { kind: WIDGET_SLIDER, x: left, y: 29, w: 150, h: 20, text: "${ui_lang(reg, "options.fov")}: ${ui_lang(reg, "options.fov.min")}", value: 0.5f32 })
+    out.push(button(right, 29, 150, ui_lang(reg, "options.online"), ACTION_NONE))
+    let keys = ["options.skinCustomisation", "options.sounds", "options.video", "options.controls", "options.language",
+        "options.chat", "options.resourcepack", "options.accessibility", "options.telemetry", "options.credits_and_attribution"]
+    let screens = ["SkinCustomizationScreen", "SoundOptionsScreen", "VideoSettingsScreen", "ControlsScreen", "",
+        "ChatOptionsScreen", "", "AccessibilityOptionsScreen", "", ""]
+    for i in 0u64..keys.len() {
+        let x = if i % 2u64 == 0u64 { left } else { right }
+        let row = (i / 2u64).to_u32().to_i32()
+        let screen = screens[i]
+        out.push(UiWidget { kind: WIDGET_BUTTON, x, y: 91 + row * 24, w: 150, h: 20, text: ui_lang(reg, keys[i]), active: i != 8u64, action: if screen.is_empty() { ACTION_NONE } else { ACTION_OPEN }, opens: screen.clone() })
+    }
+    out.push(button(cx - 100, gui_h - 26, 200, ui_lang(reg, "gui.done"), ACTION_DONE))
+    out
+}
+
+/// `PauseScreen.createPauseMenu` on a server: a two-column grid a quarter of the way down the screen.
+/// @derived net/minecraft/client/gui/screens/PauseScreen.init & createPauseMenu & addFeedbackButtons
+priv fn pause_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    // Cells are 106 wide (98 and 4 of padding each side); the first row carries 50 of top padding.
+    let left = (gui_w - 212) / 2 + 4
+    let right = left + 106
+    let top = (gui_h - 166) / 4
+    let out: Vec<UiWidget> = []
+    out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 40, w: gui_w, h: 9, text: ui_lang(reg, "menu.game") })
+    out.push(button(left, top + 50, 204, ui_lang(reg, "menu.returnToGame"), ACTION_BACK_TO_GAME))
+    out.push(button(left, top + 74, 98, ui_lang(reg, "gui.advancements"), ACTION_NONE))
+    out.push(button(right, top + 74, 98, ui_lang(reg, "gui.stats"), ACTION_NONE))
+    out.push(button(left, top + 98, 98, ui_lang(reg, "menu.sendFeedback"), ACTION_NONE))
+    out.push(button(right, top + 98, 98, ui_lang(reg, "menu.reportBugs"), ACTION_NONE))
+    out.push(opener(left, top + 122, 98, ui_lang(reg, "menu.options"), "OptionsScreen"))
+    out.push(button(right, top + 122, 98, ui_lang(reg, "menu.playerReporting"), ACTION_NONE))
+    out.push(button(left, top + 146, 204, ui_lang(reg, "menu.disconnect"), ACTION_DISCONNECT))
+    out
+}
+
+/// The widgets of screen `name` (vanilla's class name), or `.None` for one not built yet.
+pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    if name == "TitleScreen" { return .Some(title_widgets(gui_w, gui_h, reg)) }
+    if name == "OptionsScreen" { return .Some(options_widgets(gui_w, gui_h, reg)) }
+    if name == "PauseScreen" { return .Some(pause_widgets(gui_w, gui_h, reg)) }
+    if options_list_widgets(name, gui_w, gui_h, scroll, reg) is .Some(list) { return .Some(list) }
+    dialog_widgets(name, words, gui_w, gui_h, reg)
+}
+
+/// The screen that Done or Escape goes back to; `""` closes the menu.
+pub fn menu_parent(name: str, in_world: bool) -> str {
+    if name == "MouseSettingsScreen" { return "ControlsScreen" }
+    if !options_title_key(name).is_empty() { return "OptionsScreen" }
+    if name == "OptionsScreen" { return if in_world { "PauseScreen" } else { "TitleScreen" } }
+    ""
+}
+
+priv fn widget_under(w: UiWidget, mouse_x: i32, mouse_y: i32) -> bool {
+    mouse_x >= w.x && mouse_x < w.x + w.w && mouse_y >= w.y && mouse_y < w.y + w.h
+}
+
+/// What a left click at GUI pixel `(mouse_x, mouse_y)` does, and the screen it opens if it opens one.
+pub fn menu_click(widgets: [UiWidget], mouse_x: i32, mouse_y: i32) -> (u8, str) {
+    for i in 0u64..widgets.len() {
+        if widgets[i].active && widget_under(widgets[i], mouse_x, mouse_y) { return (widgets[i].action, widgets[i].opens.clone()) }
+    }
+    (ACTION_NONE, "")
+}
+
+priv struct MenuCanvas {
+    sw: f32
+    sh: f32
+    scale: f32
+}
+
+priv fn MenuCanvas.gui(c: MenuCanvas) -> (i32, i32) {
+    ((c.sw / c.scale).to_i32(), (c.sh / c.scale).to_i32())
+}
+
+priv fn MenuCanvas.blit(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, w: i32, h: i32, ax: u32, ay: u32, aw: u32, ah: u32) {
+    push_sprite_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, x.to_f32() * c.scale, y.to_f32() * c.scale, w.to_f32() * c.scale, h.to_f32() * c.scale, ax, ay, aw, ah, 1.0f32)
+}
+
+/// A 200x20 widget sprite at any width: three pixels at each end, the middle cut to fit.
+priv fn MenuCanvas.plate(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, w: i32, ax: u32, ay: u32) {
+    if w >= 200 {
+        c.blit(mut mesh, x, y, w, 20, ax, ay, 200u32, 20u32)
+        return
+    }
+    c.blit(mut mesh, x, y, 3, 20, ax, ay, 3u32, 20u32)
+    c.blit(mut mesh, x + 3, y, w - 6, 20, ax + 3u32, ay, (w - 6).to_u32(), 20u32)
+    c.blit(mut mesh, x + w - 3, y, 3, 20, ax + 197u32, ay, 3u32, 20u32)
+}
+
+priv fn MenuCanvas.text(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, text: str, shade: f32, reg: BakedRegistry) {
+    push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, x.to_f32() * c.scale, y.to_f32() * c.scale, c.scale, text, shade, shade, shade, 1.0f32, true, reg)
+}
+
+/// `Screen.renderMenuBackground` and the header and footer rules of a `HeaderAndFooterLayout`.
+/// @derived net/minecraft/client/gui/screens/Screen.renderMenuBackground & renderMenuBackgroundTexture
+priv fn MenuCanvas.backdrop(c: MenuCanvas, mut mesh: HudMesh, gui_w: i32, gui_h: i32, in_world: bool) {
+    let ax = if in_world { SPRITE_INWORLD_MENU_BG_X } else { SPRITE_MENU_BG_X }
+    let y = 0
+    while y < gui_h {
+        let x = 0
+        while x < gui_w {
+            c.blit(mut mesh, x, y, 32, 32, ax, SPRITE_MENU_BG_Y, 16u32, 16u32)
+            x += 32
+        }
+        y += 32
+    }
+}
+
+priv fn MenuCanvas.rule(c: MenuCanvas, mut mesh: HudMesh, y: i32, gui_w: i32, ax: u32, ay: u32) {
+    let x = 0
+    while x < gui_w {
+        c.blit(mut mesh, x, y, 32, 2, ax, ay, OVERLAY_SEP_W, OVERLAY_SEP_H)
+        x += 32
+    }
+}
+
+/// Draws screen `name` over whatever `mesh` already holds, on a window of `width` x `height` at GUI
+/// scale 2. `in_world` is whether a world is behind it.
+/// @derived net/minecraft/client/gui/screens/Screen.render & net/minecraft/client/gui/components/AbstractButton.renderWidget
+pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, height: u32, mouse_x: i32, mouse_y: i32, in_world: bool, reg: BakedRegistry) {
+    let c = MenuCanvas { sw: width.to_f32(), sh: height.to_f32(), scale: 2.0f32 }
+    let (gui_w, gui_h) = ((width / 2u32).to_i32(), (height / 2u32).to_i32())
+    if name == "TitleScreen" {
+        // `LogoRenderer.renderLogo`: `minecraft.png` then `edition.png`.
+        c.blit(mut mesh, gui_w / 2 - 128, 30, 256, 44, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32)
+        c.blit(mut mesh, gui_w / 2 - 64, 67, 128, 14, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32)
+    } else {
+        c.backdrop(mut mesh, gui_w, gui_h, in_world)
+    }
+    if name == "OptionsScreen" {
+        c.rule(mut mesh, 59, gui_w, OVERLAY_HDR_SEP_X, OVERLAY_HDR_SEP_Y)
+        c.rule(mut mesh, gui_h - 33, gui_w, OVERLAY_FTR_SEP_X, OVERLAY_FTR_SEP_Y)
+    }
+    if !options_title_key(name).is_empty() {
+        // `renderListBackground`, its two separators, then the list cut to its own box.
+        let shade = if in_world { SPRITE_INWORLD_LIST_BG_X } else { SPRITE_LIST_BG_X }
+        let y = 33
+        while y < gui_h - 33 {
+            let left = gui_h - 33 - y
+            let tall = if left < 32 { left } else { 32 }
+            let x = 0
+            while x < gui_w {
+                c.blit(mut mesh, x, y, 32, tall, shade, SPRITE_MENU_BG_Y, 16u32, (tall / 2).to_u32())
+                x += 32
+            }
+            y += 32
+        }
+        c.rule(mut mesh, 31, gui_w, OVERLAY_HDR_SEP_X, OVERLAY_HDR_SEP_Y)
+        c.rule(mut mesh, gui_h - 33, gui_w, OVERLAY_FTR_SEP_X, OVERLAY_FTR_SEP_Y)
+    }
+    for i in 0u64..widgets.len() {
+        if !widgets[i].listed { continue }
+        let before = mesh.vertices.len()
+        c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg)
+        clip_quads(mut mesh, before, c.sh, 33.0f32 * c.scale, (gui_h - 33).to_f32() * c.scale)
+    }
+    for i in 0u64..widgets.len() {
+        if !widgets[i].listed { c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg) }
+    }
+}
+
+/// Cuts the upright quads added since vertex `from` to the window rows `top..bottom`, moving their
+/// texture coordinates with their edges.
+priv fn clip_quads(mut mesh: HudMesh, from: u64, sh: f32, top: f32, bottom: f32) {
+    let high = 1.0f32 - (top / sh) * 2.0f32
+    let low = 1.0f32 - (bottom / sh) * 2.0f32
+    let first = from
+    while first + 3u64 < mesh.vertices.len() {
+        let a = mesh.vertices[first]
+        // The vertex across the quad's height, whichever way round the quad was wound.
+        let d = a
+        for k in 1u64..4u64 { if mesh.vertices[first + k].y != a.y { d = mesh.vertices[first + k] } }
+        let span = d.y - a.y
+        for k in 0u64..4u64 {
+            let v = mesh.vertices[first + k]
+            let y = if v.y > high { high } else if v.y < low { low } else { v.y }
+            if y != v.y && span != 0.0f32 {
+                v.v = a.v + (d.v - a.v) * ((y - a.y) / span)
+                v.y = y
+                mesh.vertices[first + k] = v
+            }
+        }
+        first += 4u64
+    }
+}
+
+priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x: i32, mouse_y: i32, reg: BakedRegistry) {
+        let hovered = widget_under(w, mouse_x, mouse_y)
+        let label_w = ui_text_width(w.text.clone(), reg)
+        let shade = if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
+        if w.kind == WIDGET_SCROLLBAR {
+            // The track runs the height of the list; the thumb is the widget's box.
+            let (_, gui_h) = c.gui()
+            c.blit(mut mesh, w.x, 33, 6, gui_h - 66, SPRITE_SCROLLER_BG_X, SPRITE_SCROLLER_Y, 6u32, 32u32)
+            c.blit(mut mesh, w.x, w.y, 6, w.h, SPRITE_SCROLLER_X, SPRITE_SCROLLER_Y, 6u32, 32u32)
+        } else if w.kind == WIDGET_EDIT_BOX {
+            let focused = w.value > 0.5f32
+            c.blit(mut mesh, w.x, w.y, w.w, w.h, SPRITE_TEXT_FIELD_X, if focused { SPRITE_TEXT_FIELD_HOVER_Y } else { SPRITE_TEXT_FIELD_Y }, 200u32, 20u32)
+            c.text(mut mesh, w.x + 4, w.y + 6, w.text, 224.0f32 / 255.0f32, reg)
+            // The cursor after the text, shown before its first blink.
+            if focused { c.text(mut mesh, w.x + 4 + label_w, w.y + 6, "_", 224.0f32 / 255.0f32, reg) }
+        } else if w.kind == WIDGET_TEXT {
+            c.text(mut mesh, w.x + w.w / 2 - label_w / 2, w.y, w.text, shade, reg)
+        } else if w.kind == WIDGET_PLAIN_TEXT {
+            c.text(mut mesh, w.x, w.y, w.text, shade, reg)
+        } else if w.kind == WIDGET_SLIDER {
+            c.plate(mut mesh, w.x, w.y, w.w, SPRITE_WIDGET_SLIDER_X, SPRITE_WIDGET_SLIDER_Y)
+            let knob = w.x + (w.value * (w.w - 8).to_f32()).to_i32()
+            let knob_y = if hovered { SPRITE_WIDGET_HANDLE_HOVER_Y } else { SPRITE_WIDGET_SLIDER_HANDLE_Y }
+            let knob_x = if hovered { SPRITE_WIDGET_HANDLE_HOVER_X } else { SPRITE_WIDGET_SLIDER_HANDLE_X }
+            c.blit(mut mesh, knob, w.y, 8, 20, knob_x, knob_y, 8u32, 20u32)
+            c.text(mut mesh, w.x + w.w / 2 - label_w / 2, w.y + 6, w.text, shade, reg)
+        } else {
+            let (ax, ay) = if !w.active {
+                (SPRITE_WIDGET_BTN_DIS_X, SPRITE_WIDGET_BTN_DIS_Y)
+            } else if hovered {
+                (SPRITE_WIDGET_BTN_HOVER_X, SPRITE_WIDGET_BTN_HOVER_Y)
+            } else {
+                (SPRITE_WIDGET_BTN_X, SPRITE_WIDGET_BTN_Y)
+            }
+            c.plate(mut mesh, w.x, w.y, w.w, ax, ay)
+            if w.kind == WIDGET_ICON_LANGUAGE || w.kind == WIDGET_ICON_ACCESSIBILITY {
+                // `SpriteIconButton$CenteredIcon`: a 15x15 icon.
+                let (ix, iy) = if w.kind == WIDGET_ICON_LANGUAGE { (OVERLAY_ICON_LANG_X, OVERLAY_ICON_LANG_Y) } else { (OVERLAY_ICON_ACCESS_X, OVERLAY_ICON_ACCESS_Y) }
+                c.blit(mut mesh, w.x + 3, w.y + 3, 15, 15, ix, iy, OVERLAY_ICON_SIZE, OVERLAY_ICON_SIZE)
+            } else {
+                c.text(mut mesh, w.x + w.w / 2 - label_w / 2, w.y + 6, w.text, shade, reg)
+            }
+        }
+    }

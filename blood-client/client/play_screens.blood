@@ -500,9 +500,6 @@ pub struct LiveOverlayState {
     pub scoreboard_title: str
     pub scoreboard_entries: Vec<ScoreboardEntry>
     pub online_players: Vec<str>
-    pub title_text: str
-    pub subtitle_text: str
-    pub action_bar_text: str
     pub death_msg: str
     pub player_dead: bool
     pub paused: bool
@@ -595,9 +592,6 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
     let sb_title = ""
     let sb_entries: Vec<ScoreboardEntry> = []
     let online_players: Vec<str> = []
-    let title_text = ""
-    let subtitle_text = ""
-    let action_bar_text = ""
     let death_msg = ""
     for i in 0u64..chat_lines.len() {
         let line = chat_lines[i]
@@ -620,12 +614,6 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
             let seen = false
             for j in 0u64..online_players.len() { if online_players[j] == pname { seen = true; break } }
             if !seen && online_players.len() < 32u64 { online_players.push(pname) }
-        } else if line.starts_with("[Title] ") {
-            title_text = line[8u64..line.len()].clone()
-        } else if line.starts_with("[Subtitle] ") {
-            subtitle_text = line[11u64..line.len()].clone()
-        } else if line.starts_with("[Action] ") {
-            action_bar_text = line[9u64..line.len()].clone()
         } else if line.starts_with("[Death] ") {
             let raw_dm = line[8u64..line.len()].clone()
             let suf = " (Click or Space to Respawn)"
@@ -636,7 +624,7 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
             }
         }
     }
-    LiveOverlayState { scoreboard_title: sb_title, scoreboard_entries: sidebar_rows(sb_entries.view_of()), online_players, title_text, subtitle_text, action_bar_text, death_msg, player_dead, paused, tab_held, attack_strength }
+    LiveOverlayState { scoreboard_title: sb_title, scoreboard_entries: sidebar_rows(sb_entries.view_of()), online_players, death_msg, player_dead, paused, tab_held, attack_strength }
 }
 
 /// Projects live `LiveOverlayState` (death, pause, Tab player list, title/subtitle, action bar)
@@ -646,8 +634,6 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
 pub fn apply_live_overlay_to_hud_state(mut state: HudState, ov: LiveOverlayState) {
     if ov.player_dead {
         // Real DeathScreen is rendered by `append_death_screen_overlay` (no fake boss bar).
-    } else if ov.paused {
-        state.boss_bar = BossBarState { active: true, title: "Game Menu (ESC to Resume)", health_frac: 1.0f32, color: 6, division: 0, flags: 0u8 }
     } else if ov.tab_held {
         let summary = "Online (${ov.online_players.len()}): "
         for i in 0u64..ov.online_players.len() {
@@ -1095,6 +1081,17 @@ pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg:
             || ent.entity_type == ENTITY_TYPE_WITCH
             || ent.entity_type == ENTITY_TYPE_GIANT
             || ent.entity_type == ENTITY_TYPE_ILLUSIONER
+        let beast = ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX
+            || ent.entity_type == ENTITY_TYPE_FOX || ent.entity_type == ENTITY_TYPE_DOLPHIN
+        if beast {
+            let (sky8, blk8) = sample_entity_eye_light(world, ent)
+            let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+            // `AllayRenderer` and `VexRenderer` light these two, and what they hold, as fully as any lamp.
+            let lit = if ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX { 255u8 } else { blk8 }
+            let q = emit_beast_items(mut mesh.vertices, mut mesh.indices, ent, age, reg, sky8, lit)
+            mesh.greedy_quads += q
+            continue
+        }
         // A villager wears only what goes on its head, and holds things in its folded arms.
         let trader = ent.entity_type == ENTITY_TYPE_VILLAGER || ent.entity_type == ENTITY_TYPE_WANDERING_TRADER
         if !is_hum && !trader { continue }
@@ -1102,11 +1099,30 @@ pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg:
         let ent = shaken(world, ent)
         let worn = emit_worn_armor(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
         mesh.greedy_quads += worn
-        if !trader {
+        // A witch wears like a man but holds like a villager.
+        if !trader && ent.entity_type != ENTITY_TYPE_WITCH {
             let held = emit_held_items(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
+            mesh.greedy_quads += held
+        } else {
+            let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+            let at = crossed_arms_frame(ent, age)
+            let held = emit_item_shown(mut mesh.vertices, mut mesh.indices, at, ent.main_item, false, true, reg, sky8, blk8)
             mesh.greedy_quads += held
         }
     }
+}
+
+/// What an allay or a vex has in its hands, and what a fox or a dolphin has in its mouth.
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer, FoxHeldItemLayer & DolphinCarryingItemLayer
+priv fn emit_beast_items(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    if ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX {
+        let q = emit_item_from_hand(mut verts, mut inds, small_hand_frame(ent, age, false), ent.main_item, false, reg, sky8, blk8)
+        return q + emit_item_from_hand(mut verts, mut inds, small_hand_frame(ent, age, true), ent.off_item, true, reg, sky8, blk8)
+    }
+    let at = if ent.entity_type == ENTITY_TYPE_FOX { fox_mouth_frame(ent, age) } else { dolphin_mouth_frame(ent) }
+    emit_item_shown(mut verts, mut inds, at, ent.main_item, false, true, reg, sky8, blk8)
 }
 
 /// Runs the pre-connect interactive Multiplayer Server Picker inside the live Win32 + wgpu window
@@ -1155,109 +1171,10 @@ pub fn run_multiplayer_picker_screen(assets: LoadedVanillaAssets, width: u32, he
     }
 }
 
-/// One Mojang GUI widget bounding rectangle in GUI-scaled coordinates (`AbstractWidget`).
-/// @derived net/minecraft/client/gui/components/AbstractWidget
-pub struct GuiWidgetRect {
-    pub text: str
-    pub x: i32
-    pub y: i32
-    pub w: i32
-    pub h: i32
-}
-
-/// Looks up a translation key in `reg.lang_en_us` (returns `""` if missing).
-/// @derived net/minecraft/locale/Language
-priv fn ui_lang(reg: BakedRegistry, key: str) -> str {
-    try { reg.lang_en_us.get(key)? } catch { std.NotFound { .. } => "" }
-}
-
-/// Computes Vanilla 1.21.1 `TitleScreen.init` widget rects for GUI-scaled `(gui_w, gui_h)`.
-/// @derived net/minecraft/client/gui/screens/TitleScreen.init
-pub fn layout_title_screen_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<GuiWidgetRect> {
-    let out: Vec<GuiWidgetRect> = Vec.with_capacity(8u64)
-    let l = gui_h / 4 + 48
-    let cx = gui_w / 2
-    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.singleplayer"), x: cx - 100, y: l, w: 200, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.multiplayer"), x: cx - 100, y: l + 24, w: 200, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.online"), x: cx - 100, y: l + 48, w: 200, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.language"), x: cx - 124, y: l + 84, w: 20, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.options"), x: cx - 100, y: l + 84, w: 98, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.quit"), x: cx + 2, y: l + 84, w: 98, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.accessibility"), x: cx + 104, y: l + 84, w: 20, h: 20 })
-    let credits = ui_lang(reg, "title.credits")
-    let cw = (mc_text_width(credits.clone(), 1.0f32, reg) + 0.5f32).to_i32()
-    out.push(GuiWidgetRect { text: credits, x: gui_w - cw - 2, y: gui_h - 10, w: cw, h: 10 })
-    out
-}
-
-/// Computes Vanilla 1.21.1 `OptionsScreen.init` widget rects (`HeaderAndFooterLayout` + 2-col `GridLayout`)
-/// for GUI-scaled `(gui_w, gui_h)`.
-/// @derived net/minecraft/client/gui/screens/options/OptionsScreen.init
-pub fn layout_options_screen_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<GuiWidgetRect> {
-    let out: Vec<GuiWidgetRect> = Vec.with_capacity(14u64)
-    let cx = gui_w / 2
-    let col0 = cx - 154
-    let col1 = cx + 4
-    let title = ui_lang(reg, "options.title")
-    let tw = (mc_text_width(title.clone(), 1.0f32, reg) + 0.5f32).to_i32()
-    out.push(GuiWidgetRect { text: title, x: (gui_w - tw) / 2, y: 12, w: tw, h: 9 })
-    let fov_lbl = ui_lang(reg, "options.fov")
-    let fov_min = ui_lang(reg, "options.fov.min")
-    let fov_txt = if !fov_lbl.is_empty() && !fov_min.is_empty() { "${fov_lbl}: ${fov_min}" } else { "" }
-    out.push(GuiWidgetRect { text: fov_txt, x: col0, y: 29, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.online"), x: col1, y: 29, w: 150, h: 20 })
-    // 5-row 2-column GridLayout inside HeaderAndFooterLayout content area (header=61, top offset=30 -> y0=91)
-    let y0 = 91
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.skinCustomisation"), x: col0, y: y0, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.sounds"), x: col1, y: y0, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.video"), x: col0, y: y0 + 24, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.controls"), x: col1, y: y0 + 24, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.language"), x: col0, y: y0 + 48, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.chat"), x: col1, y: y0 + 48, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.resourcepack"), x: col0, y: y0 + 72, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.accessibility"), x: col1, y: y0 + 72, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.telemetry"), x: col0, y: y0 + 96, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "options.credits_and_attribution"), x: col1, y: y0 + 96, w: 150, h: 20 })
-    out.push(GuiWidgetRect { text: ui_lang(reg, "gui.done"), x: cx - 100, y: gui_h - 26, w: 200, h: 20 })
-    out
-}
-
 /// Computes Vanilla 1.21.1 `AbstractContainerScreen.init` `(leftPos, topPos)` centered in `(gui_w, gui_h)`.
 /// @derived net/minecraft/client/gui/screens/inventory/AbstractContainerScreen.init
 pub fn compute_container_screen_origin(gui_w: i32, gui_h: i32, image_w: i32, image_h: i32) -> (i32, i32) {
     ((gui_w - image_w) / 2, (gui_h - image_h) / 2)
-}
-
-/// Pushes a textured atlas sprite quad in pixel coordinates onto `mesh` for Mojang menu screen rendering.
-/// @derived net/minecraft/client/gui/GuiGraphics.blit
-priv fn push_menu_sprite_px(
-    mut mesh: HudMesh,
-    sw: f32,
-    sh: f32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    ax: u32,
-    ay: u32,
-    aw: u32,
-    ah: u32,
-) {
-    let base = mesh.vertices.len().to_u32()
-    let nx0 = (x0 / sw) * 2.0f32 - 1.0f32
-    let nx1 = (x1 / sw) * 2.0f32 - 1.0f32
-    let ny0 = 1.0f32 - (y0 / sh) * 2.0f32
-    let ny1 = 1.0f32 - (y1 / sh) * 2.0f32
-    let u0 = ax.to_f32() / ATLAS_WIDTH.to_f32()
-    let u1 = (ax + aw).to_f32() / ATLAS_WIDTH.to_f32()
-    let v0 = ay.to_f32() / ATLAS_HEIGHT.to_f32()
-    let v1 = (ay + ah).to_f32() / ATLAS_HEIGHT.to_f32()
-    mesh.vertices.push(HudVertex { x: nx0, y: ny0, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32, u: u0, v: v0 })
-    mesh.vertices.push(HudVertex { x: nx1, y: ny0, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32, u: u1, v: v0 })
-    mesh.vertices.push(HudVertex { x: nx1, y: ny1, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32, u: u1, v: v1 })
-    mesh.vertices.push(HudVertex { x: nx0, y: ny1, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32, u: u0, v: v1 })
-    mesh.indices.push(base); mesh.indices.push(base + 1u32); mesh.indices.push(base + 2u32)
-    mesh.indices.push(base); mesh.indices.push(base + 2u32); mesh.indices.push(base + 3u32)
 }
 
 /// Pushes a solid RGBA quad in pixel coordinates onto `mesh` for Mojang menu screen rendering.
@@ -1308,22 +1225,7 @@ pub fn maybe_run_headless_screen(args: [str]) -> Option<u8>
     if init_wgpu_renderer(width, height) != 0 { return .Some(11u8) }
     let _ = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
 
-    let sw = width.to_f32()
-    let sh = height.to_f32()
-    let gui_scale = 2.0f32
-    let gui_w = (width / 2u32).to_i32()
-    let gui_h = (height / 2u32).to_i32()
-    let is_options = screen_name == "options"
-    let widgets = if is_options {
-        layout_options_screen_widgets(gui_w, gui_h, assets.registry)
-    } else {
-        layout_title_screen_widgets(gui_w, gui_h, assets.registry)
-    }
-
-    let mesh = HudMesh { vertices: [], indices: [] }
-    // Real Mojang Trial Chambers blurred panorama (`assets/minecraft/textures/gui/title/background/panorama_0.png`)
-    let bg_scale = if is_options { 0.75f32 } else { 1.0f32 }
-    let drew_pano = false
+    let panorama: Option<(f32, f32, f32)> = .None
     if !assets_path.is_empty() {
         let jar_res = try std.sys.Fs.read(assets_path)
         if jar_res is .Ok(jar_bytes) {
@@ -1354,92 +1256,23 @@ pub fn maybe_run_headless_screen(args: [str]) -> Option<u8>
                         py += step_y
                     }
                     if cnt > 0u64 {
-                        let mr = ((sr.to_f32() / cnt.to_f32()) / 255.0f32) * bg_scale
-                        let mg = ((sg.to_f32() / cnt.to_f32()) / 255.0f32) * bg_scale
-                        let mb = ((sb.to_f32() / cnt.to_f32()) / 255.0f32) * bg_scale
-                        push_menu_quad(mut mesh, sw, sh, 0.0f32, 0.0f32, sw, sh, mr, mg, mb, 1.0f32)
-                        drew_pano = true
+                        panorama = .Some(((sr.to_f32() / cnt.to_f32()) / 255.0f32, (sg.to_f32() / cnt.to_f32()) / 255.0f32, (sb.to_f32() / cnt.to_f32()) / 255.0f32))
                     }
                 }
             }
         }
     }
-    if !drew_pano {
-        push_menu_quad(mut mesh, sw, sh, 0.0f32, 0.0f32, sw, sh, 0.384f32 * bg_scale, 0.435f32 * bg_scale, 0.443f32 * bg_scale, 1.0f32)
+    let mesh = HudMesh { vertices: [], indices: [] }
+    let name = if screen_name == "options" { "OptionsScreen" } else { "TitleScreen" }
+    // Behind the menus stands the panorama, here as its average colour.
+    let (mr, mg, mb) = match panorama {
+        .Some(c) => c,
+        .None => (0.384f32, 0.435f32, 0.443f32),
     }
-    if !is_options {
-        // Real Mojang `LogoRenderer.renderLogo`: `minecraft.png` (256x44 of 256x64 at gui_w/2-128, y=30)
-        // + `edition.png` (128x14 of 128x16 at gui_w/2-64, y=67).
-        let lx0 = ((gui_w / 2 - 128).to_f32()) * gui_scale
-        let ly0 = 30.0f32 * gui_scale
-        push_menu_sprite_px(mut mesh, sw, sh, lx0, ly0, lx0 + 256.0f32 * gui_scale, ly0 + 44.0f32 * gui_scale, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32)
-        let ex0 = ((gui_w / 2 - 64).to_f32()) * gui_scale
-        let ey0 = 67.0f32 * gui_scale
-        push_menu_sprite_px(mut mesh, sw, sh, ex0, ey0, ex0 + 128.0f32 * gui_scale, ey0 + 14.0f32 * gui_scale, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32)
-        // Bottom-left version ("Minecraft 1.21.1"); bottom-right copyright comes from `widgets` (`title.credits`).
-        let ver_s = "Minecraft 1.21.1"
-        push_mc_text(mut mesh.vertices, mut mesh.indices, sw, sh, 4.0f32, sh - 20.0f32, gui_scale, ver_s, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, assets.registry)
+    push_menu_quad(mut mesh, width.to_f32(), height.to_f32(), 0.0f32, 0.0f32, width.to_f32(), height.to_f32(), mr, mg, mb, 1.0f32)
+    if menu_widgets(name, [], (width / 2u32).to_i32(), (height / 2u32).to_i32(), 0, assets.registry) is .Some(widgets) {
+        draw_menu(mut mesh, name, widgets.view_of(), width, height, -1, -1, false, assets.registry)
     }
-    for wi in 0u64..widgets.len() {
-        let w = widgets[wi]
-        let x0 = w.x.to_f32() * gui_scale
-        let y0 = w.y.to_f32() * gui_scale
-        let x1 = (w.x + w.w).to_f32() * gui_scale
-        let y1 = (w.y + w.h).to_f32() * gui_scale
-        if w.h >= 18 {
-            // Real Mojang 3-slice widget sprite (`slider.png` for FOV slider, `button_disabled.png` for disabled Telemetry, `button.png` for normal buttons).
-            let is_slider = is_options && wi == 1u64
-            let is_disabled = is_options && wi == 11u64
-            let sx = if is_slider { SPRITE_WIDGET_SLIDER_X } else if is_disabled { SPRITE_WIDGET_BTN_DIS_X } else { SPRITE_WIDGET_BTN_X }
-            let sy = if is_slider { SPRITE_WIDGET_SLIDER_Y } else if is_disabled { SPRITE_WIDGET_BTN_DIS_Y } else { SPRITE_WIDGET_BTN_Y }
-            let cap_px = 3.0f32 * gui_scale
-            if x1 - x0 > cap_px * 2.0f32 {
-                push_menu_sprite_px(mut mesh, sw, sh, x0, y0, x0 + cap_px, y1, sx, sy, 3u32, SPRITE_WIDGET_BTN_H)
-                push_menu_sprite_px(mut mesh, sw, sh, x0 + cap_px, y0, x1 - cap_px, y1, sx + 3u32, sy, SPRITE_WIDGET_BTN_W - 6u32, SPRITE_WIDGET_BTN_H)
-                push_menu_sprite_px(mut mesh, sw, sh, x1 - cap_px, y0, x1, y1, sx + SPRITE_WIDGET_BTN_W - 3u32, sy, 3u32, SPRITE_WIDGET_BTN_H)
-            } else {
-                push_menu_sprite_px(mut mesh, sw, sh, x0, y0, x1, y1, sx, sy, SPRITE_WIDGET_BTN_W, SPRITE_WIDGET_BTN_H)
-            }
-            if is_slider {
-                // Default FOV 70 in [30..110] -> normalized 0.5 -> handle at x0 + 0.5 * (w - 8) * gui_scale
-                let hw = 8.0f32 * gui_scale
-                let hx0 = x0 + ((x1 - x0) - hw) * 0.5f32
-                push_menu_sprite_px(mut mesh, sw, sh, hx0, y0, hx0 + hw, y1, SPRITE_WIDGET_SLIDER_HANDLE_X, SPRITE_WIDGET_SLIDER_HANDLE_Y, SPRITE_WIDGET_SLIDER_HANDLE_W, SPRITE_WIDGET_BTN_H)
-            }
-        }
-        // 20x20 icon-only buttons (`SpriteIconButton$CenteredIcon`: language/accessibility 15x15 centered at +2,+2).
-        if w.w <= 24 && w.h >= 18 {
-            let is_left = w.x < gui_w / 2
-            let ix = if is_left { OVERLAY_ICON_LANG_X } else { OVERLAY_ICON_ACCESS_X }
-            let iy = if is_left { OVERLAY_ICON_LANG_Y } else { OVERLAY_ICON_ACCESS_Y }
-            // `SpriteIconButton$CenteredIcon.renderWidget`: `x + w / 2 - 15 / 2`.
-            let ox = x0 + (w.w / 2 - 7).to_f32() * gui_scale
-            let oy = y0 + (w.h / 2 - 7).to_f32() * gui_scale
-            push_menu_sprite_px(mut mesh, sw, sh, ox, oy, ox + 15.0f32 * gui_scale, oy + 15.0f32 * gui_scale, ix, iy, OVERLAY_ICON_SIZE, OVERLAY_ICON_SIZE)
-        } else {
-            let txt_c = if is_options && wi == 11u64 { 0.627f32 } else { 1.0f32 }
-            let tw = mc_text_width(w.text.clone(), gui_scale, assets.registry)
-            // Button labels centre in whole GUI pixels (`AbstractWidget.renderScrollingString`); the 10px
-            // `PlainTextButton` (title copyright) draws at its own corner.
-            let font_w = (tw / gui_scale + 0.5f32).to_i32()
-            let tx = x0 + (w.w / 2 - font_w / 2).to_f32() * gui_scale
-            let ty = if w.h >= 18 { y0 + ((w.h - 9) / 2 + 1).to_f32() * gui_scale } else { y0 }
-            push_mc_text(mut mesh.vertices, mut mesh.indices, sw, sh, tx, ty, gui_scale, w.text, txt_c, txt_c, txt_c, 1.0f32, true, assets.registry)
-        }
-    }
-    if is_options {
-        // `HeaderAndFooterLayout`: `header_separator.png` at y=61, `footer_separator.png` at y=gui_h-33.
-        let hy = 61.0f32 * gui_scale
-        let fy = (gui_h - 33).to_f32() * gui_scale
-        let tx_px = 0.0f32
-        while tx_px < sw {
-            let tw_px = 32.0f32 * gui_scale
-            push_menu_sprite_px(mut mesh, sw, sh, tx_px, hy, tx_px + tw_px, hy + 2.0f32 * gui_scale, OVERLAY_HDR_SEP_X, OVERLAY_HDR_SEP_Y, OVERLAY_SEP_W, OVERLAY_SEP_H)
-            push_menu_sprite_px(mut mesh, sw, sh, tx_px, fy, tx_px + tw_px, fy + 2.0f32 * gui_scale, OVERLAY_FTR_SEP_X, OVERLAY_FTR_SEP_Y, OVERLAY_SEP_W, OVERLAY_SEP_H)
-            tx_px += tw_px
-        }
-    }
-
     let vb = pack_hud_vertices_bytes(mesh.vertices.view_of())
     let ib = pack_indices_bytes(mesh.indices.view_of())
     let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), mesh.indices.len().to_u32())

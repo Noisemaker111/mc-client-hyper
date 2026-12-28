@@ -172,7 +172,11 @@ fn young_model(
 /// `WolfModel.prepareMobModel` & `setupAnim`, with `Wolf.getTailAngle`.
 /// @derived net/minecraft/client/model/WolfModel
 priv fn pose_wolf(ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait) {
-    let l = MODEL_WOLF
+    pose_wolf_as(MODEL_WOLF, ent, mut poses, g)
+}
+
+/// The same pose on a wolf-shaped layer.
+priv fn pose_wolf_as(l: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait) {
     let sitting = (ent.mob_flags & 0x01u8) != 0u8
     let angry = (ent.mob_flags & 0x80u8) != 0u8
     turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
@@ -688,8 +692,24 @@ pub fn emit_animal_model(
             else { model_sheet(ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, 64u32, 32u32) }
         let poses = model_poses(MODEL_WOLF)
         pose_wolf(ent, mut poses, g)
-        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_WOLF, root, "head", 0.0f32, 5.0f32, 2.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
-            else { render_model(mut verts, mut inds, MODEL_WOLF, root, poses, sheet, sky8, blk8) })
+        let q = if ent.baby { young_model(mut verts, mut inds, MODEL_WOLF, root, "head", 0.0f32, 5.0f32, 2.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
+            else { render_model(mut verts, mut inds, MODEL_WOLF, root, poses, sheet, sky8, blk8) }
+        // `WolfArmorLayer`: the armour's own slightly larger wolf.
+        if ent.body_item == ITEM_ID_WOLF_ARMOR {
+            let plate = model_poses(MODEL_WOLF_ARMOR)
+            pose_wolf_as(MODEL_WOLF_ARMOR, ent, mut plate, g)
+            let steel = model_sheet(ENTITY_SHEET_WOLF_ARMOR_X, ENTITY_SHEET_WOLF_ARMOR_Y, 64u32, 32u32)
+            q += if ent.baby { young_model(mut verts, mut inds, MODEL_WOLF_ARMOR, root, "head", 0.0f32, 5.0f32, 2.0f32, 2.0f32, 24.0f32, plate, steel, sky8, blk8) }
+                else { render_model(mut verts, mut inds, MODEL_WOLF_ARMOR, root, plate, steel, sky8, blk8) }
+        }
+        if !tame { return .Some(q) }
+        // `WolfCollarLayer`: the same model again in the collar's dye.
+        let band = model_sheet(ENTITY_SHEET_WOLF_COLLAR_X, ENTITY_SHEET_COLLAR_Y, 64u32, 32u32)
+        band.tint = dye_colour(ent.collar)
+        let again = model_poses(MODEL_WOLF)
+        pose_wolf(ent, mut again, g)
+        return .Some(q + if ent.baby { young_model(mut verts, mut inds, MODEL_WOLF, root, "head", 0.0f32, 5.0f32, 2.0f32, 2.0f32, 24.0f32, again, band, sky8, blk8) }
+            else { render_model(mut verts, mut inds, MODEL_WOLF, root, again, band, sky8, blk8) })
     }
     if et == ENTITY_TYPE_CAT || et == ENTITY_TYPE_OCELOT {
         let ocelot = et == ENTITY_TYPE_OCELOT
@@ -700,8 +720,16 @@ pub fn emit_animal_model(
         let at = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), none)
         let poses = model_poses(l)
         pose_cat(l, ent, mut poses, g)
-        return .Some(if ent.baby { young_model(mut verts, mut inds, l, at, "head", 2.0f32, 10.0f32, 4.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
-            else { render_model(mut verts, mut inds, l, at, poses, sheet, sky8, blk8) })
+        let q = if ent.baby { young_model(mut verts, mut inds, l, at, "head", 2.0f32, 10.0f32, 4.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
+            else { render_model(mut verts, mut inds, l, at, poses, sheet, sky8, blk8) }
+        if ocelot || (ent.mob_flags & 0x04u8) == 0u8 { return .Some(q) }
+        // `CatCollarLayer`.
+        let band = model_sheet(ENTITY_SHEET_CAT_COLLAR_X, ENTITY_SHEET_COLLAR_Y, 64u32, 32u32)
+        band.tint = dye_colour(ent.collar)
+        let again = model_poses(l)
+        pose_cat(l, ent, mut again, g)
+        return .Some(q + if ent.baby { young_model(mut verts, mut inds, l, at, "head", 2.0f32, 10.0f32, 4.0f32, 2.0f32, 24.0f32, again, band, sky8, blk8) }
+            else { render_model(mut verts, mut inds, l, at, again, band, sky8, blk8) })
     }
     if et == ENTITY_TYPE_FOX {
         let snow = ent.variant == 1
@@ -756,10 +784,57 @@ pub fn emit_animal_model(
     }
     let trader = et == ENTITY_TYPE_TRADER_LLAMA
     let q = llama(mut verts, mut inds, ent, MODEL_LLAMA, root, llama_sheet(ent.villager_prof & 0x03u8), sky8, blk8)
-    if trader {
+    // `LlamaDecorLayer`: its carpet, or a trader's own rug where it has none.
+    let carpet: u16 = if ent.body_item >= ITEM_ID_WHITE_CARPET && ent.body_item < ITEM_ID_WHITE_CARPET + 16u16 { ent.body_item - ITEM_ID_WHITE_CARPET } else { 16u16 }
+    if carpet < 16u16 || trader {
         let decor = verts.len()
-        q += llama(mut verts, mut inds, ent, MODEL_LLAMA_DECOR, root, model_sheet(TRADER_LLAMA_DECOR_X, TRADER_LLAMA_DECOR_Y, 128u32, 64u32), sky8, blk8)
+        let rug = if carpet < 16u16 { llama_carpet_sheet(carpet.to_u32()) } else { model_sheet(TRADER_LLAMA_DECOR_X, TRADER_LLAMA_DECOR_Y, 128u32, 64u32) }
+        q += llama(mut verts, mut inds, ent, MODEL_LLAMA_DECOR, root, rug, sky8, blk8)
         never_redden(mut verts, decor)
     }
     .Some(q)
+}
+
+/// `FoxHeldItemLayer`: between the jaws, going where the head goes, and aside when asleep.
+/// @derived net/minecraft/client/renderer/entity/layers/FoxHeldItemLayer.render
+pub fn fox_mouth_frame(ent: RemoteEntity, age: f32) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    let poses = model_poses(MODEL_FOX)
+    let g = gait(ent)
+    pose_fox(ent, mut poses, g, age)
+    let head = poses[model_part(MODEL_FOX, "head")]
+    let asleep = (ent.mob_flags & 0x20u8) != 0u8
+    let tipped = if (ent.mob_flags & 0x50u8) != 0u8 { -ent.pitch_deg } else { 0.0f32 }
+    let at = model_root(ent, ent.yaw_deg, tipped, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    if ent.baby { at = at.mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32)).mul(Pose4.translation(0.0f32, 0.5f32, 0.209375f32)) }
+    let jaws = if ent.baby { if asleep { Pose4.translation(0.4f32, 0.26f32, 0.15f32) } else { Pose4.translation(0.06f32, 0.26f32, -0.5f32) } }
+        else if asleep { Pose4.translation(0.46f32, 0.26f32, 0.22f32) }
+        else { Pose4.translation(0.06f32, 0.27f32, -0.5f32) }
+    let out = at.mul(Pose4.translation(head.x / 16.0f32, head.y / 16.0f32, head.z / 16.0f32))
+        .mul(Pose4.rot_z(ent.fox_tilt * 0.11f32 * 3.1415927f32))
+        .mul(Pose4.rot_y(g.head_y))
+        .mul(Pose4.rot_x(g.head_x))
+        .mul(jaws)
+        .mul(Pose4.rot_x(90.0f32 * d2r))
+    if asleep { out.mul(Pose4.rot_z(90.0f32 * d2r)) } else { out }
+}
+
+/// `DyeColor.getTextureDiffuseColor`, by its id.
+priv fn dye_colour(id: u8) -> (u8, u8, u8) {
+    let all: [(u8, u8, u8); 16] = [
+        (249u8, 255u8, 254u8), (249u8, 128u8, 29u8), (199u8, 78u8, 189u8), (58u8, 179u8, 218u8),
+        (254u8, 216u8, 61u8), (128u8, 199u8, 31u8), (243u8, 139u8, 170u8), (71u8, 79u8, 82u8),
+        (157u8, 157u8, 151u8), (22u8, 156u8, 156u8), (137u8, 50u8, 184u8), (60u8, 68u8, 170u8),
+        (131u8, 84u8, 50u8), (94u8, 124u8, 22u8), (176u8, 46u8, 38u8), (29u8, 29u8, 33u8),
+    ]
+    all[(id & 15u8).to_u64()]
+}
+
+priv const ITEM_ID_WOLF_ARMOR: u16 = 797u16
+/// The sixteen carpets follow white in `DyeColor` order.
+priv const ITEM_ID_WHITE_CARPET: u16 = 446u16
+
+priv fn llama_carpet_sheet(dye: u32) -> ModelSheet {
+    let (x, y) = llama_carpet_at(dye)
+    model_sheet(x, y, 128u32, 64u32)
 }

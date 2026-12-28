@@ -923,10 +923,10 @@ pub fn append_spyglass_scope_overlay(mut hud: HudMesh, st: HudState, scoping: bo
     hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
 }
 
-/// Builds and uploads the HUD mesh including live world-eye overlays (`powder_snow`, `carved_pumpkin`,
-/// `lava`/on-fire, `nether_portal`, `vignette.png`, `DeathScreen` red gradient) without modifying `hud.blood`.
+/// The HUD mesh with the live world-eye overlays (`powder_snow`, `carved_pumpkin`, `lava`/on-fire,
+/// `nether_portal`, `vignette.png`, `DeathScreen` red gradient) around `build_hud_mesh`.
 /// @derived net/minecraft/client/gui/Gui.render & net/minecraft/client/gui/Gui.renderVignette & assets/minecraft/textures/misc/vignette.png
-pub fn upload_hud_with_world_overlays(
+pub fn build_hud_with_world_overlays(
     move state: HudState,
     player_dead: bool,
     eye_blk: u16,
@@ -940,7 +940,7 @@ pub fn upload_hud_with_world_overlays(
     reg: BakedRegistry,
     glow: HudMesh,
     water: WaterView,
-) needs { WgpuHost } {
+) -> HudMesh {
     let st = state
     for ci in 0u64..st.chat_lines.len() {
         st.chat_lines[ci] = translate_chat_line(st.chat_lines[ci].clone(), reg.lang_en_us)
@@ -986,24 +986,71 @@ pub fn upload_hud_with_world_overlays(
     let sh_f = st.height.to_f32()
     let gui_s = (st.height / 360u32).to_f32()
     let gs = if gui_s < 1.0f32 { 1.0f32 } else { gui_s }
-    if !ov.title_text.is_empty() && !player_dead {
+    if !st.title.is_empty() && st.title_alpha > 0.03f32 && !player_dead {
         let t_scale = gs * 4.0f32
-        let t_w = mc_text_width(ov.title_text.clone(), t_scale, reg)
-        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, centered_text_x(sw_f, gs, t_scale, t_w), sh_f * 0.5f32 - 40.0f32 * gs, t_scale, ov.title_text, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+        let t_w = mc_text_width(st.title.clone(), t_scale, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, centered_text_x(sw_f, gs, t_scale, t_w), sh_f * 0.5f32 - 40.0f32 * gs, t_scale, st.title, 1.0f32, 1.0f32, 1.0f32, st.title_alpha, true, reg)
     }
-    if !ov.subtitle_text.is_empty() && !player_dead {
+    if !st.subtitle.is_empty() && st.title_alpha > 0.03f32 && !player_dead {
         let s_scale = gs * 2.0f32
-        let s_w = mc_text_width(ov.subtitle_text.clone(), s_scale, reg)
-        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, centered_text_x(sw_f, gs, s_scale, s_w), sh_f * 0.5f32 + 10.0f32 * gs, s_scale, ov.subtitle_text, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+        let s_w = mc_text_width(st.subtitle.clone(), s_scale, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, centered_text_x(sw_f, gs, s_scale, s_w), sh_f * 0.5f32 + 10.0f32 * gs, s_scale, st.subtitle, 1.0f32, 1.0f32, 1.0f32, st.title_alpha, true, reg)
     }
-    if !ov.action_bar_text.is_empty() && !player_dead {
+    if !st.action_bar.is_empty() && st.action_bar_alpha > 0.03f32 && !player_dead {
         // Exact `Gui.renderOverlayMessage` (bc 101..175): `translate(w/2, h - 68)` + `drawStringWithBackdrop(..., -w/2, -4)` -> `h - 72`.
         let a_scale = gs
-        let a_w = mc_text_width(ov.action_bar_text.clone(), a_scale, reg)
-        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, centered_text_x(sw_f, gs, a_scale, a_w), sh_f - 72.0f32 * gs, a_scale, ov.action_bar_text, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+        let a_w = mc_text_width(st.action_bar.clone(), a_scale, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, centered_text_x(sw_f, gs, a_scale, a_w), sh_f - 72.0f32 * gs, a_scale, st.action_bar, 1.0f32, 1.0f32, 1.0f32, st.action_bar_alpha, true, reg)
     }
     append_death_screen_overlay(mut hud, player_dead, sw_f, sh_f, ov.death_msg, reg)
+    hud
+}
+
+/// `build_hud_with_world_overlays`, sent to the card.
+pub fn upload_hud_with_world_overlays(
+    move state: HudState,
+    player_dead: bool,
+    eye_blk: u16,
+    on_fire: bool,
+    scoping: bool,
+    mob_effects_mask: u64,
+    paused: bool,
+    tab_held: bool,
+    attack_strength: f32,
+    vignette_strength: f32,
+    reg: BakedRegistry,
+    glow: HudMesh,
+    water: WaterView,
+    menu: HudMesh,
+) needs { WgpuHost } {
+    let hud = build_hud_with_world_overlays(move state, player_dead, eye_blk, on_fire, scoping, mob_effects_mask, paused, tab_held, attack_strength, vignette_strength, reg, glow, water)
+    let base = hud.vertices.len().to_u32()
+    for i in 0u64..menu.vertices.len() { hud.vertices.push(menu.vertices[i]) }
+    for i in 0u64..menu.indices.len() { hud.indices.push(menu.indices[i] + base) }
     let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
     let ib = pack_indices_bytes(hud.indices.view_of())
     let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
+}
+
+/// The menus' sprites. They sit in the blank corner of a container sheet, so this goes after those.
+pub fn blit_menu_sprites(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, mut dst: [u8], mut loaded: u64) {
+    let menu_sprites = [
+        ("assets/minecraft/textures/gui/sprites/widget/button_highlighted.png", SPRITE_WIDGET_BTN_HOVER_X, SPRITE_WIDGET_BTN_HOVER_Y, 200u32, 20u32),
+        ("assets/minecraft/textures/gui/sprites/widget/slider_handle_highlighted.png", SPRITE_WIDGET_HANDLE_HOVER_X, SPRITE_WIDGET_HANDLE_HOVER_Y, 8u32, 20u32),
+        ("assets/minecraft/textures/gui/menu_background.png", SPRITE_MENU_BG_X, SPRITE_MENU_BG_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/inworld_menu_background.png", SPRITE_INWORLD_MENU_BG_X, SPRITE_MENU_BG_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/menu_list_background.png", SPRITE_LIST_BG_X, SPRITE_MENU_BG_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/inworld_menu_list_background.png", SPRITE_INWORLD_LIST_BG_X, SPRITE_MENU_BG_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/widget/scroller.png", SPRITE_SCROLLER_X, SPRITE_SCROLLER_Y, 6u32, 32u32),
+        ("assets/minecraft/textures/gui/sprites/widget/scroller_background.png", SPRITE_SCROLLER_BG_X, SPRITE_SCROLLER_Y, 6u32, 32u32),
+        ("assets/minecraft/textures/gui/sprites/widget/text_field.png", SPRITE_TEXT_FIELD_X, SPRITE_TEXT_FIELD_Y, 200u32, 20u32),
+        ("assets/minecraft/textures/gui/sprites/widget/text_field_highlighted.png", SPRITE_TEXT_FIELD_X, SPRITE_TEXT_FIELD_HOVER_Y, 200u32, 20u32),
+    ]
+    for i in 0u64..menu_sprites.len() {
+        let (path, x, y, w, h) = menu_sprites[i]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, path) is .Some(sprite) {
+            blit_sprite_exact(mut dst, x, y, w, h, sprite)
+            loaded += 1u64
+        }
+    }
 }

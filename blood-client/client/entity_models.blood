@@ -612,14 +612,7 @@ pub fn emit_vanilla_model_mob(
     if et == ENTITY_TYPE_VEX {
         let l = MODEL_VEX
         let poses = model_poses(l)
-        let arm = pi / 5.0f32 + model_cos(age * 5.5f32 * d2r) * 0.1f32
-        let wing = 1.0995574f32 + model_cos(age * 45.836624f32 * d2r) * d2r * 16.2f32
-        turn_part(l, mut poses, "head", head_x, head_y, 0.0f32)
-        turn_part(l, mut poses, "body", 0.15707964f32, 0.0f32, 0.0f32)
-        turn_part(l, mut poses, "right_arm", 0.0f32, 0.0f32, arm)
-        turn_part(l, mut poses, "left_arm", 0.0f32, 0.0f32, -arm)
-        turn_part(l, mut poses, "left_wing", 0.47123888f32, wing, -0.47123888f32)
-        turn_part(l, mut poses, "right_wing", 0.47123888f32, -wing, 0.47123888f32)
+        pose_vex(l, mut poses, age, head_x, head_y)
         return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_VEX_X, ENTITY_SHEET_VEX_Y, 32u32, 32u32), sky8, 255u8))
     }
     if et == ENTITY_TYPE_GUARDIAN || et == ENTITY_TYPE_ELDER_GUARDIAN {
@@ -850,4 +843,58 @@ pub fn emit_warden_glow(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteE
     // Just proud of the skin it lies on.
     inflate_quads(mut verts, first, 0.001f32)
     q
+}
+
+/// `VexModel.setupAnim`.
+priv fn pose_vex(l: u64, mut poses: Vec<ModelPose>, age: f32, head_x: f32, head_y: f32) {
+    let pi: f32 = 3.1415927f32
+    let d2r: f32 = 0.0174532925f32
+    let arm = pi / 5.0f32 + model_cos(age * 5.5f32 * d2r) * 0.1f32
+    let wing = 1.0995574f32 + model_cos(age * 45.836624f32 * d2r) * d2r * 16.2f32
+    turn_part(l, mut poses, "head", head_x, head_y, 0.0f32)
+    turn_part(l, mut poses, "body", 0.15707964f32, 0.0f32, 0.0f32)
+    turn_part(l, mut poses, "right_arm", 0.0f32, 0.0f32, arm)
+    turn_part(l, mut poses, "left_arm", 0.0f32, 0.0f32, -arm)
+    turn_part(l, mut poses, "left_wing", 0.47123888f32, wing, -0.47123888f32)
+    turn_part(l, mut poses, "right_wing", 0.47123888f32, -wing, 0.47123888f32)
+}
+
+fn part_frame(at: Pose4, p: ModelPose) -> Pose4 {
+    at.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
+}
+
+/// `AllayModel.translateToHand` and `VexModel.translateToHand`: both hold things far smaller than a man's arm would.
+/// @derived net/minecraft/client/model/AllayModel.translateToHand & VexModel.translateToHand
+pub fn small_hand_frame(ent: RemoteEntity, age: f32, left: bool) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    let head_y = (ent.head_yaw_deg - ent.yaw_deg) * d2r
+    let head_x = ent.pitch_deg * d2r
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    if ent.entity_type == ENTITY_TYPE_ALLAY {
+        let l = MODEL_ALLAY
+        let poses = model_poses(l)
+        pose_allay(l, mut poses, ent, age, gait(ent), head_x, head_y)
+        let arm = poses[model_part(l, "right_arm")]
+        return part_frame(part_frame(root, poses[1u64]), poses[model_part(l, "body")])
+            .mul(Pose4.translation(0.0f32, 0.0625f32, 0.1875f32))
+            .mul(Pose4.rot_x(arm.xr))
+            .mul(Pose4.scaling(0.7f32, 0.7f32, 0.7f32))
+            .mul(Pose4.translation(0.0625f32, 0.0f32, 0.0f32))
+    }
+    let l = MODEL_VEX
+    let poses = model_poses(l)
+    pose_vex(l, mut poses, age, head_x, head_y)
+    let arm = poses[model_part(l, if left { "left_arm" } else { "right_arm" })]
+    part_frame(part_frame(part_frame(root, poses[1u64]), poses[model_part(l, "body")]), arm)
+        .mul(Pose4.scaling(0.55f32, 0.55f32, 0.55f32))
+        .mul(Pose4.translation(if left { -0.046875f32 } else { 0.046875f32 }, -0.15625f32, 0.078125f32))
+}
+
+/// `DolphinCarryingItemLayer`: in the snout, which the pitch carries up or down.
+/// @derived net/minecraft/client/renderer/entity/layers/DolphinCarryingItemLayer.render
+pub fn dolphin_mouth_frame(ent: RemoteEntity) -> Pose4 {
+    let tip = std.f32.abs(ent.pitch_deg) / 60.0f32
+    let (y, z) = if ent.pitch_deg < 0.0f32 { (1.0f32 - tip * 0.5f32, -1.0f32 + tip * 0.5f32) }
+        else { (1.0f32 + tip * 0.8f32, -1.0f32 + tip * 0.2f32) }
+    model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32)).mul(Pose4.translation(0.0f32, y, z))
 }
