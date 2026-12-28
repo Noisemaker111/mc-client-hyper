@@ -29,6 +29,10 @@ pub const WIDGET_PAGE_BACKWARD: u8 = 15u8
 pub const WIDGET_SIGN_BOARD: u8 = 16u8
 pub const WIDGET_HANGING_BOARD: u8 = 17u8
 pub const WIDGET_SIGN_LINE: u8 = 18u8
+/// A scrolling box's black ground and lit border (`AbstractScrollWidget.renderBorder`), its thumb, and a line under text.
+pub const WIDGET_SCROLL_BOX: u8 = 19u8
+pub const WIDGET_THUMB: u8 = 20u8
+pub const WIDGET_UNDERLINE: u8 = 21u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -56,6 +60,9 @@ pub struct UiWidget {
     /// Inside the scrolling list, which cuts it off at the header and footer.
     pub listed: bool = false
     pub colour: u32 = 0u32
+    /// The rows a listed widget is cut to, where they are not the list's between its header and footer.
+    pub clip_top: i32 = 0
+    pub clip_bottom: i32 = 0
 }
 
 /// The English string for `key`, or nothing.
@@ -112,7 +119,7 @@ priv fn options_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWid
     let keys = ["options.skinCustomisation", "options.sounds", "options.video", "options.controls", "options.language",
         "options.chat", "options.resourcepack", "options.accessibility", "options.telemetry", "options.credits_and_attribution"]
     let screens = ["SkinCustomizationScreen", "SoundOptionsScreen", "VideoSettingsScreen", "ControlsScreen", "",
-        "ChatOptionsScreen", "", "AccessibilityOptionsScreen", "", ""]
+        "ChatOptionsScreen", "", "AccessibilityOptionsScreen", "TelemetryInfoScreen", ""]
     for i in 0u64..keys.len() {
         let x = if i % 2u64 == 0u64 { left } else { right }
         let row = (i / 2u64).to_u32().to_i32()
@@ -156,6 +163,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if book_widgets(name, words, turned.view_of(), gui_w, reg) is .Some(book) { return .Some(book) }
     if sign_widgets(name, words, gui_w, gui_h, reg) is .Some(sign) { return .Some(sign) }
     if notice_widgets(name, words, gui_w, gui_h, reg) is .Some(notice) { return .Some(notice) }
+    if telemetry_widgets(name, gui_w, gui_h, scroll, reg) is .Some(telemetry) { return .Some(telemetry) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
 
@@ -165,6 +173,7 @@ pub fn menu_parent(name: str, in_world: bool) -> str {
     if !options_title_key(name).is_empty() { return "OptionsScreen" }
     if name == "OptionsScreen" { return if in_world { "PauseScreen" } else { "TitleScreen" } }
     if name == "JoinMultiplayerScreen" || name == "SelectWorldScreen" { return "TitleScreen" }
+    if name == "TelemetryInfoScreen" { return "OptionsScreen" }
     if name == "DirectJoinServerScreen" || name == "EditServerScreen" { return "JoinMultiplayerScreen" }
     if create_world_tab(name) >= 0 || name == "EditWorldScreen" { return "SelectWorldScreen" }
     if name == "PresetFlatWorldScreen" { return "CreateFlatWorldScreen" }
@@ -183,13 +192,13 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 pub fn is_world_menu(name: str) -> bool {
     name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
         || is_world_setup_screen(name) || is_sign_screen(name) || is_block_editor(name) || is_notice_screen(name) || name == "BookViewScreen" || name == "BookEditScreen" || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
-        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen"
+        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen" || name == "TelemetryInfoScreen"
 }
 
 /// A list's scroll after `notches` of the wheel (up is positive): half a row a notch, within the list.
 /// @derived net/minecraft/client/gui/components/AbstractSelectionList.mouseScrolled & setScrollAmount
 pub fn menu_scrolled(name: str, scroll: i32, notches: i32, gui_h: i32) -> i32 {
-    let row = if name == "CreateBuffetWorldScreen" { 16 } else if name == "KeyBindsScreen" { 20 } else if name == "EditGameRulesScreen" { 24 } else { 25 }
+    let row = if name == "TelemetryInfoScreen" { 18 } else if name == "CreateBuffetWorldScreen" { 16 } else if name == "KeyBindsScreen" { 20 } else if name == "EditGameRulesScreen" { 24 } else { 25 }
     let next = scroll - notches * row / 2
     if name == "KeyBindsScreen" && next > key_binds_scroll_max(gui_h) { return key_binds_scroll_max(gui_h) }
     if name == "EditGameRulesScreen" && next > game_rules_scroll_max(gui_h) { return game_rules_scroll_max(gui_h) }
@@ -376,7 +385,8 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         if !widgets[i].listed || widgets[i].kind == WIDGET_TOOLTIP { continue }
         let before = mesh.vertices.len()
         c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg)
-        clip_quads(mut mesh, before, c.sh, 33.0f32 * c.scale, (gui_h - 33).to_f32() * c.scale)
+        let (top, bottom): (i32, i32) = if widgets[i].clip_bottom > 0 { (widgets[i].clip_top, widgets[i].clip_bottom) } else { (33, gui_h - 33) }
+        clip_quads(mut mesh, before, c.sh, top.to_f32() * c.scale, bottom.to_f32() * c.scale)
     }
     for i in 0u64..widgets.len() {
         if !widgets[i].listed && widgets[i].kind != WIDGET_TOOLTIP { c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg) }
@@ -441,7 +451,7 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         let hovered = widget_under(w, mouse_x, mouse_y)
         let label_w = ui_text_width(w.text.clone(), reg)
         // A label may carry its own grey.
-        let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT
+        let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT || w.kind == WIDGET_UNDERLINE
         let shade = if label && w.value > 0.0f32 { w.value } else if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
         if w.kind == WIDGET_SIGN_BOARD {
             // The board and its post, the sign's model seen from the front at 93.75 pixels to the block.
@@ -500,6 +510,17 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             let (_, gui_h) = c.gui()
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, 33, 6, gui_h - 66, (SPRITE_SCROLLER_BG_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, 6, w.h, (SPRITE_SCROLLER_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
+        } else if w.kind == WIDGET_SCROLL_BOX {
+            push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_TEXT_FIELD_X, SPRITE_TEXT_FIELD_HOVER_Y), (200, 20), (1, 1, 1, 1))
+        } else if w.kind == WIDGET_THUMB {
+            push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_SCROLLER_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
+        } else if w.kind == WIDGET_UNDERLINE {
+            // With the text's shadow: a quarter as bright, a pixel down and right.
+            let passes: [(i32, f32); 2] = [(1, shade * 0.25f32), (0, shade)]
+            for p in 0u64..2u64 {
+                let (off, grey) = passes[p]
+                push_solid_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (w.x + off).to_f32() * c.scale, (w.y + off).to_f32() * c.scale, w.w.to_f32() * c.scale, c.scale, grey, grey, grey, 1.0f32)
+            }
         } else if w.kind == WIDGET_EDIT_BOX {
             let focused = w.value > 0.5f32
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_TEXT_FIELD_X, if focused { SPRITE_TEXT_FIELD_HOVER_Y } else { SPRITE_TEXT_FIELD_Y }), (200, 20), (1, 1, 1, 1))
