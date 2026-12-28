@@ -264,27 +264,13 @@ priv fn emit_more_uv_box(
     sky8: u8,
     blk8: u8,
 ) -> u64 {
-    let tu = spec[0u64]; let tv = spec[1u64]
-    let ox = spec[2u64]; let oy = spec[3u64]; let oz = spec[4u64]
-    let dx = spec[5u64]; let dy = spec[6u64]; let dz = spec[7u64]
-    let px = 1.0f32 / (16u32).to_f32()
-    let x0 = ox.to_f32() * px; let x1 = (ox + dx).to_f32() * px
-    let y0 = oy.to_f32() * px; let y1 = (oy + dy).to_f32() * px
-    let z0 = oz.to_f32() * px; let z1 = (oz + dz).to_f32() * px
-    let p000 = pose.transform_pt(x0, y0, z0); let p100 = pose.transform_pt(x1, y0, z0)
-    let p110 = pose.transform_pt(x1, y1, z0); let p010 = pose.transform_pt(x0, y1, z0)
-    let p001 = pose.transform_pt(x0, y0, z1); let p101 = pose.transform_pt(x1, y0, z1)
-    let p111 = pose.transform_pt(x1, y1, z1); let p011 = pose.transform_pt(x0, y1, z1)
-    let u0 = tu; let u1 = tu + dz; let u2 = u1 + dx; let u3 = u2 + dx; let u4 = u2 + dz; let u5 = u4 + dx
-    let v0 = tv; let v1 = tv + dz; let v2 = v1 + dy
-    let q: u64 = 0u64
-    q += push_more_quad(mut verts, mut inds, p101, p001, p000, p100, sx, sy, u1, v0, u2, v1, vanilla_entity_mix_light_f32(p101, p001, p000), sky8, blk8)
-    q += push_more_quad(mut verts, mut inds, p110, p010, p011, p111, sx, sy, u2, v1, u3, v0, vanilla_entity_mix_light_f32(p110, p010, p011), sky8, blk8)
-    q += push_more_quad(mut verts, mut inds, p100, p000, p010, p110, sx, sy, u1, v1, u2, v2, vanilla_entity_mix_light_f32(p100, p000, p010), sky8, blk8)
-    q += push_more_quad(mut verts, mut inds, p001, p101, p111, p011, sx, sy, u4, v1, u5, v2, vanilla_entity_mix_light_f32(p001, p101, p111), sky8, blk8)
-    q += push_more_quad(mut verts, mut inds, p101, p100, p110, p111, sx, sy, u0, v1, u1, v2, vanilla_entity_mix_light_f32(p101, p100, p110), sky8, blk8)
-    q += push_more_quad(mut verts, mut inds, p000, p001, p011, p010, sx, sy, u2, v1, u4, v2, vanilla_entity_mix_light_f32(p000, p001, p011), sky8, blk8)
-    q
+    let cube = CubeDef {
+        tex_u: spec[0u64].to_f32(), tex_v: spec[1u64].to_f32(),
+        ox: spec[2u64].to_f32(), oy: spec[3u64].to_f32(), oz: spec[4u64].to_f32(),
+        dx: spec[5u64].to_f32(), dy: spec[6u64].to_f32(), dz: spec[7u64].to_f32(),
+        inflate: 0.0f32, mirror: false,
+    }
+    compile_model_part_cube(mut verts, mut inds, pose, cube, 1.0f32, sx, sy, sky8, blk8, false)
 }
 
 /// Emits a list of Mojang UV-net cuboids.
@@ -392,37 +378,36 @@ priv fn emit_more_variants(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Remo
     if et == ENTITY_TYPE_BOGGED || et == ENTITY_TYPE_STRAY {
         let sx = if et == ENTITY_TYPE_BOGGED { ENTITY_SHEET_BOGGED_X } else { ENTITY_SHEET_STRAY_X }
         let sy = if et == ENTITY_TYPE_BOGGED { ENTITY_SHEET_BOGGED_Y } else { ENTITY_SHEET_STRAY_Y }
-        let p = more_root_pose(ex, ey, ez, ent.yaw_deg, 1.0f32)
-        let boxes: [[i32; 8]; 6] = [
-            [0, 0, -4, -8, -4, 8, 8, 8], [16, 16, -4, 0, -2, 8, 12, 4],
-            [40, 16, -6, 0, -1, 2, 12, 2], [40, 16, 4, 0, -1, 2, 12, 2],
-            [0, 16, -3, 12, -1, 2, 12, 2], [0, 16, 1, 12, -1, 2, 12, 2],
-        ]
-        let q = emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+        let p = living_root(ent, 1.0f32)
+        let anim = humanoid_anim(ent)
+        let q = render_layer_definition(mut verts, mut inds, skeleton_layer_definition(), p, anim, sx, sy, sky8, blk8, false)
         // `SkeletonClothingLayer`, drawn for both.
         let (ox, oy, grow) = if et == ENTITY_TYPE_BOGGED { (ENTITY_SHEET_BOGGED_OVERLAY_X, ENTITY_SHEET_BOGGED_OVERLAY_Y, 0.2f32) }
             else { (ENTITY_SHEET_STRAY_OVERLAY_X, ENTITY_SHEET_STRAY_OVERLAY_Y, 0.25f32) }
-        q += emit_still_model(mut verts, mut inds, skeleton_clothing_layer_definition(grow), p, ox, oy, sky8, blk8)
+        q += render_layer_definition(mut verts, mut inds, skeleton_clothing_layer_definition(grow), p, anim, ox, oy, sky8, blk8, false)
         return q
     }
     if et == ENTITY_TYPE_ZOMBIE_VILLAGER {
-        let p = more_root_pose(ex, ey, ez, ent.yaw_deg, 1.0f32)
-        let q = emit_still_model(mut verts, mut inds, zombie_villager_layer_definition(), p, ENTITY_SHEET_ZOMBIE_VILLAGER_X, ENTITY_SHEET_ZOMBIE_VILLAGER_Y, sky8, blk8)
+        let p = living_root(ent, 1.0f32)
+        let anim = humanoid_anim(ent)
+        let q = render_layer_definition(mut verts, mut inds, zombie_villager_layer_definition(), p, anim, ENTITY_SHEET_ZOMBIE_VILLAGER_X, ENTITY_SHEET_ZOMBIE_VILLAGER_Y, sky8, blk8, false)
         // `VillagerProfessionLayer`: the biome's clothes over the same model, grown enough to win the depth test.
         let start = verts.len()
-        q += emit_still_model(mut verts, mut inds, zombie_villager_layer_definition(), p, ZOMBIE_VILLAGER_PLAINS_X, ZOMBIE_VILLAGER_PLAINS_Y, sky8, blk8)
+        q += render_layer_definition(mut verts, mut inds, zombie_villager_layer_definition(), p, anim, ZOMBIE_VILLAGER_PLAINS_X, ZOMBIE_VILLAGER_PLAINS_Y, sky8, blk8, false)
         inflate_quads(mut verts, start, 0.02f32 / 16.0f32)
         return q
     }
-    if et == ENTITY_TYPE_DROWNED || et == ENTITY_TYPE_HUSK {
+    if et == ENTITY_TYPE_DROWNED || et == ENTITY_TYPE_HUSK || et == ENTITY_TYPE_GIANT {
         let (sx, sy, sc) = if et == ENTITY_TYPE_DROWNED { (ENTITY_SHEET_DROWNED_X, ENTITY_SHEET_DROWNED_Y, 1.0f32) }
+            else if et == ENTITY_TYPE_GIANT { (ENTITY_SHEET_ZOMBIE_X, ENTITY_SHEET_ZOMBIE_Y, 6.0f32) }
             else { (ENTITY_SHEET_HUSK_X, ENTITY_SHEET_HUSK_Y, 1.0625f32) }
-        let p = more_root_pose(ex, ey, ez, ent.yaw_deg, sc)
-        let q = emit_zombie_body(mut verts, mut inds, p, sx, sy, sky8, blk8)
+        let p = living_root(ent, sc)
+        let anim = humanoid_anim(ent)
+        let q = render_layer_definition(mut verts, mut inds, zombie_layer_definition(), p, anim, sx, sy, sky8, blk8, false)
         if et == ENTITY_TYPE_DROWNED {
             // `DrownedOuterLayer`: the same model again from its own sheet, inflated 0.25px.
             let start = verts.len()
-            q += emit_zombie_body(mut verts, mut inds, p, 0u32, DROWNED_OUTER_Y, sky8, blk8)
+            q += render_layer_definition(mut verts, mut inds, zombie_layer_definition(), p, anim, 0u32, DROWNED_OUTER_Y, sky8, blk8, false)
             inflate_quads(mut verts, start, 0.25f32 / 16.0f32)
         }
         return q
@@ -575,22 +560,6 @@ priv fn emit_crossed_sprite_entity(
     let q = push_more_quad(mut verts, mut inds, (ex - half_w, y1, ez), (ex + half_w, y1, ez), (ex + half_w, y0, ez), (ex - half_w, y0, ez), sx, sy, 0, 0, sw, sh, 1.0f32, sky8, blk8)
     q += push_more_quad(mut verts, mut inds, (ex, y1, ez - half_w), (ex, y1, ez + half_w), (ex, y0, ez + half_w), (ex, y0, ez - half_w), sx, sy, 0, 0, sw, sh, 1.0f32, sky8, blk8)
     q
-}
-
-/// `HumanoidModel` with a zombie's arms: an idle `AnimationUtils.animateZombieArms` holds them
-/// forward at -80 degrees from the shoulders, turned 0.1 radians apart.
-/// @derived net/minecraft/client/model/AnimationUtils.animateZombieArms
-priv fn emit_zombie_body(mut verts: Vec<Vertex>, mut inds: Vec<u32>, p: Pose4, sx: u32, sy: u32, sky8: u8, blk8: u8) -> u64 {
-    let boxes: [[i32; 8]; 4] = [
-        [0, 0, -4, -8, -4, 8, 8, 8], [16, 16, -4, 0, -2, 8, 12, 4],
-        [0, 16, -4, 12, -2, 4, 12, 4], [0, 16, 0, 12, -2, 4, 12, 4],
-    ]
-    let q = emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
-    let px: f32 = 1.0f32 / 16.0f32
-    let right = p.mul(Pose4.translation(-5.0f32 * px, 2.0f32 * px, 0.0f32)).mul(Pose4.rot_y(-0.1f32)).mul(Pose4.rot_x(-1.396263f32))
-    q += emit_more_uv_box(mut verts, mut inds, right, [40, 16, -3, -2, -2, 4, 12, 4], sx, sy, sky8, blk8)
-    let left = p.mul(Pose4.translation(5.0f32 * px, 2.0f32 * px, 0.0f32)).mul(Pose4.rot_y(0.1f32)).mul(Pose4.rot_x(-1.396263f32))
-    q + emit_more_uv_box(mut verts, mut inds, left, [40, 16, -1, -2, -2, 4, 12, 4], sx, sy, sky8, blk8)
 }
 
 /// Emits Blaze, Turtle, TraderLlama, minecart variants, and all Vanilla 1.21.1 projectiles / orbs / lightning.
