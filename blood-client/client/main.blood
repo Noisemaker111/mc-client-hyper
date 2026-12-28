@@ -28,37 +28,7 @@ priv fn sync_selection_outline(
     mut last_has: bool,
 ) needs { WgpuHost } {
     if hit_opt is .Some(hit) {
-        let st = world.get_block(hit.bx, hit.by, hit.bz)
-        let bm = reg.model_for_state(st)
-        let fx = hit.bx.to_f32()
-        let fy = hit.by.to_f32()
-        let fz = hit.bz.to_f32()
-        let outline = if (bm.shape_kind == SHAPE_ELEMENTS || bm.shape_kind == SHAPE_BLOCK_ENTITY) && bm.elem_count > 0u32 {
-            let mn_x: f32 = 1.0f32; let mn_y: f32 = 1.0f32; let mn_z: f32 = 1.0f32
-            let mx_x: f32 = 0.0f32; let mx_y: f32 = 0.0f32; let mx_z: f32 = 0.0f32
-            let es = bm.elem_start.to_u64()
-            let ee = es + bm.elem_count.to_u64()
-            for ei in es..ee {
-                let el = reg.elements[ei]
-                let corners = [transform_elem_pt(el, 0.0f32, 0.0f32, 0.0f32, el.x0, el.y0, el.z0), transform_elem_pt(el, 0.0f32, 0.0f32, 0.0f32, el.x1, el.y1, el.z1)]
-                for ci in 0u64..2u64 {
-                    let (px, py, pz) = corners[ci]
-                    if px < mn_x { mn_x = px }
-                    if py < mn_y { mn_y = py }
-                    if pz < mn_z { mn_z = pz }
-                    if px > mx_x { mx_x = px }
-                    if py > mx_y { mx_y = py }
-                    if pz > mx_z { mx_z = pz }
-                }
-            }
-            if mx_x > mn_x && mx_y > mn_y && mx_z > mn_z {
-                build_selection_outline_box(fx + mn_x, fy + mn_y, fz + mn_z, fx + mx_x, fy + mx_y, fz + mx_z, view)
-            } else {
-                build_selection_outline_mesh(hit.bx, hit.by, hit.bz, view)
-            }
-        } else {
-            build_selection_outline_mesh(hit.bx, hit.by, hit.bz, view)
-        }
+        let outline = build_outline_mesh(world, reg, hit.bx, hit.by, hit.bz, view)
         let vb = pack_vertices_bytes(outline.vertices.view_of())
         let (ib, is_u16) = pack_indices_compact(outline.indices.view_of(), outline.vertices.len())
         let _ = WgpuHost.upload_mesh_slot(SELECTION_GPU_SLOT, vb.view_of(), ib.view_of(), outline.indices.len().to_u32(), is_u16)
@@ -73,7 +43,7 @@ priv fn sync_selection_outline(
     }
 }
 
-priv fn sync_crack_overlay(mut world: VoxelWorld, eye: [f64; 3], mut last: Vec<BlockCrack>) needs { WgpuHost } {
+priv fn sync_crack_overlay(mut world: VoxelWorld, reg: BakedRegistry, eye: [f64; 3], mut last: Vec<BlockCrack>) needs { WgpuHost } {
     let shown = world.shown_cracks(eye)
     let same = shown.len() == last.len()
     if same { for i in 0u64..shown.len() { if shown[i] != last[i] { same = false } } }
@@ -82,7 +52,7 @@ priv fn sync_crack_overlay(mut world: VoxelWorld, eye: [f64; 3], mut last: Vec<B
     if shown.is_empty() {
         let _ = WgpuHost.clear_mesh_slot(CRACK_GPU_SLOT)
     } else {
-        let cm = build_cracks_mesh(shown)
+        let cm = build_cracks_mesh(world, reg, shown)
         let vb = pack_vertices_bytes(cm.vertices.view_of())
         let (ib, is_u16) = pack_indices_compact(cm.indices.view_of(), cm.vertices.len())
         let _ = WgpuHost.upload_mesh_slot(CRACK_GPU_SLOT, vb.view_of(), ib.view_of(), cm.indices.len().to_u32(), is_u16)
@@ -715,9 +685,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let live_air = if air_override >= 0 { air_override } else { conn.air }
     let live_using_item = conn.self_using_item
     if conn.combat.border_updates > 0u64 {
-        world.border_cx = conn.combat.border_cx
-        world.border_cz = conn.combat.border_cz
-        world.border_half_size = conn.combat.border_half_size
+        world.border = conn.combat.border
         world.entities_dirty = true
     }
     let live_xp_bar = conn.xp_progress
@@ -860,7 +828,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     if crack_stage_in >= 0 {
         if target_hit is .Some(th) { world.set_crack(live_self_id, th.bx, th.by, th.bz, crack_stage_in) }
     }
-    sync_crack_overlay(mut world, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
+    sync_crack_overlay(mut world, assets.registry, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
 
     // Apply world-only FOV modifiers (Speed/Slowness/Bow/Spyglass/Death) BEFORE building the
     // first-person viewmodel so `Pose4.from_camera` compensates back to Vanilla's fixed 70 deg
@@ -1477,6 +1445,9 @@ priv fn run_interactive_window_client(
         let _ = assets.tick_animations_gpu(mc_tick)
         let raw_dt = ns_to_ms(now - last_frame_ns) / 1000.0
         last_frame_ns = now
+        conn.combat.border.gone += raw_dt * 1000.0
+        world.border = conn.combat.border
+        world.clock_ms = ((now / 1_000_000u64) % 3_000u64).to_i64().to_i32()
         let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
         // `Gui.tick`: a newly held item shows its name for 40 ticks, fading over the last 10.
         let held_now = conn.container.hotbar_item(selected_slot).item_id
@@ -1668,7 +1639,7 @@ priv fn run_interactive_window_client(
         let target_after = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
         sync_selection_outline(mut world, assets.registry, target_after, OutlineView.of(cam, cur_w, cur_h), mut sel_has)
         world.set_crack(conn.entity_id, mining.bx, mining.by, mining.bz, if mining.active { mining.stage } else { -1 })
-        sync_crack_overlay(mut world, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
+        sync_crack_overlay(mut world, assets.registry, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
 
         let active_using_item = conn.self_using_item || use_key.held != 0u8
         use_ticks = if active_using_item { use_ticks + dt * 20.0f32 } else { 0.0f32 }
