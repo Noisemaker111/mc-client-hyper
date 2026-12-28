@@ -629,10 +629,8 @@ pub fn skip_network_nbt(buf: [u8], pos: u64) -> u64 fails { NetError } {
     if root_tag == 0u8 {
         return p1
     }
-    if root_tag != 10u8 {
-        fail .InvalidNbt
-    }
-    skip_nbt_payload(buf, p1, 10u8, 0u32)?
+    // A component that is plain text comes as a bare string tag, so the root may be any tag.
+    skip_nbt_payload(buf, p1, root_tag, 0u32)?
 }
 
 pub fn read_nbt_u16_str(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
@@ -1005,7 +1003,7 @@ priv fn is_ageable_type(et: i32) -> bool {
 }
 
 /// The types that extend `LivingEntity`, whose index 8 is its flags.
-priv fn is_living_type(et: i32) -> bool {
+fn is_living_type(et: i32) -> bool {
     et == ENTITY_TYPE_PLAYER || is_supported_mob_type(et) && et != ENTITY_TYPE_ITEM || is_model_mob(et)
         || et == ENTITY_TYPE_ARMADILLO || et == ENTITY_TYPE_BOGGED || et == ENTITY_TYPE_CAMEL || et == ENTITY_TYPE_DROWNED
         || et == ENTITY_TYPE_GIANT || et == ENTITY_TYPE_HUSK || et == ENTITY_TYPE_RAVAGER || et == ENTITY_TYPE_STRAY
@@ -2740,7 +2738,9 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 x: ex,
                 y: ey,
                 z: ez,
-                yaw_deg: mc_unquantize_angle(qyaw),
+                // `recreateFromPacket` stands the body the way the head faces.
+                y_rot: mc_unquantize_angle(qyaw),
+                yaw_deg: mc_unquantize_angle(if turns_body(etype) { qhead } else { qyaw }),
                 pitch_deg: mc_unquantize_angle(qpitch),
                 head_yaw_deg: mc_unquantize_angle(qhead),
                 walk_phase: 0.0f32,
@@ -2757,7 +2757,7 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 0.07
             } else if etype == ENTITY_TYPE_LLAMA_SPIT {
                 0.06
-            } else if etype == ENTITY_TYPE_FALLING_BLOCK {
+            } else if etype == ENTITY_TYPE_FALLING_BLOCK || etype == ENTITY_TYPE_TNT {
                 0.04
             } else {
                 0.0
@@ -2785,7 +2785,8 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                     world.item_motion.insert(eid, ItemMotion.thrown(vx.to_f64() / 8000.0, vy.to_f64() / 8000.0, vz.to_f64() / 8000.0, if world.items_bob_apart { item_bob_start(eid) } else { 0.0f32 }))
                 } else if falls || vx != 0i16 || vy != 0i16 || vz != 0i16 {
                     // `FallingBlockEntity.tick` takes gravity before it moves, the others after.
-                    let block = etype == ENTITY_TYPE_FALLING_BLOCK
+                    // `PrimedTnt.tick` does the same.
+                    let block = etype == ENTITY_TYPE_FALLING_BLOCK || etype == ENTITY_TYPE_TNT
                     let first = if block { vy.to_f64() / 8000.0 - gravity } else { vy.to_f64() / 8000.0 }
                     world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: first, vz: vz.to_f64() / 8000.0, gravity, drag: if block { 0.98 } else { 0.99 } })
                 }

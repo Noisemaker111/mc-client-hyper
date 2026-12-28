@@ -14,21 +14,47 @@ cat > "$classes/src/GL11.java" <<'JAVA'
 package org.lwjgl.opengl;
 public class GL11 {
     public static void glClearColor(float r, float g, float b, float a) {}
+    /** The part of the window drawn in, from its lower left, while drawing is held to one. */
+    public static int[] only;
+    public static void glScissor(int x, int y, int wide, int high) { only = new int[] { x, y, wide, high }; }
     public static void glEnable(int what) {}
-    public static void glDisable(int what) {}
+    public static void glDisable(int what) { if (what == 3089) only = null; }
     public static void glDepthMask(boolean on) {}
+    public static void glDepthFunc(int what) {}
+    public static void glBlendFunc(int from, int to) {}
+    public static void glPolygonOffset(float a, float b) {}
+    public static void glColorMask(boolean r, boolean g, boolean b, boolean a) {}
+    public static void glClear(int what) {}
+    public static void glBindTexture(int kind, int which) {}
+    public static void glTexParameteri(int kind, int what, int to) {}
 }
+JAVA
+cat > "$classes/src/GL13.java" <<'JAVA'
+package org.lwjgl.opengl;
+public class GL13 { public static void glActiveTexture(int which) {} }
+JAVA
+cat > "$classes/src/GL14.java" <<'JAVA'
+package org.lwjgl.opengl;
+public class GL14 extends GL11 {
+    public static void glBlendFuncSeparate(int a, int b, int c, int d) {}
+    public static void glBlendEquation(int how) {}
+}
+JAVA
+cat > "$classes/src/GLFW.java" <<'JAVA'
+package org.lwjgl.glfw;
+public class GLFW { /** No key is down. */ public static int glfwGetKey(long window, int key) { return 0; } }
 JAVA
 cat > "$classes/src/BufferUploader.java" <<'JAVA'
 package com.mojang.blaze3d.vertex;
 public class BufferUploader {
-    /** Each mesh and the number of the texture it would be drawn with. */
+    /** Each mesh, the number of the texture it would be drawn with, how solid the whole of it is, and the part of the window it is held to. */
     public static final java.util.List<Object[]> KEPT = new java.util.ArrayList<>();
-    public static void drawWithShader(MeshData mesh) { KEPT.add(new Object[] { mesh, com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(0) }); }
+    public static void drawWithShader(MeshData mesh) { KEPT.add(new Object[] { mesh, com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(0), com.mojang.blaze3d.systems.RenderSystem.getShaderColor()[3], org.lwjgl.opengl.GL11.only }); }
+    public static void reset() {}
 }
 JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
-javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
+javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
 for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//')}; do
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
