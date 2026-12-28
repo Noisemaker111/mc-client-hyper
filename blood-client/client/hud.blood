@@ -220,6 +220,8 @@ pub struct HudState {
     pub jump_scale: f32 = 0.0f32
     pub chat_lines: Vec<str>
     pub chat_input_open: bool = false
+    /// Ticks each of the last `chat_ages.len()` chat lines has been up; lines without one are fresh.
+    pub chat_ages: Vec<i32> = []
     /// The server's title, subtitle and action bar lines, and how opaque each is now.
     pub title: str = ""
     pub subtitle: str = ""
@@ -1003,6 +1005,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     // Filter out internal bracket-tagged state records (`[Player]`, `[Scoreboard]`, `[Score]`, `[Title]`, etc.)
     // so only real chat messages appear in the Vanilla chat box.
     let visible_chat: Vec<str> = []
+    let visible_alpha: Vec<f32> = []
     for ci in 0u64..state.chat_lines.len() {
         let raw_txt = state.chat_lines[ci]
         if raw_txt.is_empty()
@@ -1018,25 +1021,32 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         {
             continue
         }
+        // An open chat shows every line; a closed one lets them fade.
+        let lines = state.chat_lines.len()
+        let aged = state.chat_ages.len()
+        let alpha = if !state.chat_input_open && aged + ci >= lines && aged + ci - lines < aged { chat_line_alpha(state.chat_ages[aged + ci - lines]) } else { 1.0f32 }
+        if alpha <= 0.0f32 { continue }
+        visible_alpha.push(alpha)
         visible_chat.push(raw_txt.clone())
     }
     if visible_chat.len() > 0u64 {
         // Ten unfocused lines; each backdrop spans the whole 320px chat width plus its margins, not its text.
         // @derived net/minecraft/client/gui/components/ChatComponent.render
-        let max_show: u64 = 10u64
+        let max_show: u64 = if state.chat_input_open { 20u64 } else { 10u64 }
         let total_lines = visible_chat.len()
         let start_idx: u64 = if total_lines > max_show { total_lines - max_show } else { 0u64 }
         let shown = total_lines - start_idx
         let line_h = 9.0f32 * gui_scale
         for ci in 0u64..shown {
             let raw_txt = visible_chat[start_idx + ci]
+            let alpha = visible_alpha[start_idx + ci]
             let row_from_bottom = (shown - 1u64 - ci).to_f32()
             let ly = sh - 40.0f32 * gui_scale - (row_from_bottom + 1.0f32) * line_h
-            push_solid_rect(mut vertices, mut indices, sw, sh, 0.0f32, ly, 332.0f32 * gui_scale, line_h, 0.0f32, 0.0f32, 0.0f32, 0.50f32)
+            push_solid_rect(mut vertices, mut indices, sw, sh, 0.0f32, ly, 332.0f32 * gui_scale, line_h, 0.0f32, 0.0f32, 0.0f32, 0.50f32 * alpha)
             // The `GuiMessageTag` bar of a system or unsigned message, which is all an unsigned session receives.
             // @derived net/minecraft/client/gui/components/ChatComponent.render & net/minecraft/client/GuiMessageTag
-            push_solid_rect(mut vertices, mut indices, sw, sh, 0.0f32, ly, 2.0f32 * gui_scale, line_h, 0.816f32, 0.816f32, 0.816f32, 1.0f32)
-            push_mc_text(mut vertices, mut indices, sw, sh, 4.0f32 * gui_scale, ly + gui_scale, gui_scale, raw_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+            push_solid_rect(mut vertices, mut indices, sw, sh, 0.0f32, ly, 2.0f32 * gui_scale, line_h, 0.816f32, 0.816f32, 0.816f32, alpha)
+            push_mc_text(mut vertices, mut indices, sw, sh, 4.0f32 * gui_scale, ly + gui_scale, gui_scale, raw_txt, 1.0f32, 1.0f32, 1.0f32, alpha, true, reg)
         }
     }
 
