@@ -227,7 +227,8 @@ struct ShCutOut {
   let direct = (v.packed_tm >> 15u) & 1u;
   let is_raw = (v.packed_tm >> 16u) & 1u;
   let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, is_raw != 0u);
-  o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
+  // A raw coordinate is at most 4096, so its top bit says the entity is hurt or dying.
+  o.uv = vec2<f32>(f32(v.uv_packed & select(65535u, 32767u, is_raw != 0u)), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
   o.tile_id = v.packed_tm & 4095u;
   o.flags = (direct << 5u) | (is_raw << 6u);
   return o;
@@ -276,7 +277,8 @@ struct VOut {
   o.clip = u.vp * vec4<f32>(v.pos, 1.0);
   let is_raw = (v.packed_tm >> 16u) & 1u;
   let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, is_raw != 0u);
-  o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
+  // A raw coordinate is at most 4096, so its top bit says the entity is hurt or dying.
+  o.uv = vec2<f32>(f32(v.uv_packed & select(65535u, 32767u, is_raw != 0u)), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
   let t12 = v.packed_tm & 4095u;
   o.tile_id = select(t12, 0xfffffffeu, t12 == 4095u);
   o.tint_rgb = vec3<f32>(f32(v.packed_color & 255u), f32((v.packed_color >> 8u) & 255u), f32((v.packed_color >> 16u) & 255u)) / 255.0;
@@ -288,7 +290,7 @@ struct VOut {
   let sky_l = f32((v.packed_tm >> 18u) & 127u) / 127.0;
   let blk_l = f32((v.packed_tm >> 25u) & 127u) / 127.0;
   o.sky_blk = vec2<f32>(sky_l, blk_l);
-  o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u);
+  o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u) | ((is_raw & (v.uv_packed >> 15u)) << 8u);
   return o;
 }
 fn decode_face_normal(ndir: u32) -> vec3<f32> {
@@ -431,7 +433,10 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
     }
     combined = lm * shade;
   }
-  let lit = clamp(rgb * f.tint_rgb * combined, vec3<f32>(0.0), vec3<f32>(1.0));
+  // `OverlayTexture`'s red row, laid over the colour before the light.
+  var albedo = rgb * f.tint_rgb;
+  if ((f.flags & 256u) != 0u) { albedo = albedo * (178.0 / 255.0) + vec3<f32>(77.0 / 255.0, 0.0, 0.0); }
+  let lit = clamp(albedo * combined, vec3<f32>(0.0), vec3<f32>(1.0));
   let delta = f.world_pos - u.cam_pos.xyz;
   if ((f.flags & 128u) != 0u && length(delta) < 1.8) { return lit; }
   let fog_start = u.sun_dir.w;

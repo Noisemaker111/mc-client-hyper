@@ -61,7 +61,7 @@ pub const ENTITY_BEAM_ACTIVE_BIT: u8 = 1u8
 pub const ENTITY_SHOW_BOTTOM_BIT: u8 = 2u8
 pub const ENTITY_HURT_FLASH_BIT: u8 = 4u8
 
-/// Smooth `LivingEntity.lerpTo` interpolation & hurt-flash timer for a remote entity.
+/// Smooth `LivingEntity.lerpTo` interpolation for a remote entity.
 @derive(Copy, Eq)
 pub struct EntityLerpTarget {
     pub tx: f64
@@ -70,7 +70,6 @@ pub struct EntityLerpTarget {
     pub tyaw: f32
     pub tpitch: f32
     pub steps_left: u8
-    pub hurt_sec: f32
 }
 
 @derive(Copy, Eq)
@@ -103,11 +102,42 @@ pub struct RemoteEntity {
     pub beam_tz: i16 = 0i16
     pub villager_prof: u8
     pub beam_flags: u8 = ENTITY_SHOW_BOTTOM_BIT
+    /// The type's own flags: sitting, tame, asleep and the like, with `0x80` for an angry wolf or bee.
+    pub mob_flags: u8 = 0u8
+    /// What turns the whole body: `0x01` asleep, `0x02` in a riptide spin, `0x04` frozen through.
+    pub stance: u8 = 0u8
+    /// Which of its type's looks it wears, as its metadata sends it; `-1` until it does.
+    pub variant: i32 = -1
     /// Worn armour material per slot, one nibble each: boots, leggings, chestplate, head (`ARMOR_*`).
     pub gear: u16 = 0u16
     /// Item registry ids held in the main and off hand.
     pub main_item: u16 = 0u16
     pub off_item: u16 = 0u16
+    /// Item registry id in the head slot, for what `CustomHeadLayer` draws there.
+    pub head_item: u16 = 0u16
+    /// `Entity.DATA_POSE`, and the `age` at which the pose (or a sniffer's state) last changed.
+    pub pose: u8 = 0u8
+    pub pose_since: u32 = 0u32
+    /// The leather armour's colour, feet to head: `DyedItemColor.LEATHER_COLOR` until a dye says otherwise.
+    pub dyes: [u32; 4] = [10_511_680u32; 4]
+    /// `LivingEntity.DATA_ARROW_COUNT_ID` and `DATA_STINGER_COUNT_ID`: what is left sticking out of the body.
+    pub arrows: u8 = 0u8
+    pub stingers: u8 = 0u8
+    /// Client ticks since the entity was added (`Entity.tickCount`), which idle motion turns with.
+    pub age: u32 = 0u32
+    /// `WalkAnimationState.speed`; `walk_phase` is its position.
+    pub walk_speed: f32 = 0.0f32
+    /// An arm swing under way, and its tick (`LivingEntity.swinging` and `swingTime`).
+    pub swinging: bool = false
+    pub swing_tick: u8 = 0u8
+    /// `LivingEntity.hurtTime` and `deathTime`, in ticks.
+    pub hurt_ticks: u8 = 0u8
+    pub death_ticks: u8 = 0u8
+    pub dead: bool = false
+    pub baby: bool = false
+    /// A player's `DefaultPlayerSkin` (0..17, slim before wide) and `DATA_PLAYER_MODE_CUSTOMISATION`.
+    pub skin: u8 = 15u8
+    pub skin_parts: u8 = 0u8
 }
 
 pub fn RemoteEntity.beam_active(e: RemoteEntity) -> bool {
@@ -154,6 +184,8 @@ pub struct VoxelWorld {
     /// Flying arrows, tridents and thrown items: blocks per tick, until they strike a block.
     pub projectile_motion: Map<i32, ProjectileMotion>
     pub entities_dirty: bool
+    /// Time not yet made into a whole client tick for the entities.
+    pub entity_tick_accum: f32 = 0.0f32
     /// `Level.getSkyDarken`: sky-light levels lost to night and weather (0..11).
     pub sky_darken_levels: u8 = 0u8
     /// Camera yaw in Minecraft degrees, for meshes that face the viewer (entity flames).
@@ -881,21 +913,8 @@ pub fn VoxelWorld.upsert_entity(mut world: VoxelWorld, ent: RemoteEntity) {
 /// Updates the displayed block state ID for a dropped `minecraft:item` entity.
 pub fn VoxelWorld.set_entity_item_state(mut world: VoxelWorld, entity_id: i32, state_id: u16) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
-    world.entities.insert(entity_id, RemoteEntity {
-        entity_id: ent.entity_id,
-        entity_type: ent.entity_type,
-        x: ent.x, y: ent.y, z: ent.z,
-        yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg: ent.head_yaw_deg,
-        walk_phase: ent.walk_phase,
-        item_state: state_id,
-        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
-        villager_prof: ent.villager_prof,
-        beam_flags: ent.beam_flags,
-        gear: ent.gear,
-        main_item: ent.main_item,
-        off_item: ent.off_item,
-        villager_look: ent.villager_look,
-    })
+    ent.item_state = state_id
+    world.entities.insert(entity_id, ent)
     world.entities_dirty = true
 }
 
@@ -919,21 +938,8 @@ pub fn VoxelWorld.set_entity_villager_look(mut world: VoxelWorld, entity_id: i32
 pub fn VoxelWorld.set_entity_villager_prof(mut world: VoxelWorld, entity_id: i32, prof: u8) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
     if ent.villager_prof == prof { return }
-    world.entities.insert(entity_id, RemoteEntity {
-        entity_id: ent.entity_id,
-        entity_type: ent.entity_type,
-        x: ent.x, y: ent.y, z: ent.z,
-        yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg: ent.head_yaw_deg,
-        walk_phase: ent.walk_phase,
-        item_state: ent.item_state,
-        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
-        villager_prof: prof,
-        beam_flags: ent.beam_flags,
-        gear: ent.gear,
-        main_item: ent.main_item,
-        off_item: ent.off_item,
-        villager_look: ent.villager_look,
-    })
+    ent.villager_prof = prof
+    world.entities.insert(entity_id, ent)
     world.entities_dirty = true
 }
 
@@ -971,6 +977,9 @@ pub fn VoxelWorld.set_entity_crystal_beam(
         beam_tx: btx, beam_ty: bty, beam_tz: btz,
         villager_prof: ent.villager_prof,
         beam_flags: flags,
+        mob_flags: ent.mob_flags,
+        stance: ent.stance,
+        variant: ent.variant,
         gear: ent.gear,
         main_item: ent.main_item,
         off_item: ent.off_item,
@@ -992,66 +1001,28 @@ pub fn VoxelWorld.move_entity_delta(
 ) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
     let step_dist = std.f32.sqrt((dx * dx + dz * dz).to_f32())
-    let next = RemoteEntity {
-        entity_id: ent.entity_id,
-        entity_type: ent.entity_type,
-        x: ent.x + dx,
-        y: ent.y + dy,
-        z: ent.z + dz,
-        yaw_deg: if has_rot { yaw_deg } else { ent.yaw_deg },
-        pitch_deg: if has_rot { pitch_deg } else { ent.pitch_deg },
-        head_yaw_deg: if has_rot { yaw_deg } else { ent.head_yaw_deg },
-        walk_phase: ent.walk_phase + step_dist * 3.5f32,
-        item_state: ent.item_state,
-        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
-        villager_prof: ent.villager_prof,
-        beam_flags: ent.beam_flags,
-        gear: ent.gear,
-        main_item: ent.main_item,
-        off_item: ent.off_item,
-        villager_look: ent.villager_look,
-    }
-    world.entities.insert(entity_id, next)
+    // A move is measured from where the server last put it, not from where the lerp has got to.
+    let cur = world.entity_lerps.lookup(entity_id)
+    let (fx, fy, fz) = if cur is .Some(lt) && lt.steps_left > 0u8 { (lt.tx, lt.ty, lt.tz) } else { (ent.x, ent.y, ent.z) }
+    let (yaw, pitch) = if has_rot { (yaw_deg, pitch_deg) }
+        else if cur is .Some(lt) && lt.steps_left > 0u8 { (lt.tyaw, lt.tpitch) }
+        else { (ent.yaw_deg, ent.pitch_deg) }
+    world.entity_lerps.insert(entity_id, EntityLerpTarget { tx: fx + dx, ty: fy + dy, tz: fz + dz, tyaw: yaw, tpitch: pitch, steps_left: 3u8 })
     world.entities_dirty = true
 }
 
 pub fn VoxelWorld.rotate_entity(mut world: VoxelWorld, entity_id: i32, yaw_deg: f32, pitch_deg: f32) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
-    world.entities.insert(entity_id, RemoteEntity {
-        entity_id: ent.entity_id,
-        entity_type: ent.entity_type,
-        x: ent.x, y: ent.y, z: ent.z,
-        yaw_deg, pitch_deg, head_yaw_deg: ent.head_yaw_deg,
-        walk_phase: ent.walk_phase,
-        item_state: ent.item_state,
-        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
-        villager_prof: ent.villager_prof,
-        beam_flags: ent.beam_flags,
-        gear: ent.gear,
-        main_item: ent.main_item,
-        off_item: ent.off_item,
-        villager_look: ent.villager_look,
-    })
+    ent.yaw_deg = yaw_deg
+    ent.pitch_deg = pitch_deg
+    world.entities.insert(entity_id, ent)
     world.entities_dirty = true
 }
 
 pub fn VoxelWorld.rotate_entity_head(mut world: VoxelWorld, entity_id: i32, head_yaw_deg: f32) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
-    world.entities.insert(entity_id, RemoteEntity {
-        entity_id: ent.entity_id,
-        entity_type: ent.entity_type,
-        x: ent.x, y: ent.y, z: ent.z,
-        yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg,
-        walk_phase: ent.walk_phase,
-        item_state: ent.item_state,
-        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
-        villager_prof: ent.villager_prof,
-        beam_flags: ent.beam_flags,
-        gear: ent.gear,
-        main_item: ent.main_item,
-        off_item: ent.off_item,
-        villager_look: ent.villager_look,
-    })
+    ent.head_yaw_deg = head_yaw_deg
+    world.entities.insert(entity_id, ent)
     world.entities_dirty = true
 }
 
@@ -1067,26 +1038,13 @@ pub fn VoxelWorld.teleport_entity(
     let ddz = z - ent.z
     let d2 = ddx * ddx + ddy * ddy + ddz * ddz
     if d2 > 0.0001 && d2 < 256.0 {
-        let cur_hurt = if world.entity_lerps.lookup(entity_id) is .Some(lt) { lt.hurt_sec } else { 0.0f32 }
-        world.entity_lerps.insert(entity_id, EntityLerpTarget { tx: x, ty: y, tz: z, tyaw: yaw_deg, tpitch: pitch_deg, steps_left: 3u8, hurt_sec: cur_hurt })
+        world.entity_lerps.insert(entity_id, EntityLerpTarget { tx: x, ty: y, tz: z, tyaw: yaw_deg, tpitch: pitch_deg, steps_left: 3u8 })
         world.entities_dirty = true
         return
     }
-    let step_dist = std.f32.sqrt((ddx * ddx + ddz * ddz).to_f32())
-    world.entities.insert(entity_id, RemoteEntity {
-        entity_id: ent.entity_id,
-        entity_type: ent.entity_type,
-        x, y, z, yaw_deg, pitch_deg, head_yaw_deg: yaw_deg,
-        walk_phase: ent.walk_phase + step_dist * 3.5f32,
-        item_state: ent.item_state,
-        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
-        villager_prof: ent.villager_prof,
-        beam_flags: ent.beam_flags,
-        gear: ent.gear,
-        main_item: ent.main_item,
-        off_item: ent.off_item,
-        villager_look: ent.villager_look,
-    })
+    ent.x = x; ent.y = y; ent.z = z; ent.yaw_deg = yaw_deg; ent.pitch_deg = pitch_deg
+    let _ = world.entity_lerps.remove(entity_id)
+    world.entities.insert(entity_id, ent)
     world.entities_dirty = true
 }
 
@@ -1683,9 +1641,9 @@ pub struct EntityMeshes {
 /// entity is added here and nowhere else.
 /// @derived net/minecraft/client/renderer/LevelRenderer.renderLevel
 pub fn build_entity_meshes(world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> EntityMeshes {
-    let avatar_mesh = build_entities_mob_mesh(world, reg, anim_time_sec); append_nether_mobs_mesh(mut avatar_mesh, world); append_extra_mobs_mesh(mut avatar_mesh, world); append_more_mobs_mesh(mut avatar_mesh, world); append_paintings_mesh(mut avatar_mesh, world, reg); append_minecart_contents_mesh(mut avatar_mesh, world, reg); append_open_shulker_lids_mesh(mut avatar_mesh, world); append_block_entities_mesh(mut avatar_mesh, world, reg); append_horse_saddles_mesh(mut avatar_mesh, world)
+    let avatar_mesh = build_entities_mob_mesh(world, reg, anim_time_sec); append_nether_mobs_mesh(mut avatar_mesh, world); append_extra_mobs_mesh(mut avatar_mesh, world); append_more_mobs_mesh(mut avatar_mesh, world); append_paintings_mesh(mut avatar_mesh, world, reg); append_minecart_contents_mesh(mut avatar_mesh, world, reg); append_open_shulker_lids_mesh(mut avatar_mesh, world); append_block_entities_mesh(mut avatar_mesh, world, reg)
     if world.dimension == DIM_NETHER { relight_quads_for_nether(mut avatar_mesh) }
-    apply_entity_hurt_flash_tint(mut avatar_mesh, world); apply_entity_eye_light_and_equipment(mut avatar_mesh, world, reg)
+    apply_entity_eye_light_and_equipment(mut avatar_mesh, world, reg)
     let beam_mesh = build_crystal_beams_mesh(world, anim_time_sec); append_entity_ground_shadows(mut beam_mesh, world, reg); append_slime_outer_layer_mesh(mut beam_mesh, world); append_breeze_mesh(mut avatar_mesh, mut beam_mesh, world, anim_time_sec); append_beacon_beams_mesh(mut avatar_mesh, mut beam_mesh, world); append_allay_mesh(mut beam_mesh, world, anim_time_sec); append_vex_mesh(mut beam_mesh, world, anim_time_sec); append_warden_glow_mesh(mut beam_mesh, world, anim_time_sec)
     append_text_displays(mut avatar_mesh, mut beam_mesh, world, reg)
     EntityMeshes { solid: move avatar_mesh, see_through: move beam_mesh }
