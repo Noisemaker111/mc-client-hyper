@@ -1,6 +1,6 @@
-# Hyper MC client: 109845 of 112778 recorded features match
+# Hyper MC client: 111848 of 114775 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`28913fafd`](https://github.com/Noisemaker111/mc-client-hyper/commit/28913fafd96720bc6d400987d2d20cfb34ad681d), 2026-12-28 17:13 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`9c3a0f320`](https://github.com/Noisemaker111/mc-client-hyper/commit/9c3a0f320e72de3395cd5081e7e3fd79c0afdf75), 2026-12-28 17:25 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -26,7 +26,9 @@ Written by the merge queue from the locked scorer's own output at [`28913fafd`](
 | pistons | 8406 of 8406 |
 | portals | 198 of 198 |
 | rainfall | 144 of 144 |
+| registries | 657 of 659 |
 | riding | 188 of 188 |
+| sends | 22 of 22 |
 | sign_in | 180 of 180 |
 | sky | 3542 of 3542 |
 | slots | 2720 of 2720 |
@@ -34,5 +36,5 @@ Written by the merge queue from the locked scorer's own output at [`28913fafd`](
 | sounds | 461 of 461 |
 | textures | 1950 of 1950 |
 | ui | 6556 of 6871 |
-| uses | 10716 of 10735 |
+| uses | 12040 of 12051 |
 | weather | 876 of 876 |
