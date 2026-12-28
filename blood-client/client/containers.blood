@@ -1076,6 +1076,29 @@ pub fn format_enchant_clue(ench_id: i16, lvl: i16) -> str {
     "${base}${rom}"
 }
 
+/// The white shade over an item that cools down: as much of the slot, from the bottom, as of the time is left.
+/// @derived net/minecraft/client/gui/GuiGraphics.renderItemDecorations & net/minecraft/world/item/ItemCooldowns.getCooldownPercent
+pub fn push_slot_cooldown(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    slot_cx: f32,
+    slot_cy: f32,
+    item_id: i32,
+    cooldowns: [ItemCooldown],
+) {
+    for i in 0u64..cooldowns.len() {
+        if cooldowns[i].item_id != item_id { continue }
+        let (left, total) = (cooldowns[i].left, cooldowns[i].total)
+        // `Mth.floor(16 * (1 - share))` rows stay clear and `Mth.ceil(16 * share)` are shaded.
+        let tall = (16 * left + total - 1) / total
+        let top = slot_cy + (8 - tall).to_f32() * gui_scale
+        push_solid_rect(mut verts, mut inds, sw, sh, slot_cx - 8.0f32 * gui_scale, top, 16.0f32 * gui_scale, tall.to_f32() * gui_scale, 1.0f32, 1.0f32, 1.0f32, 127.0f32 / 255.0f32)
+    }
+}
+
 /// A stack as a slot shows it: the item and its count, and the bar of one that is worn.
 /// @derived net/minecraft/client/gui/GuiGraphics.renderItem & renderItemDecorations
 pub fn push_slot_stack(
@@ -1361,6 +1384,7 @@ pub fn append_container_overlay_mesh(
     player_xp_level: i32,
     is_creative: bool,
     reg: BakedRegistry,
+    cooldowns: Vec<ItemCooldown> = [],
 ) {
     if !st.is_open() { return }
 
@@ -1715,12 +1739,12 @@ pub fn append_container_overlay_mesh(
         }
     }
 
-    push_window_slots(mut verts, mut inds, sw, sh, gui_scale, st, reg)
+    push_window_slots(mut verts, mut inds, sw, sh, gui_scale, st, reg, cooldowns.view_of())
 }
 
 /// The slots' items and the hovered slot's highlight.
 pub fn push_window_slots(
-    mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, gui_scale: f32, st: ContainerScreenState, reg: BakedRegistry,
+    mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, gui_scale: f32, st: ContainerScreenState, reg: BakedRegistry, cooldowns: [ItemCooldown],
 ) {
     let (pw0, ph0) = container_panel_size(st.kind)
     let pw = if st.kind == CONTAINER_DYNAMIC { dynamic_panel_w(st.dynamic_wtype) } else { pw0 }
@@ -1753,6 +1777,7 @@ pub fn push_window_slots(
                 item,
                 reg,
             )
+            push_slot_cooldown(mut verts, mut inds, sw, sh, gui_scale, dx + 8.0f32 * gui_scale, dy + 8.0f32 * gui_scale, item.item_id, cooldowns)
         }
         // `AbstractContainerScreen.renderSlotHighlight` (bc 0..24): `0x80FFFFFF` (`-2130706433`).
         if eff_hov >= 0 && eff_hov.to_u64() == si {
