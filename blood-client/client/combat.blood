@@ -82,6 +82,9 @@ pub struct CombatSyncState {
     pub passenger_updates: u64
     pub title_events: u64
     pub border_updates: u64
+    /// The chat lines seen at the last tick, and how many ticks each has been there.
+    pub chat_seen: Vec<str> = []
+    pub chat_ages: Vec<i32> = []
     pub title: str = ""
     pub subtitle: str = ""
     pub title_left: i32 = 0
@@ -115,7 +118,6 @@ pub struct CombatSyncState {
     pub difficulty: u8
     pub difficulty_locked: bool
     pub block_events: u64
-    pub online_players: u32
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -131,6 +133,37 @@ pub struct CombatSyncState {
 pub fn CombatSyncState.show_action_bar(mut combat: CombatSyncState, text: str) {
     combat.action_bar = text.clone()
     combat.action_bar_left = 60
+}
+
+/// Ages the chat lines by a tick. The log only grows at its end and drops from its front, so the
+/// lines still there are the longest tail of the old log that starts the new one.
+pub fn CombatSyncState.tick_chat(mut combat: CombatSyncState, lines: [str]) {
+    let old = combat.chat_seen.len()
+    let kept: u64 = if old < lines.len() { old } else { lines.len() }
+    while kept > 0u64 {
+        let same = true
+        for i in 0u64..kept {
+            if combat.chat_seen[old - kept + i] != lines[i] { same = false; break }
+        }
+        if same { break }
+        kept -= 1u64
+    }
+    let ages: Vec<i32> = []
+    let seen: Vec<str> = []
+    for i in 0u64..lines.len() {
+        ages.push(if i < kept { combat.chat_ages[old - kept + i] + 1 } else { 1 })
+        seen.push(lines[i].clone())
+    }
+    combat.chat_ages = ages
+    combat.chat_seen = seen
+}
+
+/// A closed chat's line is solid for 180 ticks and gone at 200.
+/// @derived net/minecraft/client/gui/components/ChatComponent.getTimeFactor
+pub fn chat_line_alpha(age: i32) -> f32 {
+    let left = (1.0f32 - age.to_f32() / 200.0f32) * 10.0f32
+    let f = if left < 0.0f32 { 0.0f32 } else if left > 1.0f32 { 1.0f32 } else { left }
+    f * f
 }
 
 /// `Gui.tick` for the title and action bar timers.
@@ -192,7 +225,6 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
         attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32,
         simulation_distance: 10u8, difficulty: 2u8, difficulty_locked: false, block_events: 0u64,
-        online_players: 1u32,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
@@ -969,23 +1001,6 @@ priv fn apply_world_sync_play_packet(
         if (try read_stop_sound_packet(raw)) is .Ok(cue) && world.sounds.len() < 4_096u64 { world.sounds.push(move cue) }
         return true
     }
-    if pid == S2C_PLAYER_INFO_UPDATE {
-        if (try mc_read_u8(raw, 0u64)) is .Ok((actions, p1)) {
-            if (try mc_read_varint(raw, p1)) is .Ok((cnt, _p2)) {
-                if (actions & 1u8) != 0u8 && cnt > 0 { combat.online_players += cnt.to_u32(); let pnames = decode_player_info_add_names(raw); for pi in 0u64..pnames.len() { chat_messages.push("[Player] ${pnames[pi]}") } }
-            }
-        }
-        return true
-    }
-    if pid == S2C_PLAYER_INFO_REMOVE {
-        if (try mc_read_varint(raw, 0u64)) is .Ok((cnt, _p1)) {
-            if cnt > 0 {
-                let sub = cnt.to_u32()
-                combat.online_players = if combat.online_players > sub { combat.online_players - sub } else { 0u32 }
-            }
-        }
-        return true
-    }
     if pid == S2C_UPDATE_ATTRIBUTES {
         if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
             if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
@@ -1167,6 +1182,7 @@ pub fn apply_combat_play_packet(
         if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, _p1)) {
             let (sx, sy, sz) = mc_unpack_block_pos_1211(packed.to_u64())
             combat.spawn_x = sx; combat.spawn_y = sy; combat.spawn_z = sz
+            world.needles.spawn = (sx, sy, sz)
         }
         return true
     }
@@ -1621,7 +1637,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_i64_be(mut sp_b, mc_pack_block_pos_1211(16, 72, -32).to_i64())
     mc_write_f32_be(mut sp_b, 0.0f32)
     assert apply_combat_play_packet(S2C_SET_DEFAULT_SPAWN, sp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.spawn_x == 16 && cs.spawn_y == 72 && cs.spawn_z == -32
+    assert cs.spawn_x == 16 && cs.spawn_y == 72 && cs.spawn_z == -32 && w.needles.spawn == (16i32, 72i32, -32i32)
 
     let ee_b = std.bytes.Bytes.with_capacity(8u64)
     ee_b.push_u32_be(1u32); ee_b.push_byte(2u8)
@@ -1720,6 +1736,13 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     for _ in 0i32..41i32 { cs.tick_titles() }
     // `Gui.renderOverlayMessage` fades over the last 20 ticks.
     assert cs.action_bar_alpha() < 1.0f32 && cs.action_bar_alpha() > 0.9f32
+    // Lines age across the log dropping its oldest; a closed chat loses one at 200 ticks.
+    let first: Vec<str> = ["a", "b"]
+    let later: Vec<str> = ["b", "c"]
+    cs.tick_chat(first.view_of())
+    cs.tick_chat(later.view_of())
+    assert cs.chat_ages[0u64] == 2 && cs.chat_ages[1u64] == 1
+    assert chat_line_alpha(180) == 1.0f32 && chat_line_alpha(200) == 0.0f32
     let ta_b = std.bytes.Bytes.with_capacity(12u64)
     ta_b.push_u32_be(5u32); ta_b.push_u32_be(40u32); ta_b.push_u32_be(10u32)
     assert apply_combat_play_packet(S2C_SET_TITLES_ANIMATION, ta_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
@@ -1819,11 +1842,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     tcam.step_sprint_fov(true, 0.1f32)
     assert tcam.fov_y_rad > 1.25f32
 
-    // Wave 19: StopSound (0x6A), PlayerInfoUpdate/Remove (0x3E/0x3D)
-    let pi_add = std.bytes.Bytes.with_capacity(8u64); pi_add.push_byte(1u8); mc_write_varint(mut pi_add, 2)
-    assert apply_combat_play_packet(S2C_PLAYER_INFO_UPDATE, pi_add.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.online_players == 3u32
-    let pi_rem = std.bytes.Bytes.with_capacity(4u64); mc_write_varint(mut pi_rem, 1)
-    assert apply_combat_play_packet(S2C_PLAYER_INFO_REMOVE, pi_rem.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.online_players == 2u32
+    // Wave 19: StopSound (0x6A)
     let ss_b = std.bytes.Bytes.with_capacity(2u64); ss_b.push_byte(0u8)
     assert apply_combat_play_packet(S2C_STOP_SOUND, ss_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && w.sounds[w.sounds.len() - 1u64].stop
 }
