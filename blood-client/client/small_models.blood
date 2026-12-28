@@ -1,0 +1,421 @@
+/// Slimes, parrots and armour stands, from vanilla's own model layers.
+namespace voxel_client
+
+pub fn is_small_model(et: i32) -> bool {
+    et == ENTITY_TYPE_SLIME || et == ENTITY_TYPE_PARROT || et == ENTITY_TYPE_ARMOR_STAND || et == ENTITY_TYPE_PUFFERFISH || et == ENTITY_TYPE_FROG || et == ENTITY_TYPE_BAT || et == ENTITY_TYPE_SNIFFER
+}
+
+/// `SlimeRenderer.scale`: a hair under its size, and lifted by the same hair.
+/// @derived net/minecraft/client/renderer/entity/SlimeRenderer.scale
+priv fn slime_root(ent: RemoteEntity) -> Pose4 {
+    let sent = ent.villager_prof & 0x3fu8
+    let size = if sent > 0u8 { sent.to_f32() } else { 1.0f32 }
+    let s = 0.999f32 * size
+    model_root(ent, ent.yaw_deg, 0.0f32, (s, s, s), (0.0f32, 0.001f32 / size, 0.0f32))
+}
+
+/// `SlimeOuterLayer`: the gel round the slime, seen through.
+/// @derived net/minecraft/client/renderer/entity/layers/SlimeOuterLayer.render
+pub fn emit_slime_gel(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    render_model(mut verts, mut inds, MODEL_SLIME_OUTER, slime_root(ent), model_poses(MODEL_SLIME_OUTER), model_sheet(ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, 64u32, 32u32), sky8, blk8)
+}
+
+/// `ParrotModel.prepare` & `setupAnim`. A parrot off the ground flaps: `Parrot.calculateFlapping` turns the wings 1.8 a tick.
+/// @derived net/minecraft/client/model/ParrotModel.setupAnim & net/minecraft/world/entity/animal/Parrot.calculateFlapping
+priv fn pose_parrot(ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32) {
+    let l = MODEL_PARROT
+    let g = gait(ent)
+    let sitting = (ent.mob_flags & 0x01u8) != 0u8
+    let flying = !sitting && g.amount == 0.0f32
+    // `age` counts from 1; no tick has flapped before the first.
+    let ticks = age - 1.0f32
+    let bob: f32 = if flying && ticks >= 1.0f32 { std.f32.sin(1.8f32 * ticks) + 1.0f32 } else { 0.0f32 }
+    let lift = bob * 0.3f32
+    let pi: f32 = 3.1415927f32
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    pitch_part(l, mut poses, "body", 0.4937f32)
+    pitch_part(l, mut poses, "feather", -0.2214f32)
+    let leg: f32 = -0.0299f32 + (if flying { 0.6981317f32 } else if sitting { 1.0f32 } else { 0.0f32 })
+    if sitting {
+        move_part(l, mut poses, "head", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "tail", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "body", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "left_wing", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "right_wing", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "left_leg", 0.0f32, 1.0f32, 0.0f32)
+        move_part(l, mut poses, "right_leg", 0.0f32, 1.0f32, 0.0f32)
+        pitch_part(l, mut poses, "tail", 1.5388988f32)
+        turn_part(l, mut poses, "left_wing", -0.6981f32, -pi, -0.0873f32)
+        turn_part(l, mut poses, "right_wing", -0.6981f32, -pi, 0.0873f32)
+        pitch_part(l, mut poses, "left_leg", leg)
+        pitch_part(l, mut poses, "right_leg", leg)
+        return
+    }
+    for name in ["head", "tail", "body", "left_wing", "right_wing", "left_leg", "right_leg"] { move_part(l, mut poses, name, 0.0f32, lift, 0.0f32) }
+    pitch_part(l, mut poses, "tail", 1.015f32 + std.f32.cos(g.swing * 0.6662f32) * 0.3f32 * g.amount)
+    turn_part(l, mut poses, "left_wing", -0.6981f32, -pi, -0.0873f32 - bob)
+    turn_part(l, mut poses, "right_wing", -0.6981f32, -pi, 0.0873f32 + bob)
+    let step = std.f32.cos(g.swing * 0.6662f32) * 1.4f32 * g.amount
+    pitch_part(l, mut poses, "left_leg", leg + step)
+    pitch_part(l, mut poses, "right_leg", leg - step)
+}
+
+/// `ArmorStandModel`: sticks posed as the stand holds them, which is vanilla's default pose.
+/// @derived net/minecraft/client/model/ArmorStandModel.setupAnim & ArmorStandArmorModel.setupAnim
+priv fn armor_stand(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_ARMOR_STAND
+    let d2r: f32 = 0.0174532925f32
+    let poses = model_poses(l)
+    turn_part(l, mut poses, "left_arm", -10.0f32 * d2r, 0.0f32, -10.0f32 * d2r)
+    turn_part(l, mut poses, "right_arm", -15.0f32 * d2r, 0.0f32, 10.0f32 * d2r)
+    turn_part(l, mut poses, "left_leg", -d2r, 0.0f32, -d2r)
+    turn_part(l, mut poses, "right_leg", d2r, 0.0f32, d2r)
+    turn_part(l, mut poses, "base_plate", 0.0f32, -ent.yaw_deg * d2r, 0.0f32)
+    hide_part(l, mut poses, "hat")
+    if (ent.villager_prof & 0x04u8) == 0u8 {
+        hide_part(l, mut poses, "left_arm")
+        hide_part(l, mut poses, "right_arm")
+    }
+    if (ent.villager_prof & 0x08u8) != 0u8 { hide_part(l, mut poses, "base_plate") }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    let sheet = model_sheet(ENTITY_SHEET_ARMOR_STAND_X, ENTITY_SHEET_ARMOR_STAND_Y, 64u32, 64u32)
+    // A small stand is drawn as a young humanoid.
+    if (ent.villager_prof & 0x01u8) != 0u8 {
+        return young_model(mut verts, mut inds, l, root, "head", 2.0f32, 16.0f32, 0.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8)
+    }
+    render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)
+}
+
+/// `PufferfishRenderer`: a model for each puff state, bobbing, its two fins beating.
+/// @derived net/minecraft/client/renderer/entity/PufferfishRenderer.setupRotations & model/PufferfishBigModel.setupAnim
+priv fn pufferfish(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8) -> u64 {
+    let puff = ent.villager_prof & 0x03u8
+    let l = if puff == 0u8 { MODEL_PUFFERFISH_SMALL } else if puff == 1u8 { MODEL_PUFFERFISH_MEDIUM } else { MODEL_PUFFERFISH_BIG }
+    let poses = model_poses(l)
+    let (right, left) = if puff == 0u8 { ("right_fin", "left_fin") } else { ("right_blue_fin", "left_blue_fin") }
+    let beat = 0.4f32 * std.f32.sin(age * 0.2f32)
+    turn_part(l, mut poses, right, 0.0f32, 0.0f32, -0.2f32 + beat)
+    turn_part(l, mut poses, left, 0.0f32, 0.0f32, 0.2f32 - beat)
+    let bob = std.f32.cos(age * 0.05f32) * 0.08f32
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, -bob, 0.0f32))
+    render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_PUFFERFISH_X, ENTITY_SHEET_PUFFERFISH_Y, 32u32, 32u32), sky8, blk8)
+}
+
+/// `FrogModel.setupAnim`: the walk or the swim by how far it has gone, and treading water while still.
+/// @derived net/minecraft/client/model/FrogModel.setupAnim & HierarchicalModel.animateWalk
+priv fn frog(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, wet: bool, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_FROG
+    let poses = model_poses(l)
+    let g = gait(ent)
+    let speed: f32 = if wet { 1.0f32 } else { 1.5f32 }
+    let gone = std.f32.floor(g.swing * 50.0f32 * speed) / 1000.0f32
+    // One clip for each pose it holds: a leap, a croak or a lash of the tongue, from when the pose began.
+    let held = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
+    if ent.pose == 6u8 { animate_model(l, mut poses, ANIM_FROG_JUMP, held, 1.0f32) }
+    if ent.pose == 8u8 { animate_model(l, mut poses, ANIM_FROG_CROAK, held, 1.0f32) }
+    if ent.pose == 9u8 { animate_model(l, mut poses, ANIM_FROG_TONGUE, held, 1.0f32) }
+    animate_model(l, mut poses, if wet { ANIM_FROG_SWIM } else { ANIM_FROG_WALK }, gone, std.f32.min(g.amount * 2.5f32, 1.0f32))
+    if wet && g.amount <= 0.00001f32 { animate_model(l, mut poses, ANIM_FROG_IDLE_WATER, (age - 1.0f32) * 0.05f32, 1.0f32) }
+    let sheet = if ent.variant == 1 { model_sheet(ENTITY_SHEET_FROG_WARM_X, ENTITY_SHEET_FROG_WARM_Y, 48u32, 48u32) }
+        else if ent.variant == 2 { model_sheet(ENTITY_SHEET_FROG_COLD_X, ENTITY_SHEET_FROG_COLD_Y, 48u32, 48u32) }
+        else { model_sheet(ENTITY_SHEET_FROG_X, ENTITY_SHEET_FROG_Y, 48u32, 48u32) }
+    // The throat shows only while it croaks.
+    if ent.pose != 8u8 { hide_part(l, mut poses, "croaking_body") }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)
+}
+
+/// `BatModel.setupAnim`: flying or hanging by its own keyframes, the head still looking about while it hangs.
+/// @derived net/minecraft/client/model/BatModel.setupAnim
+priv fn bat(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_BAT
+    let poses = model_poses(l)
+    let resting = (ent.villager_prof & 0x01u8) != 0u8
+    if resting { turn_part(l, mut poses, "head", 0.0f32, gait(ent).head_y, 0.0f32) }
+    // `flyAnimationState` and `restAnimationState` start with its first tick.
+    if age > 1.0f32 { animate_model(l, mut poses, if resting { ANIM_BAT_RESTING } else { ANIM_BAT_FLYING }, (age - 1.0f32) * 0.05f32, 1.0f32) }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_BAT_X, ENTITY_SHEET_BAT_Y, 32u32, 32u32), sky8, blk8)
+}
+
+/// `SnifferModel.setupAnim`: the head follows the look, the walk plays by the distance walked, and a snifflet's
+/// parts are regrown by `BABY_TRANSFORM`.
+/// @derived net/minecraft/client/model/SnifferModel.setupAnim
+priv fn sniffer(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_SNIFFER
+    let poses = model_poses(l)
+    let g = gait(ent)
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    let gone = std.f32.floor(g.swing * 50.0f32 * 9.0f32) / 1000.0f32
+    // `Sniffer.State`: idling, happy, scenting, sniffing, searching, digging, rising.
+    let state = ent.variant
+    animate_model(l, mut poses, if state == 4 { ANIM_SNIFFER_SNIFF_SEARCH } else { ANIM_SNIFFER_WALK }, gone, std.f32.min(g.amount * 100.0f32, 1.0f32))
+    let held = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
+    if state == 1 { animate_model(l, mut poses, ANIM_SNIFFER_HAPPY, held, 1.0f32) }
+    if state == 2 { animate_model(l, mut poses, ANIM_SNIFFER_SNIFFSNIFF, held, 1.0f32) }
+    if state == 3 { animate_model(l, mut poses, ANIM_SNIFFER_LONGSNIFF, held, 1.0f32) }
+    if state == 5 { animate_model(l, mut poses, ANIM_SNIFFER_DIG, held, 1.0f32) }
+    if state == 6 { animate_model(l, mut poses, ANIM_SNIFFER_STAND_UP, held, 1.0f32) }
+    let size: f32 = if ent.baby { 0.5f32 } else { 1.0f32 }
+    if ent.baby { animate_model(l, mut poses, ANIM_BABY_TRANSFORM, 0.0f32, 1.0f32) }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), (0.0f32, 0.0f32, 0.0f32))
+    render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_SNIFFER_X, ENTITY_SHEET_SNIFFER_Y, 192u32, 192u32), sky8, blk8)
+}
+
+pub fn emit_small_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, wet: bool, sky8: u8, blk8: u8) -> u64 {
+    if ent.entity_type == ENTITY_TYPE_ARMOR_STAND { return armor_stand(mut verts, mut inds, ent, sky8, blk8) }
+    if ent.entity_type == ENTITY_TYPE_SLIME {
+        return render_model(mut verts, mut inds, MODEL_SLIME, slime_root(ent), model_poses(MODEL_SLIME), model_sheet(ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, 64u32, 32u32), sky8, blk8)
+    }
+    if ent.entity_type == ENTITY_TYPE_PUFFERFISH { return pufferfish(mut verts, mut inds, ent, age, sky8, blk8) }
+    if ent.entity_type == ENTITY_TYPE_FROG { return frog(mut verts, mut inds, ent, age, wet, sky8, blk8) }
+    if ent.entity_type == ENTITY_TYPE_BAT { return bat(mut verts, mut inds, ent, age, sky8, blk8) }
+    if ent.entity_type == ENTITY_TYPE_SNIFFER { return sniffer(mut verts, mut inds, ent, sky8, blk8) }
+    let poses = model_poses(MODEL_PARROT)
+    pose_parrot(ent, mut poses, age)
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    let sheet = if ent.variant >= 1 && ent.variant <= 4 { variant_sheet(54u32 + ent.variant.to_u32(), 32u32, 32u32) }
+        else { model_sheet(ENTITY_SHEET_PARROT_X, ENTITY_SHEET_PARROT_Y, 32u32, 32u32) }
+    render_model(mut verts, mut inds, MODEL_PARROT, root, poses, sheet, sky8, blk8)
+}
+
+/// `BoggedModel`'s mushrooms, which sit on the skull and turn with it; a sheared bogged has none.
+/// @derived net/minecraft/client/model/BoggedModel.createBodyLayer
+pub fn emit_bogged_mushrooms(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root: Pose4, head_x: f32, head_y: f32, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_BOGGED
+    let poses = model_poses(l)
+    turn_part(l, mut poses, "head", head_x, head_y, 0.0f32)
+    for name in ["head", "hat", "body", "right_arm", "left_arm", "right_leg", "left_leg"] {
+        let at = model_part(l, name)
+        let p = poses[at]
+        p.skipped = true
+        poses[at] = p
+    }
+    render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_BOGGED_X, ENTITY_SHEET_BOGGED_Y, 64u32, 32u32), sky8, blk8)
+}
+
+/// `LegacyRandomSource.next`: the next state and its top `bits` bits.
+priv fn java_next(seed: u64, bits: u64) -> (u64, u64) {
+    let next = (seed.wrapping_mul(25214903917u64).wrapping_add(11u64)) & 281474976710655u64
+    (next, next >> (48u64 - bits))
+}
+
+/// `LegacyRandomSource.nextInt(bound)`.
+priv fn java_next_int(seed: u64, bound: u64) -> (u64, u64) {
+    let (s, r) = java_next(seed, 31u64)
+    if (bound & (bound - 1u64)) == 0u64 { return (s, (bound * r) >> 31u64) }
+    let state = s
+    let drawn = r
+    while drawn - drawn % bound + (bound - 1u64) >= 2147483648u64 {
+        let (again, more) = java_next(state, 31u64)
+        state = again
+        drawn = more
+    }
+    (state, drawn % bound)
+}
+
+priv fn java_next_float(seed: u64) -> (u64, f32) {
+    let (s, r) = java_next(seed, 24u64)
+    (s, r.to_u32().to_f32() * 0.000000059604645f32)
+}
+
+/// One flat quad of a stuck thing: `corners` in the arrow's own space, shaded by the normal vanilla gives it, which
+/// `across` (two edges whose cross product is that normal) stands for.
+priv fn stuck_quad(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, corners: [(f32, f32, f32); 4], uvs: [(f32, f32); 4], across: [(f32, f32, f32); 2], sx: u32, sy: u32, size: f32, sky8: u8, blk8: u8) {
+    let o = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let a = pose.transform_pt(across[0u64].0, across[0u64].1, across[0u64].2)
+    let b = pose.transform_pt(across[1u64].0, across[1u64].1, across[1u64].2)
+    let col = pack_vertex_color(255u8, 255u8, 255u8, vanilla_entity_mix_light_f32(o, a, b))
+    let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
+    let base = verts.len().to_u32()
+    for k in 0u64..4u64 {
+        let c = pose.transform_pt(corners[k].0, corners[k].1, corners[k].2)
+        let u = (sx.to_f32() + uvs[k].0 * size) / ATLAS_WIDTH.to_f32()
+        let v = (sy.to_f32() + uvs[k].1 * size) / ATLAS_HEIGHT.to_f32()
+        verts.push(Vertex { x: c.0, y: c.1, z: c.2, u, v, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    }
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+}
+
+/// `ArrowRenderer.render` from where the arrow sits: two crossed end quads and four flights.
+/// @derived net/minecraft/client/renderer/entity/ArrowRenderer.render
+priv fn stuck_arrow(mut verts: Vec<Vertex>, mut inds: Vec<u32>, at: Pose4, yaw: f32, pitch: f32, sky8: u8, blk8: u8) -> u64 {
+    let d2r: f32 = 0.0174532925f32
+    let pose = at.mul(Pose4.rot_y((yaw - 90.0f32) * d2r)).mul(Pose4.rot_z(pitch * d2r)).mul(Pose4.rot_x(45.0f32 * d2r))
+        .mul(Pose4.scaling(0.05625f32, 0.05625f32, 0.05625f32)).mul(Pose4.translation(-4.0f32, 0.0f32, 0.0f32))
+    let near: [(f32, f32, f32); 2] = [(0.0f32, 0.0f32, 1.0f32), (0.0f32, 1.0f32, 0.0f32)]
+    stuck_quad(mut verts, mut inds, pose,
+        [(-7.0f32, -2.0f32, -2.0f32), (-7.0f32, -2.0f32, 2.0f32), (-7.0f32, 2.0f32, 2.0f32), (-7.0f32, 2.0f32, -2.0f32)],
+        [(0.0f32, 0.15625f32), (0.15625f32, 0.15625f32), (0.15625f32, 0.3125f32), (0.0f32, 0.3125f32)],
+        near, ENTITY_SHEET_ARROW_X, ENTITY_SHEET_ARROW_Y, 32.0f32, sky8, blk8)
+    stuck_quad(mut verts, mut inds, pose,
+        [(-7.0f32, 2.0f32, -2.0f32), (-7.0f32, 2.0f32, 2.0f32), (-7.0f32, -2.0f32, 2.0f32), (-7.0f32, -2.0f32, -2.0f32)],
+        [(0.0f32, 0.15625f32), (0.15625f32, 0.15625f32), (0.15625f32, 0.3125f32), (0.0f32, 0.3125f32)],
+        near, ENTITY_SHEET_ARROW_X, ENTITY_SHEET_ARROW_Y, 32.0f32, sky8, blk8)
+    let turned = pose
+    for _ in 0u64..4u64 {
+        turned = turned.mul(Pose4.rot_x(90.0f32 * d2r))
+        stuck_quad(mut verts, mut inds, turned,
+            [(-8.0f32, -2.0f32, 0.0f32), (8.0f32, -2.0f32, 0.0f32), (8.0f32, 2.0f32, 0.0f32), (-8.0f32, 2.0f32, 0.0f32)],
+            [(0.0f32, 0.0f32), (0.5f32, 0.0f32), (0.5f32, 0.15625f32), (0.0f32, 0.15625f32)],
+            [(1.0f32, 0.0f32, 0.0f32), (0.0f32, 1.0f32, 0.0f32)], ENTITY_SHEET_ARROW_X, ENTITY_SHEET_ARROW_Y, 32.0f32, sky8, blk8)
+    }
+    6u64
+}
+
+/// `BeeStingerLayer.renderStuckItem`: four faces of the sting, all shaded as facing up its own y.
+/// @derived net/minecraft/client/renderer/entity/layers/BeeStingerLayer.renderStuckItem
+priv fn stuck_stinger(mut verts: Vec<Vertex>, mut inds: Vec<u32>, at: Pose4, yaw: f32, pitch: f32, sky8: u8, blk8: u8) -> u64 {
+    let d2r: f32 = 0.0174532925f32
+    let turned = at.mul(Pose4.rot_y((yaw - 90.0f32) * d2r)).mul(Pose4.rot_z(pitch * d2r)).mul(Pose4.rot_x(45.0f32 * d2r))
+        .mul(Pose4.scaling(0.03125f32, 0.03125f32, 0.03125f32)).mul(Pose4.translation(2.5f32, 0.0f32, 0.0f32))
+    for _ in 0u64..4u64 {
+        turned = turned.mul(Pose4.rot_x(90.0f32 * d2r))
+        stuck_quad(mut verts, mut inds, turned,
+            [(-4.5f32, -1.0f32, 0.0f32), (4.5f32, -1.0f32, 0.0f32), (4.5f32, 1.0f32, 0.0f32), (-4.5f32, 1.0f32, 0.0f32)],
+            [(0.0f32, 0.0f32), (0.125f32, 0.0f32), (0.125f32, 0.0625f32), (0.0f32, 0.0625f32)],
+            [(0.0f32, 0.0f32, 1.0f32), (1.0f32, 0.0f32, 1.0f32)], ENTITY_SHEET_BEE_STINGER_X, ENTITY_SHEET_BEE_STINGER_Y, 16.0f32, sky8, blk8)
+    }
+    4u64
+}
+
+/// `StuckInBodyLayer` on a player: each arrow or sting at a point of a part's box, both drawn by a random seeded with
+/// the entity's id, so it stays where it is as the limb moves.
+/// @derived net/minecraft/client/renderer/entity/layers/StuckInBodyLayer.render & PlayerModel.getRandomModelPart
+pub fn emit_stuck_in_body(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, root: Pose4, anim: MobAnimPose, sky8: u8, blk8: u8) -> u64 {
+    if ent.arrows == 0u8 && ent.stingers == 0u8 { return 0u64 }
+    // Skins 0..8 have the slim arms.
+    let (first, count) = MODEL_LAYER_PARTS[if ent.skin.to_u32() < 9u32 { MODEL_PLAYER_SLIM } else { MODEL_PLAYER }]
+    // `PlayerModel.parts`: every part with a box, in the model's own order.
+    let parts: Vec<u64> = Vec.new()
+    for i in first.to_u64()..(first + count).to_u64() {
+        let (_, _, _, _, _, _, _, _, n) = MODEL_PARTS[i]
+        if n > 0u32 { parts.push(i) }
+    }
+    let q: u64 = 0u64
+    for layer in 0u32..2u32 {
+        let number: u8 = if layer == 0u32 { ent.arrows } else { ent.stingers }
+        let seed: u64 = (ent.entity_id.to_u32().to_u64() ^ 25214903917u64) & 281474976710655u64
+        for _ in 0u8..number {
+            let (s1, picked) = java_next_int(seed, parts.len())
+            let i = parts[picked]
+            // Each of the player's parts is a single box.
+            let (s2, _) = java_next_int(s1, 1u64)
+            let (s3, f) = java_next_float(s2)
+            let (s4, g) = java_next_float(s3)
+            let (s5, h) = java_next_float(s4)
+            seed = s5
+            let (parent, x, y, z, xr, yr, zr, quad, n) = MODEL_PARTS[i]
+            let name = MODEL_PART_NAMES[i]
+            let limb = if name == "hat" { "head" } else if name == "jacket" { "body" } else if name == "right_sleeve" { "right_arm" }
+                else if name == "left_sleeve" { "left_arm" } else if name == "right_pants" { "right_leg" } else if name == "left_pants" { "left_leg" } else { name }
+            if limb == "head" { xr = xr + anim.head_x; yr = yr + anim.head_y }
+            else if limb == "body" { yr = yr + anim.body_y }
+            else if limb == "right_arm" { xr = xr + anim.r_arm_x; yr = yr + anim.r_arm_y; zr = zr + anim.r_arm_z; x = x + anim.arm_in; z = z + anim.arm_back }
+            else if limb == "left_arm" { xr = xr + anim.l_arm_x; yr = yr + anim.l_arm_y; zr = zr + anim.l_arm_z; x = x - anim.arm_in; z = z - anim.arm_back }
+            else if limb == "right_leg" { xr = xr + anim.r_leg_x; yr = yr + anim.leg_twist; zr = zr + anim.leg_twist }
+            else if limb == "left_leg" { xr = xr + anim.l_leg_x; yr = yr - anim.leg_twist; zr = zr - anim.leg_twist }
+            // `HumanoidModel.setupAnim` sets both arms' height, over the slim model's own.
+            if limb == "right_arm" || limb == "left_arm" { y = 2.0f32 }
+            // The box itself, without the deformation its quads were grown by.
+            let grown: f32 = if name == "hat" { 0.5f32 } else if name != limb { 0.25f32 } else { 0.0f32 }
+            let lo: [f32; 3] = [1000.0f32; 3]
+            let hi: [f32; 3] = [-1000.0f32; 3]
+            for v in quad.to_u64() * 4u64..(quad + n).to_u64() * 4u64 {
+                for axis in 0u64..3u64 {
+                    let at = MODEL_QUADS[v * 5u64 + axis]
+                    if at < lo[axis] { lo[axis] = at }
+                    if at > hi[axis] { hi[axis] = at }
+                }
+            }
+            let inset = grown / 16.0f32
+            let px = (lo[0u64] + inset) + f * ((hi[0u64] - inset) - (lo[0u64] + inset))
+            let py = (lo[1u64] + inset) + g * ((hi[1u64] - inset) - (lo[1u64] + inset))
+            let pz = (lo[2u64] + inset) + h * ((hi[2u64] - inset) - (lo[2u64] + inset))
+            let at = root.apply_model_part(x, y, z, xr, yr, zr).mul(Pose4.translation(px, py, pz))
+            let a = 1.0f32 - f * 2.0f32
+            let b = 1.0f32 - g * 2.0f32
+            let c = 1.0f32 - h * 2.0f32
+            let yaw = std.f32.atan2(a, c) * 57.295776f32
+            let pitch = std.f32.atan2(b, std.f32.sqrt(a * a + c * c)) * 57.295776f32
+            q += if layer == 0u32 { stuck_arrow(mut verts, mut inds, at, yaw, pitch, sky8, blk8) }
+                else { stuck_stinger(mut verts, mut inds, at, yaw, pitch, sky8, blk8) }
+        }
+    }
+    q
+}
+
+/// Which of vanilla's armour layers `et` wears: the leggings' inner one or the outer one. Zero for one that wears none.
+/// @derived net/minecraft/client/model/geom/LayerDefinitions.createRoots
+priv fn armor_model(ent: RemoteEntity, inner: bool) -> u64 {
+    let et = ent.entity_type
+    if et == ENTITY_TYPE_ZOMBIE { return if inner { MODEL_ZOMBIE_INNER_ARMOR } else { MODEL_ZOMBIE_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_HUSK { return if inner { MODEL_HUSK_INNER_ARMOR } else { MODEL_HUSK_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_DROWNED { return if inner { MODEL_DROWNED_INNER_ARMOR } else { MODEL_DROWNED_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_ZOMBIE_VILLAGER { return if inner { MODEL_ZOMBIE_VILLAGER_INNER_ARMOR } else { MODEL_ZOMBIE_VILLAGER_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_GIANT { return if inner { MODEL_GIANT_INNER_ARMOR } else { MODEL_GIANT_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_PIGLIN { return if inner { MODEL_PIGLIN_INNER_ARMOR } else { MODEL_PIGLIN_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_PIGLIN_BRUTE { return if inner { MODEL_PIGLIN_BRUTE_INNER_ARMOR } else { MODEL_PIGLIN_BRUTE_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_ZOMBIFIED_PIGLIN { return if inner { MODEL_ZOMBIFIED_PIGLIN_INNER_ARMOR } else { MODEL_ZOMBIFIED_PIGLIN_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_SKELETON { return if inner { MODEL_SKELETON_INNER_ARMOR } else { MODEL_SKELETON_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_STRAY { return if inner { MODEL_STRAY_INNER_ARMOR } else { MODEL_STRAY_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_WITHER_SKELETON { return if inner { MODEL_WITHER_SKELETON_INNER_ARMOR } else { MODEL_WITHER_SKELETON_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_ARMOR_STAND { return if inner { MODEL_ARMOR_STAND_INNER_ARMOR } else { MODEL_ARMOR_STAND_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_PLAYER {
+        // Skins 0..8 have the slim arms.
+        if ent.skin.to_u32() < 9u32 { return if inner { MODEL_PLAYER_SLIM_INNER_ARMOR } else { MODEL_PLAYER_SLIM_OUTER_ARMOR } }
+        return if inner { MODEL_PLAYER_INNER_ARMOR } else { MODEL_PLAYER_OUTER_ARMOR }
+    }
+    // `BoggedRenderer` borrows the skeleton's.
+    if et == ENTITY_TYPE_BOGGED { return if inner { MODEL_SKELETON_INNER_ARMOR } else { MODEL_SKELETON_OUTER_ARMOR } }
+    0u64
+}
+
+/// `HumanoidArmorLayer.renderArmorPiece`: the parts `setPartVisibility` leaves for `slot` (0 feet, 1 legs, 2 chest,
+/// 3 head), posed as the wearer is.
+/// @derived net/minecraft/client/renderer/entity/layers/HumanoidArmorLayer
+pub fn emit_armor_piece(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, slot: u32, root: Pose4, anim: MobAnimPose, sx: u32, sy: u32, sky8: u8, blk8: u8) -> u64 {
+    let l = armor_model(ent, slot == 1u32)
+    if l == 0u64 { return 0u64 }
+    let poses = model_poses(l)
+    let head = model_part(l, "head")
+    let hat = model_part(l, "hat")
+    let body = model_part(l, "body")
+    let right_arm = model_part(l, "right_arm")
+    let left_arm = model_part(l, "left_arm")
+    let right_leg = model_part(l, "right_leg")
+    let left_leg = model_part(l, "left_leg")
+    for i in 1u64..poses.len() {
+        let worn = if slot == 3u32 { i == head || i == hat } else if slot == 2u32 { i == body || i == right_arm || i == left_arm }
+            else if slot == 1u32 { i == body || i == right_leg || i == left_leg } else { i == right_leg || i == left_leg }
+        let p = poses[i]
+        if i == head || i == hat { p.xr = p.xr + anim.head_x; p.yr = p.yr + anim.head_y }
+        else if i == body { p.yr = p.yr + anim.body_y }
+        else if i == right_arm || i == left_arm {
+            let side: f32 = if i == right_arm { 1.0f32 } else { -1.0f32 }
+            // `HumanoidModel.setupAnim` sets both arms' height, over the slim model's own.
+            if ent.entity_type != ENTITY_TYPE_ARMOR_STAND { p.y = 2.0f32 }
+            p.x = p.x + side * anim.arm_in; p.z = p.z + side * anim.arm_back
+            p.xr = p.xr + if i == right_arm { anim.r_arm_x } else { anim.l_arm_x }
+            p.yr = p.yr + if i == right_arm { anim.r_arm_y } else { anim.l_arm_y }
+            p.zr = p.zr + if i == right_arm { anim.r_arm_z } else { anim.l_arm_z }
+        } else if i == right_leg || i == left_leg {
+            let side: f32 = if i == right_leg { 1.0f32 } else { -1.0f32 }
+            // `copyPropertiesTo`: the armour stands where the wearer's legs do, and a skeleton's are 2 apart, not 1.9.
+            let et = ent.entity_type
+            if et == ENTITY_TYPE_SKELETON || et == ENTITY_TYPE_STRAY || et == ENTITY_TYPE_BOGGED || et == ENTITY_TYPE_WITHER_SKELETON { p.x = -2.0f32 * side }
+            p.xr = p.xr + if i == right_leg { anim.r_leg_x } else { anim.l_leg_x }
+            p.yr = p.yr + side * anim.leg_twist; p.zr = p.zr + side * anim.leg_twist
+        }
+        p.hidden = !worn
+        poses[i] = p
+    }
+    let sheet = model_sheet(sx, sy, 64u32, 32u32)
+    if !anim.baby { return render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8) }
+    // `AgeableListModel.renderToBuffer`: a big head on a half-size body.
+    let big = root.mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32))
+    let small = root.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(0.0f32, 1.5f32, 0.0f32))
+    let apart: Vec<(str, Pose4)> = [("head", big)]
+    render_model_apart(mut verts, mut inds, l, small, apart, poses, sheet, sky8, blk8)
+}

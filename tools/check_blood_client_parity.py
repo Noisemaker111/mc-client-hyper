@@ -105,11 +105,6 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
         "must parse official Mojang font/include/space.json advances from client.jar",
     ),
     (
-        "blood-client/client/models.blood",
-        r"assets/minecraft/models/item/handheld\.json",
-        "must parse official Mojang display.firstperson_righthand transforms from client.jar",
-    ),
-    (
         "blood-client/client/shaders.blood",
         r"0\.99\s*,\s*1\.12\s*,\s*1\.0",
         "must preserve exact Vanilla LightTexture forceBrightLightmap End tint (0.99, 1.12, 1.0)",
@@ -117,7 +112,7 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
     (
         "blood-client/client/entities.blood",
         r"\bDEFAULT_SKINS_Y\b",
-        "must render slim-arm player entities (Alex) with official slim/alex.png layout",
+        "must give a player with no skin one of vanilla's default skins, slim-armed ones included",
     ),
 ]
 

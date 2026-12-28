@@ -841,11 +841,15 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     world.view_yaw_deg = cam.yaw_rad * 57.29578f32
     world.view_pitch_deg = cam.pitch_rad * 57.29578f32
     world.sky_darken_levels = sky_darken_levels(active_dim, if time_of_day_override >= 0i64 { time_of_day_override } else { live_time_of_day }, live_rain_level, live_thunder_level)
+    // One still picture: columns this camera does not see are not built. A shadow can come from one of those, and speed and
+    // death change the view further down, so then all of them are.
+    let view_changes = (got_hp && live_health <= 0.0f32) || live_mob_effects.has(MOB_EFFECT_SPEED)
+    let unseen = if enable_shadows || view_changes { 0u64 } else { world.leave_out_unseen_columns(cam.frustum(), assets.registry) }
     let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu(assets.registry, 0.75f32)
     let t_mesh1 = std.sys.Clock.now()
 
     let stats_pre = world.aggregate_stats()
-    if stats_pre.indices == 0u64 {
+    if stats_pre.indices == 0u64 && unseen == 0u64 {
         write_line("error: joined server $host:$port (${c_recv} chunks) but world mesh has 0 triangles")
         return 12u8
     }
@@ -955,10 +959,17 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     )
     let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, weather_bytes.view_of(), weather_cols)
 
-    // Build & upload GPU-instanced real Mojang particle sprites (`flame.png`, `generic_0..7.png`) around torches/campfires/lanterns/portals!
-    let (part_bytes, part_total, part_flames, part_smoke, part_portals) = build_world_particles(
-        world, cam.position.x, cam.position.y, cam.position.z, 0.75f32,
-    )
+    // Two seconds of particles around the eye.
+    let particles = ParticleGame.new(1u64)
+    let who = ParticlePlayer {
+        eye: (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()),
+        feet: (cam.position.x.to_f64(), cam.position.y.to_f64() - 1.62, cam.position.z.to_f64()),
+        motion: (0.0, 0.0, 0.0), sprinting: false, rain_level: live_rain_level, thunder_level: live_thunder_level,
+    }
+    for _ in 0u32..40u32 { particles.tick(world, assets.registry, who) }
+    let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let (pr, pu) = (cam.right(), cam.up())
+    let part_total = particles.frame(mut world, assets.registry, who, 0.0f32, (pr.x, pr.y, pr.z), (pu.x, pu.y, pu.z), mut part_bytes)
     let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_total)
 
     let is_underwater = eye_in_water || live_air < 300
@@ -1155,7 +1166,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
     write_line("  adapter:       $adapter (${width}x${height}) shadows=${use_shadows}")
     write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} enderman_tex=${assets.has_real_enderman} chest_3d=${assets.has_real_chest} moon_tex=${assets.has_real_moon} particle_tex=${assets.has_real_particles} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
-    write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) sky_light=${frame.light.sky_darken} glow=${frame.atmo.glow_a} stars=${frame.star_brightness} moon_phase=${frame.moon_phase} particles=${part_total} (flame=${part_flames} smoke=${part_smoke} portal=${part_portals}) nameplates=${nameplate_count} chat_loopback=${chat_loopback_ok}")
+    write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) sky_light=${frame.light.sky_darken} glow=${frame.atmo.glow_a} stars=${frame.star_brightness} moon_phase=${frame.moon_phase} particles=${part_total} nameplates=${nameplate_count} chat_loopback=${chat_loopback_ok}")
     write_line("  boss_weather:  boss_bar=${boss_active_log} ('${boss_title_log}' hp=${boss_hp_log}) crystal_beam_tris=${world.beams_tris} rain=${live_rain_level} thunder=${live_thunder_level} weather_events=${live_weather_events} weather_cols=${weather_cols} (snow=${weather_snow_cols})")
     let dragon_found = false
     let dragon_x = 0.0f64
@@ -1313,7 +1324,7 @@ priv fn run_interactive_window_client(
     let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let break_bursts: Vec<BreakParticleBurst> = []
+    let particles = ParticleGame.new(std.sys.Clock.now()); let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
     let sound_bank = load_interactive_sound_bank(); let prev_snd_events: u64 = 0u64; let paused = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
     let eye_clock = EyeClock {}
 
@@ -1376,18 +1387,12 @@ priv fn run_interactive_window_client(
         while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; step_projectiles(mut world, assets.registry); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true }
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
         if conn.combat.has_break_burst {
-            break_bursts.push(BreakParticleBurst { x: conn.combat.break_bx.to_f32(), y: conn.combat.break_by.to_f32(), z: conn.combat.break_bz.to_f32(), age_sec: 0.0f32 })
             if sound_bank.dig_stone_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_stone_wav.view_of()) }
             conn.combat.has_break_burst = false
         }
         if conn.combat.sound_events > prev_snd_events {
             prev_snd_events = conn.combat.sound_events
             if sound_bank.dig_grass_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_grass_wav.view_of()) }
-        }
-        if break_bursts.len() > 0u64 {
-            let next_bursts: Vec<BreakParticleBurst> = []
-            for bi in 0u64..break_bursts.len() { let b = break_bursts[bi]; b.age_sec += dt; if b.age_sec < 0.45f32 { next_bursts.push(b) } }
-            break_bursts = next_bursts
         }
 
         let ui_open = conn.container.is_open() || chat_input.open
@@ -1453,8 +1458,8 @@ priv fn run_interactive_window_client(
                 let _ = mining.step_dig(false, .None, dt)
                 if hit_opt is .Some(hit) && st.lmb_clicked {
                     mining.trigger_swing()
+                    particles.engine.destroy_block(world, assets.registry, hit.bx, hit.by, hit.bz, world.get_block(hit.bx, hit.by, hit.bz))
                     let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR); blocks_broken += 1u64
-                    break_bursts.push(BreakParticleBurst { x: hit.bx.to_f32(), y: hit.by.to_f32(), z: hit.bz.to_f32(), age_sec: 0.0f32 })
                     if sound_bank.dig_stone_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_stone_wav.view_of()) }
                     if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
                 }
@@ -1464,8 +1469,8 @@ priv fn run_interactive_window_client(
                     MiningAction.StartDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_start_dig(bx, by, bz, face_id) } },
                     MiningAction.AbortDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
                     MiningAction.FinishDig { bx, by, bz, face_id } => {
+                        particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
                         let _ = world.set_block(bx, by, bz, STATE_AIR); blocks_broken += 1u64
-                        break_bursts.push(BreakParticleBurst { x: bx.to_f32(), y: by.to_f32(), z: bz.to_f32(), age_sec: 0.0f32 })
                         if connected && conn.phase == ClientPhase.Play { connected = conn.send_finish_dig(bx, by, bz, face_id) }
                     },
                     MiningAction.Idle => {},
@@ -1549,13 +1554,21 @@ priv fn run_interactive_window_client(
             let _ = WgpuHost.clear_mesh_slot(CLOUDS_GPU_SLOT)
         }
 
-        if now - last_fx_ns >= 50_000_000u64 || break_bursts.len() > 0u64 {
+        if now - last_fx_ns >= 50_000_000u64 {
             last_fx_ns = now; let (w_bytes, w_cols, _w_snow) = build_weather_instances(world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false); let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
-            let (p_bytes, p_cnt0, _pf, _ps, _pp) = build_world_particles(world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec)
-            let p_cnt1 = append_break_burst_particles(mut p_bytes, p_cnt0, break_bursts.view_of())
-            let p_cnt2 = append_sprint_and_splash_particles(mut p_bytes, p_cnt1, phys.feet_pos.x, phys.feet_pos.y, phys.feet_pos.z, is_water_state(world.get_block(floor_f32_to_i32(phys.feet_pos.x), floor_f32_to_i32(phys.feet_pos.y), floor_f32_to_i32(phys.feet_pos.z))), phys.sprinting && phys.on_ground, anim_time_sec)
-            let p_cnt = append_underwater_bubble_particles(mut p_bytes, p_cnt2, cam.position.x, cam.position.y, cam.position.z, is_water_state(world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))), anim_time_sec); let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, p_bytes.view_of(), p_cnt)
+            // `ParticleEngine.crack`: a chip a tick off the face being mined.
+            if mining.active { particles.engine.crack_block(world, assets.registry, mining.bx, mining.by, mining.bz, mining.face_id.to_u32()) }
         }
+        let feet = phys.feet_pos
+        let who = ParticlePlayer {
+            eye: (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()),
+            feet: (feet.x.to_f64(), feet.y.to_f64(), feet.z.to_f64()),
+            motion: (phys.vel.x.to_f64() / 20.0, phys.vel.y.to_f64() / 20.0, phys.vel.z.to_f64() / 20.0),
+            sprinting: phys.sprinting && phys.on_ground, rain_level: conn.rain_level, thunder_level: conn.thunder_level,
+        }
+        let (pr, pu) = (cam.right(), cam.up())
+        let part_count = particles.frame(mut world, assets.registry, who, dt, (pr.x, pr.y, pr.z), (pu.x, pu.y, pu.z), mut part_bytes)
+        let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_count)
 
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
         if chat_input.open && st.scroll_delta != 0 { chat_scroll = if st.scroll_delta > 0 { chat_scroll + 1u64 } else if chat_scroll > 0u64 { chat_scroll - 1u64 } else { 0u64 } } else if !chat_input.open { chat_scroll = 0u64 }

@@ -1,0 +1,138 @@
+/// The pictures particles are drawn from, packed into the atlas as vanilla's particle atlas and sprite sets
+/// name them, and which biomes have particles of their own in the air.
+namespace voxel_client
+
+/// A sprite's place in the atlas, in atlas pixels.
+@derive(Copy)
+pub struct SpriteRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// A biome's `effects.particle`.
+@derive(Copy)
+pub struct AmbientParticle {
+    pub biome_kind: u8
+    pub particle: u32
+    pub probability: f32
+}
+
+pub struct ParticleArt {
+    pub facts: BlockFacts
+    pub sprites: Vec<SpriteRect>
+    /// One entry per particle type: where its sprite set starts in `sprites`, and how many it has.
+    pub set_start: Vec<u32>
+    pub set_len: Vec<u32>
+    /// One entry per block: the atlas tile of its model's `particle` texture.
+    pub block_tiles: Vec<u32>
+    pub slime_tile: u32
+    pub snowball_tile: u32
+    pub cobweb_tile: u32
+    pub ambient: Vec<AmbientParticle>
+}
+
+pub fn ParticleArt.empty() -> ParticleArt {
+    ParticleArt {
+        facts: BlockFacts { blocks: [], states: [], shape_start: [], boxes: [], types: [], far: [] },
+        sprites: [], set_start: [], set_len: [], block_tiles: [],
+        slime_tile: 0u32, snowball_tile: 0u32, cobweb_tile: 0u32, ambient: [],
+    }
+}
+
+/// The texture paths of `assets/minecraft/particles/<name>.json`.
+priv fn description_textures(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let r = try {
+        let list = std.json.Cursor.new(raw).field("textures")?
+        while list.next_elem()? is .Some(e) {
+            out.push(strip_mc_namespace(e.as_str()?))
+        }
+    }
+    if r is .Err(_) { out.clear() }
+    out
+}
+
+priv fn biome_particle(raw: [u8]) -> Option<(str, f32)> {
+    let r = try {
+        let p = std.json.Cursor.new(raw).field("effects")?.field("particle")?
+        let chance = p.field("probability")?.as_f64()?
+        (strip_mc_namespace(p.field("options")?.field("type")?.as_str()?), chance.to_f32())
+    }
+    r.ok()
+}
+
+/// Loads every sprite set, block icon and ambient particle.
+/// @derived net/minecraft/client/particle/ParticleEngine.reload & net/minecraft/client/renderer/block/BlockModelShaper.getParticleIcon
+pub fn ParticleArt.load(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+) -> ParticleArt {
+    let art = ParticleArt.empty()
+    art.facts = BlockFacts.load()
+
+    // Sprites, several sets sharing a picture.
+    let names: Vec<str> = []
+    let at_name: Map<str, u32> = Map.new()
+    let wanted: Vec<u32> = []
+    for t in 0u64..art.facts.types.len() {
+        art.set_start.push(wanted.len().to_u32())
+        let path = "assets/minecraft/particles/${art.facts.types[t]}.json"
+        raw_buf.clear()
+        let count: u32 = 0u32
+        if (try archive.bytes_into(path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+            for tex in description_textures(raw_buf.view_of()) {
+                if at_name.lookup(tex) is .None {
+                    at_name.insert(tex.clone(), names.len().to_u32())
+                    names.push(tex.clone())
+                }
+                wanted.push(at_name.lookup(tex) ?? 0u32)
+                count += 1u32
+            }
+        }
+        art.set_len.push(count)
+    }
+    let placed = packer.pack_sprites(archive, opts, mut scratch, mut png_buf, names.view_of())
+    for i in 0u64..wanted.len() { art.sprites.push(placed[wanted[i].to_u64()]) }
+
+    // Block icons.
+    let cache: Map<str, RawModel> = Map.new()
+    for b in 0u64..art.facts.blocks.len() {
+        let tile: u32 = TILE_MISSING
+        let path = "assets/minecraft/blockstates/${art.facts.blocks[b].name}.json"
+        raw_buf.clear()
+        if (try archive.bytes_into(path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+            if parse_blockstate_model_pick(raw_buf.view_of(), "") is .Some(pick) {
+                if resolve_model_chain(archive, opts, mut scratch, mut raw_buf, mut cache, pick.model_ref) is .Some((tex_map, _elems, _ao)) {
+                    let tex = resolve_texture_var(tex_map, "#particle")
+                    let (id, _cut, _trans) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex)
+                    tile = id
+                }
+            }
+        }
+        art.block_tiles.push(tile)
+    }
+    art.slime_tile = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "item/slime_ball").0
+    art.snowball_tile = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "item/snowball").0
+    art.cobweb_tile = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/cobweb").0
+
+    for biome in ["crimson_forest", "warped_forest", "soul_sand_valley", "basalt_deltas"] {
+        let path = "data/minecraft/worldgen/biome/${biome}.json"
+        raw_buf.clear()
+        if (try archive.bytes_into(path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+            if biome_particle(raw_buf.view_of()) is .Some((name, probability)) {
+                art.ambient.push(AmbientParticle {
+                    biome_kind: biome_name_to_kind(biome),
+                    particle: art.facts.type_id(name),
+                    probability,
+                })
+            }
+        }
+    }
+    art
+}

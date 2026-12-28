@@ -1,0 +1,384 @@
+/// Each particle class's `tick`.
+namespace voxel_client
+
+/// `super.tick()`: age, gravity, move, friction.
+/// @derived net/minecraft/client/particle/Particle.tick
+priv fn Particle.fall(mut p: Particle, world: VoxelWorld, art: ParticleArt) {
+    p.xo = p.x
+    p.yo = p.y
+    p.zo = p.z
+    let dead = p.age >= p.lifetime
+    p.age += 1
+    if dead {
+        p.remove()
+        return
+    }
+    p.yd -= 0.04 * p.gravity.to_f64()
+    p.shift(world, art, p.xd, p.yd, p.zd)
+    if (p.flags & PARTICLE_SPEED_UP) != 0u32 && p.y == p.yo {
+        p.xd *= 1.1
+        p.zd *= 1.1
+    }
+    let f = p.friction.to_f64()
+    p.xd *= f
+    p.yd *= f
+    p.zd *= f
+    if (p.flags & PARTICLE_ON_GROUND) != 0u32 {
+        p.xd *= 0.7
+        p.zd *= 0.7
+    }
+}
+
+/// Remembers where it was; `false` once its `age++ >= lifetime` removes it.
+priv fn Particle.begin(mut p: Particle) -> bool {
+    p.xo = p.x
+    p.yo = p.y
+    p.zo = p.z
+    let dead = p.age >= p.lifetime
+    p.age += 1
+    if dead { p.remove() }
+    !dead
+}
+
+/// The same for the classes that count `lifetime` down.
+priv fn Particle.count_down(mut p: Particle) -> bool {
+    p.xo = p.x
+    p.yo = p.y
+    p.zo = p.z
+    let dead = p.lifetime <= 0
+    p.lifetime -= 1
+    if dead { p.remove() }
+    !dead
+}
+
+priv fn Particle.damp(mut p: Particle, x: f64, y: f64, z: f64) {
+    p.xd *= x
+    p.yd *= y
+    p.zd *= z
+}
+
+priv fn Particle.follow(mut p: Particle, t: f32) {
+    let age = p.age.to_f32() + t
+    if age > 0.0f32 {
+        p.old_roll = p.roll
+        p.old_spin = p.spin
+    }
+}
+
+/// Height of the fluid in a block, `0` where there is none of that kind.
+priv fn fluid_height(world: VoxelWorld, art: ParticleArt, x: i32, y: i32, z: i32, kind: u32) -> f64 {
+    let f = art.facts.state(world.get_block(x, y, z)).fluid
+    if f == 0u32 || (kind != FLUID_NONE && (f & 3u32) != kind) { return 0.0 }
+    if (art.facts.state(world.get_block(x, y + 1, z)).fluid & 3u32) == (f & 3u32) { return 1.0 }
+    (f >> 4u32).to_f64() / 9.0
+}
+
+priv fn in_water(world: VoxelWorld, art: ParticleArt, p: Particle) -> bool {
+    (art.facts.state(world.get_block(block_of(p.x), block_of(p.y), block_of(p.z))).fluid & 3u32) == FLUID_WATER
+}
+
+/// The highest collision box of a block over a point, `0` where there is none.
+priv fn top_at(world: VoxelWorld, art: ParticleArt, x: i32, y: i32, z: i32, fx: f64, fz: f64) -> f64 {
+    let shape = art.facts.state(world.get_block(x, y, z)).coll.to_u64()
+    let top = 0.0
+    for i in art.facts.shape_start[shape]..art.facts.shape_start[shape + 1u64] {
+        let b = art.facts.boxes[i.to_u64()]
+        if fx >= b.x0 && fx < b.x1 && fz >= b.z0 && fz < b.z1 { top = std.f64.max(top, b.y1) }
+    }
+    top
+}
+
+/// One tick of one particle.
+/// @derived net/minecraft/client/particle/ParticleEngine.tickParticle
+pub fn ParticleEngine.tick_particle(mut e: ParticleEngine, mut p: Particle, world: VoxelWorld, reg: BakedRegistry) {
+    let art = reg.particle_art
+    let k = p.tick_kind
+    if k == MOVE_BASE {
+        p.fall(world, art)
+    } else if k == MOVE_CRIT {
+        p.fall(world, art)
+        p.g *= 0.96f32
+        p.b *= 0.9f32
+    } else if k == MOVE_ANIMATED || k == MOVE_SQUID {
+        p.fall(world, art)
+        if p.age > p.lifetime / 2 {
+            p.a = 1.0f32 - (p.age.to_f32() - (p.lifetime / 2).to_f32()) / p.lifetime.to_f32()
+            if (p.flags & PARTICLE_FADES) != 0u32 {
+                p.r += (p.fr - p.r) * 0.2f32
+                p.g += (p.fg - p.g) * 0.2f32
+                p.b += (p.fb - p.b) * 0.2f32
+            }
+        }
+        if k == MOVE_SQUID && art.facts.state(world.get_block(block_of(p.x), block_of(p.y), block_of(p.z))).flags & FACT_AIR != 0u32 {
+            p.yd -= 0.0074
+        }
+        // `FireworkParticles.SparkParticle.tick`: a trail leaves half-spent copies behind.
+        if (p.flags & PARTICLE_TRAIL) != 0u32 && p.age < p.lifetime / 2 && (p.age + p.lifetime) % 2 == 0 {
+            let spark = p
+            spark.flags = spark.flags & ~(PARTICLE_TRAIL | PARTICLE_STOPPED | PARTICLE_ON_GROUND)
+            spark.speed_zero()
+            spark.lifetime = 48 + e.random.below(12u32)
+            spark.age = spark.lifetime / 2
+            spark.a = 0.99f32
+            e.add(spark)
+        }
+    } else if k == MOVE_SPELL {
+        p.fall(world, art)
+        p.a += (p.spin - p.a) * 0.05f32
+    } else if k == MOVE_LAVA {
+        p.fall(world, art)
+        if (p.flags & PARTICLE_REMOVED) == 0u32 && e.random.float() > p.age.to_f32() / p.lifetime.to_f32() {
+            e.emit(world, reg, "smoke", p.x, p.y, p.z, p.xd, p.yd, p.zd)
+        }
+    } else if k == MOVE_SNOWFLAKE {
+        p.fall(world, art)
+        p.damp(0.95, 0.9, 0.95)
+    } else if k == MOVE_PLUME {
+        p.gravity *= 0.88f32
+        p.friction *= 0.92f32
+        p.fall(world, art)
+    } else if k == MOVE_CLOUD {
+        p.fall(world, art)
+        let player_y = e.eye_y - 1.62
+        let (dx, dy, dz) = (e.eye_x - p.x, player_y - p.y, e.eye_z - p.z)
+        if (p.flags & PARTICLE_REMOVED) == 0u32 && dx * dx + dy * dy + dz * dz < 4.0 && p.y > player_y {
+            p.yd += (0.0 - p.yd) * 0.2
+            p.set_pos(p.x, p.y + (player_y - p.y) * 0.2, p.z)
+        }
+    } else if k == MOVE_BUBBLE_UP {
+        p.fall(world, art)
+        if (p.flags & PARTICLE_REMOVED) == 0u32 && !in_water(world, art, p) { p.remove() }
+    } else if k == MOVE_DRAGON_BREATH {
+        if p.begin() {
+            if (p.flags & PARTICLE_ON_GROUND) != 0u32 {
+                p.yd = 0.0
+                p.delay = 1
+            }
+            if p.delay == 1 { p.yd += 0.002 }
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            if p.y == p.yo {
+                p.xd *= 1.1
+                p.zd *= 1.1
+            }
+            let f = p.friction.to_f64()
+            p.xd *= f
+            p.zd *= f
+            if p.delay == 1 { p.yd *= f }
+        }
+    } else if k == MOVE_CAMPFIRE {
+        p.xo = p.x
+        p.yo = p.y
+        p.zo = p.z
+        let alive = p.age < p.lifetime && p.a > 0.0f32
+        p.age += 1
+        if alive {
+            p.xd += (e.random.float() / 5_000.0f32).to_f64() * (if e.random.flip() { 1.0 } else { -1.0 })
+            p.zd += (e.random.float() / 5_000.0f32).to_f64() * (if e.random.flip() { 1.0 } else { -1.0 })
+            p.yd -= p.gravity.to_f64()
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            if p.age >= p.lifetime - 60 && p.a > 0.01f32 { p.a -= 0.015f32 }
+        } else {
+            p.remove()
+        }
+    } else if k == MOVE_WAKE {
+        let i = 60 - p.lifetime
+        if p.count_down() {
+            p.yd -= p.gravity.to_f64()
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            p.damp(0.98, 0.98, 0.98)
+            let side = (i.to_f32() * 0.001f32).to_f64()
+            p.width = side
+            p.height = side
+            p.sprite_at(art, i % 4, 4)
+        }
+    } else if k == MOVE_BUBBLE {
+        if p.count_down() {
+            p.yd += 0.002
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            p.damp(0.85, 0.85, 0.85)
+            if !in_water(world, art, p) { p.remove() }
+        }
+    } else if k == MOVE_CURRENT_DOWN {
+        if p.begin() {
+            p.xd = (p.xd + (0.6f32 * std.f32.cos(p.spin)).to_f64()) * 0.07
+            p.zd = (p.zd + (0.6f32 * std.f32.sin(p.spin)).to_f64()) * 0.07
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            if !in_water(world, art, p) || (p.flags & PARTICLE_ON_GROUND) != 0u32 { p.remove() }
+            p.spin += 0.08f32
+        }
+    } else if k == MOVE_WATER_DROP {
+        if p.count_down() {
+            p.yd -= p.gravity.to_f64()
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            p.damp(0.98, 0.98, 0.98)
+            if (p.flags & PARTICLE_ON_GROUND) != 0u32 {
+                if e.random.double() < 0.5 { p.remove() }
+                p.xd *= 0.7
+                p.zd *= 0.7
+            }
+            let (bx, by, bz) = (block_of(p.x), block_of(p.y), block_of(p.z))
+            let top = std.f64.max(top_at(world, art, bx, by, bz, p.x - bx.to_f64(), p.z - bz.to_f64()), fluid_height(world, art, bx, by, bz, FLUID_NONE))
+            if top > 0.0 && p.y < by.to_f64() + top { p.remove() }
+        }
+    } else if k == MOVE_CHERRY {
+        if p.count_down() {
+            let done = std.f32.min((300 - p.lifetime).to_f32() / 300.0f32, 1.0f32).to_f64()
+            let way = (p.old_spin * 60.0f32).to_f64() * std.f64.PI / 180.0
+            let push = 2.0 * done * std.f64.sqrt(std.f64.sqrt(done))
+            p.xd += std.f64.cos(way) * push * 0.0025
+            p.zd += std.f64.sin(way) * push * 0.0025
+            p.yd -= p.gravity.to_f64()
+            p.spin += p.spin_gain / 20.0f32
+            p.old_roll = p.roll
+            p.roll += p.spin / 20.0f32
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            if (p.flags & PARTICLE_ON_GROUND) != 0u32 || (p.lifetime < 299 && (p.xd == 0.0 || p.zd == 0.0)) { p.remove() }
+        }
+    } else if k == MOVE_DRIP {
+        e.tick_drip(mut p, world, reg)
+    } else if k == MOVE_TOWN {
+        if p.count_down() {
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            p.damp(0.99, 0.99, 0.99)
+        }
+    } else if k == MOVE_PORTAL {
+        if p.begin() {
+            let t = p.age.to_f32() / p.lifetime.to_f32()
+            let back = (1.0f32 - (-t + t * t * 2.0f32)).to_f64()
+            p.x = p.sx + p.xd * back
+            p.y = p.sy + p.yd * back + (1.0f32 - t).to_f64()
+            p.z = p.sz + p.zd * back
+        }
+    } else if k == MOVE_REVERSE_PORTAL {
+        if p.begin() {
+            let t = (p.age.to_f32() / p.lifetime.to_f32()).to_f64()
+            p.x += p.xd * t
+            p.y += p.yd * t
+            p.z += p.zd * t
+        }
+    } else if k == MOVE_FLY_TO {
+        if p.begin() {
+            let left = 1.0f32 - p.age.to_f32() / p.lifetime.to_f32()
+            let gone = 1.0f32 - left
+            p.x = p.sx + p.xd * left.to_f64()
+            p.y = p.sy + p.yd * left.to_f64() - (gone * gone * gone * gone * 1.2f32).to_f64()
+            p.z = p.sz + p.zd * left.to_f64()
+        }
+    } else if k == MOVE_FLY_STRAIGHT {
+        if p.begin() {
+            let t = p.age.to_f32() / p.lifetime.to_f32()
+            let left = (1.0f32 - t).to_f64()
+            p.x = p.sx + p.xd * left
+            p.y = p.sy + p.yd * left
+            p.z = p.sz + p.zd * left
+            // `ARGB32.lerp` from 0xFF45AEFE to white.
+            p.r = (69.0f32 + std.f32.floor(t * 186.0f32)) / 255.0f32
+            p.g = (174.0f32 + std.f32.floor(t * 81.0f32)) / 255.0f32
+            p.b = (254.0f32 + std.f32.floor(t * 1.0f32)) / 255.0f32
+        }
+    } else if k == MOVE_FALLING_DUST {
+        if p.begin() {
+            p.old_roll = p.roll
+            p.roll += 3.14159265f32 * p.spin * 2.0f32
+            if (p.flags & PARTICLE_ON_GROUND) != 0u32 {
+                p.roll = 0.0f32
+                p.old_roll = 0.0f32
+            }
+            p.shift(world, art, p.xd, p.yd, p.zd)
+            p.yd = std.f64.max(p.yd - 0.003, -0.14)
+        }
+    } else if k == MOVE_VIBRATION {
+        if p.begin() {
+            let left = p.lifetime - p.age
+            let t = if left > 0 { 1.0 / left.to_f64() } else { 1.0 }
+            p.x += (p.sx - p.x) * t
+            p.y += (p.sy - p.y) * t
+            p.z += (p.sz - p.z) * t
+            let (dx, dy, dz) = (p.x - p.sx, p.y - p.sy, p.z - p.sz)
+            p.old_roll = p.roll
+            p.roll = std.f64.atan2(dx, dz).to_f32()
+            p.old_spin = p.spin
+            p.spin = std.f64.atan2(dy, std.f64.sqrt(dx * dx + dz * dz)).to_f32()
+        }
+    } else if k == MOVE_SHRIEK {
+        if p.delay > 0 { p.delay -= 1 } else { p.fall(world, art) }
+    } else if k == MOVE_STILL {
+        let _ = p.begin()
+    } else if k == MOVE_BUBBLE_POP {
+        if p.begin() {
+            p.yd -= p.gravity.to_f64()
+            p.shift(world, art, p.xd, p.yd, p.zd)
+        }
+    } else if k == MOVE_EXPLOSION_SEED {
+        for _ in 0u32..6u32 {
+            let x = p.x + (e.random.double() - e.random.double()) * 4.0
+            let y = p.y + (e.random.double() - e.random.double()) * 4.0
+            let z = p.z + (e.random.double() - e.random.double()) * 4.0
+            e.emit(world, reg, "explosion", x, y, z, (p.age.to_f32() / p.lifetime.to_f32()).to_f64(), 0.0, 0.0)
+        }
+        p.age += 1
+        if p.age == p.lifetime { p.remove() }
+    } else if k == MOVE_GUST_SEED {
+        if p.age % (p.delay + 1) == 0 {
+            let spread = p.spin.to_f64()
+            for _ in 0u32..3u32 {
+                let x = p.x + (e.random.double() - e.random.double()) * spread
+                let y = p.y + (e.random.double() - e.random.double()) * spread
+                let z = p.z + (e.random.double() - e.random.double()) * spread
+                e.emit(world, reg, "gust", x, y, z, (p.age.to_f32() / p.lifetime.to_f32()).to_f64(), 0.0, 0.0)
+            }
+        }
+        let done = p.age == p.lifetime
+        p.age += 1
+        if done { p.remove() }
+    }
+    if (p.flags & (PARTICLE_AGE_SPRITE | PARTICLE_REMOVED)) == PARTICLE_AGE_SPRITE { p.sprite_at(art, p.age, p.lifetime) }
+}
+
+priv fn Particle.speed_zero(mut p: Particle) {
+    p.xd = 0.0
+    p.yd = 0.0
+    p.zd = 0.0
+}
+
+/// `DripParticle.tick`: hanging drops let go, falling ones land or join their fluid.
+/// @derived net/minecraft/client/particle/DripParticle.tick
+priv fn ParticleEngine.tick_drip(mut e: ParticleEngine, mut p: Particle, world: VoxelWorld, reg: BakedRegistry) {
+    let art = reg.particle_art
+    p.xo = p.x
+    p.yo = p.y
+    p.zo = p.z
+    let hanging = p.delay == 1
+    // Cooling lava goes from yellow to red before it drops.
+    if hanging && p.fluid == FLUID_LAVA {
+        p.r = 1.0f32
+        p.g = 16.0f32 / (40 - p.lifetime + 16).to_f32()
+        p.b = 4.0f32 / (40 - p.lifetime + 8).to_f32()
+    }
+    let done = p.lifetime <= 0
+    p.lifetime -= 1
+    if done {
+        p.remove()
+        if hanging { e.spawn(world, reg, p.next, ParticleOptions.none(), p.x, p.y, p.z, p.xd, p.yd, p.zd, false) }
+        return
+    }
+    p.yd -= p.gravity.to_f64()
+    p.shift(world, art, p.xd, p.yd, p.zd)
+    if hanging {
+        p.damp(0.02, 0.02, 0.02)
+    } else if (p.flags & PARTICLE_ON_GROUND) != 0u32 {
+        // Honey that only falls (`landing_*`) stays where it is; a falling drop ends here.
+        let lands = art.facts.types[p.set.to_u64()].starts_with("falling_")
+        if lands {
+            p.remove()
+            if p.next != 0u32 { e.spawn(world, reg, p.next - 1u32, ParticleOptions.none(), p.x, p.y, p.z, 0.0, 0.0, 0.0, false) }
+            return
+        }
+    }
+    p.damp(0.98, 0.98, 0.98)
+    if p.fluid != FLUID_NONE {
+        let (bx, by, bz) = (block_of(p.x), block_of(p.y), block_of(p.z))
+        let h = fluid_height(world, art, bx, by, bz, p.fluid)
+        if h > 0.0 && p.y < by.to_f64() + h { p.remove() }
+    }
+}
