@@ -130,13 +130,16 @@ priv fn render_model_apart(
         world.push(pose)
         unseen.push(p.hidden || (parent >= 0 && unseen[parent.to_u64()]))
         if unseen[i] || p.skipped { continue }
+        // A negative scale turns every polygon's winding over, and vanilla turns its normals with the scale.
+        let turned_over = is_turned_over(pose)
         for q in quad.to_u64()..(quad + n).to_u64() {
             let at = q * 20u64
             let c: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
             for k in 0u64..4u64 {
                 c[k] = pose.transform_pt(MODEL_QUADS[at + k * 5u64], MODEL_QUADS[at + k * 5u64 + 1u64], MODEL_QUADS[at + k * 5u64 + 2u64])
             }
-            let col = pack_vertex_color(sheet.tint.0, sheet.tint.1, sheet.tint.2, vanilla_entity_mix_light_f32(c[0u64], c[1u64], c[2u64]))
+            let light = if turned_over { vanilla_entity_mix_light_f32(c[2u64], c[1u64], c[0u64]) } else { vanilla_entity_mix_light_f32(c[0u64], c[1u64], c[2u64]) }
+            let col = pack_vertex_color(sheet.tint.0, sheet.tint.1, sheet.tint.2, light)
             let base = verts.len().to_u32()
             for k in 0u64..4u64 {
                 let u = (sheet.x.to_f32() + MODEL_QUADS[at + k * 5u64 + 3u64] * sheet.w.to_f32()) / aw
@@ -149,6 +152,17 @@ priv fn render_model_apart(
         }
     }
     quads
+}
+
+priv fn is_turned_over(pose: Pose4) -> bool {
+    let o = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let x = pose.transform_pt(1.0f32, 0.0f32, 0.0f32)
+    let y = pose.transform_pt(0.0f32, 1.0f32, 0.0f32)
+    let z = pose.transform_pt(0.0f32, 0.0f32, 1.0f32)
+    let (ax, ay, az) = (x.0 - o.0, x.1 - o.1, x.2 - o.2)
+    let (bx, by, bz) = (y.0 - o.0, y.1 - o.1, y.2 - o.2)
+    let (cx, cy, cz) = (z.0 - o.0, z.1 - o.1, z.2 - o.2)
+    ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx) < 0.0f32
 }
 
 /// `LivingEntityRenderer.render`: stand at the entity, turn to the body, flip into model space, apply the
