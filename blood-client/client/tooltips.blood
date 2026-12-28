@@ -1,0 +1,88 @@
+/// The box of text that follows the mouse.
+namespace voxel_client
+
+pub struct TooltipLine {
+    pub text: str
+    pub r: f32
+    pub g: f32
+    pub b: f32
+}
+
+priv fn corner(x: f32, y: f32, argb: u32) -> HudVertex {
+    HudVertex {
+        x, y, u: -1.0f32, v: -1.0f32,
+        r: ((argb >> 16u32) & 255u32).to_f32() / 255.0f32, g: ((argb >> 8u32) & 255u32).to_f32() / 255.0f32,
+        b: (argb & 255u32).to_f32() / 255.0f32, a: (argb >> 24u32).to_f32() / 255.0f32,
+    }
+}
+
+priv struct Panel {
+    sw: f32
+    sh: f32
+}
+
+/// A quad in GUI pixels from colour `top` at its top edge to `bottom` at its bottom edge, each `(r, g, b, a)` in bytes.
+priv fn Panel.shade(p: Panel, mut hud: HudMesh, x: i32, y: i32, w: i32, h: i32, top: u32, bottom: u32) {
+    let base = hud.vertices.len().to_u32()
+    let (x0, x1) = ((x * 2).to_f32() / p.sw * 2.0f32 - 1.0f32, ((x + w) * 2).to_f32() / p.sw * 2.0f32 - 1.0f32)
+    let (y0, y1) = (1.0f32 - (y * 2).to_f32() / p.sh * 2.0f32, 1.0f32 - ((y + h) * 2).to_f32() / p.sh * 2.0f32)
+    hud.vertices.push(corner(x0, y0, top))
+    hud.vertices.push(corner(x0, y1, bottom))
+    hud.vertices.push(corner(x1, y1, bottom))
+    hud.vertices.push(corner(x1, y0, top))
+    hud.indices.push(base); hud.indices.push(base + 1u32); hud.indices.push(base + 2u32)
+    hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
+}
+
+/// Draws `lines` beside the mouse at GUI pixel `(mouse_x, mouse_y)`, kept on a window of `width` x
+/// `height` at GUI scale 2.
+/// @derived net/minecraft/client/gui/GuiGraphics.renderTooltipInternal & net/minecraft/client/gui/screens/inventory/tooltip/TooltipRenderUtil.renderTooltipBackground & DefaultTooltipPositioner
+pub fn append_tooltip(mut hud: HudMesh, lines: [TooltipLine], mouse_x: i32, mouse_y: i32, width: u32, height: u32, reg: BakedRegistry) {
+    if lines.len() == 0u64 { return }
+    let panel = Panel { sw: width.to_f32(), sh: height.to_f32() }
+    let (gui_w, gui_h) = ((width / 2u32).to_i32(), (height / 2u32).to_i32())
+    let w = 0
+    for i in 0u64..lines.len() {
+        let line_w = (mc_text_width(lines[i].text, 1.0f32, reg) + 0.5f32).to_i32()
+        if line_w > w { w = line_w }
+    }
+    let h = if lines.len() == 1u64 { 8 } else { lines.len().to_u32().to_i32() * 10 }
+    let x = mouse_x + 12
+    let y = mouse_y - 12
+    if x + w > gui_w { x = if x - 24 - w > 4 { x - 24 - w } else { 4 } }
+    if y + h + 3 > gui_h { y = gui_h - h - 3 }
+    let (left, top, box_w, box_h) = (x - 3, y - 3, w + 6, h + 6)
+    let back = 0xF010_0010u32
+    panel.shade(mut hud, left, top - 1, box_w, 1, back, back)
+    panel.shade(mut hud, left, top + box_h, box_w, 1, back, back)
+    panel.shade(mut hud, left, top, box_w, box_h, back, back)
+    panel.shade(mut hud, left - 1, top, 1, box_h, back, back)
+    panel.shade(mut hud, left + box_w, top, 1, box_h, back, back)
+    let (edge_top, edge_bottom) = (0x5050_00FFu32, 0x5028_007Fu32)
+    panel.shade(mut hud, left, top + 1, 1, box_h - 2, edge_top, edge_bottom)
+    panel.shade(mut hud, left + box_w - 1, top + 1, 1, box_h - 2, edge_top, edge_bottom)
+    panel.shade(mut hud, left, top, box_w, 1, edge_top, edge_top)
+    panel.shade(mut hud, left, top + box_h - 1, box_w, 1, edge_bottom, edge_bottom)
+    let line_y = y
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        push_mc_text(mut hud.vertices, mut hud.indices, panel.sw, panel.sh, (x * 2).to_f32(), (line_y * 2).to_f32(), 2.0f32, line.text, line.r, line.g, line.b, 1.0f32, true, reg)
+        line_y += if i == 0u64 { 12 } else { 10 }
+    }
+}
+
+/// The name of the stack in the slot under the mouse, in its rarity's colour. Nothing while a stack is
+/// carried or the slot is empty.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractContainerScreen.renderTooltip
+pub fn append_slot_tooltip(mut hud: HudMesh, st: ContainerScreenState, cursor_x: f32, cursor_y: f32, width: u32, height: u32, reg: BakedRegistry) {
+    if !st.is_open() || st.hovered_slot < 0 || !st.carried.is_empty() { return }
+    let slots = if st.kind == CONTAINER_PLAYER_INV { st.player_slots.view_of() } else { st.open_slots.view_of() }
+    let at = st.hovered_slot.to_u32().to_u64()
+    if at >= slots.len() || slots[at].is_empty() { return }
+    let stack = slots[at]
+    let name = stack_hover_name(stack, reg.lang_en_us)
+    if name.is_empty() { return }
+    let (r, g, b) = item_rarity_rgb(stack.item_id, stack.enchanted)
+    let lines: Vec<TooltipLine> = [TooltipLine { text: name, r, g, b }]
+    append_tooltip(mut hud, lines.view_of(), (cursor_x / 2.0f32).to_i32(), (cursor_y / 2.0f32).to_i32(), width, height, reg)
+}
