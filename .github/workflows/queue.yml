@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      due: ${{ steps.merge.outputs.due }} # trunk has moved since it was scored, or a change is scored first
+      runs: ${{ steps.merge.outputs.runs }} # what is due: a judgement of trunk or of a change scored first, a search
     steps:
       - uses: actions/checkout@v5
         with:
@@ -63,16 +63,22 @@ jobs:
         run: node .queue-tools/tools/merge-queue.mjs main merge
         env:
           GH_TOKEN: ${{ github.token }}
+  # Judging the newest trunk is one play, published at once, and nothing else holds its turn. Whose merge lost what is looked for by a
+  # run of its own beside it, a few minutes at a time, each going on from what the last one wrote down.
   score:
     needs: merge
-    if: always() && needs.merge.outputs.due == 'true'
+    if: ${{ !cancelled() && (needs.merge.outputs.runs || '[]') != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.merge.outputs.runs || '[{}]') }}
+    name: ${{ matrix.run.find || 'score' }} ${{ matrix.run.job }}
     concurrency:
-      group: queue
+      group: queue-${{ matrix.run.find || 'score' }}-${{ matrix.run.job }}
       cancel-in-progress: false
     # Not ubuntu-latest: its newer Mesa draws one recorded picture differently, so the score would not be the same score.
     runs-on: ubuntu-24.04
-    # Each judgement holds itself to minutes, and a run may need many: a job limit that cuts one off only starts them over.
-    timeout-minutes: 180
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with:
@@ -116,7 +122,7 @@ jobs:
       - name: What the scorer needs
         run: |
           bash .github/score-setup.sh
-      - run: node .queue-tools/tools/merge-queue.mjs main
+      - run: node .queue-tools/tools/merge-queue.mjs main ${{ matrix.run.find }} ${{ matrix.run.job }}
         env:
           GH_TOKEN: ${{ github.token }}
           LP_NUM_THREADS: "1" # the scorer draws ten scenes at once on four cores
