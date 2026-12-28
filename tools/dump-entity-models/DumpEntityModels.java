@@ -13,6 +13,7 @@ public final class DumpEntityModels {
     static final String[] LAYERS = {
         "silverfish", "endermite", "blaze", "phantom", "vex", "guardian", "strider", "hoglin", "ghast",
         "magma_cube", "wither", "shulker", "piglin", "piglin_brute", "zombified_piglin", "squid", "glow_squid",
+        "wolf", "cat", "ocelot", "fox", "goat", "rabbit", "bee", "llama", "llama#decor",
     };
 
     static Object get(Object of, String name) throws Exception {
@@ -41,13 +42,13 @@ public final class DumpEntityModels {
         var constants = new StringBuilder();
         int parts = 0, quad = 0;
         for (int l = 0; l < LAYERS.length; l++) {
-            String want = "minecraft:" + LAYERS[l] + "#main";
+            String want = "minecraft:" + (LAYERS[l].contains("#") ? LAYERS[l] : LAYERS[l] + "#main");
             ModelPart root = null;
             for (var e : roots.entrySet()) if (e.getKey().toString().equals(want)) root = e.getValue().bakeRoot();
             if (root == null) throw new IllegalStateException("no layer " + want);
             var list = new ArrayList<Part>();
             walk("root", -1, root, list);
-            constants.append("pub const MODEL_").append(LAYERS[l].toUpperCase()).append(": u64 = ").append(l).append("u64\n");
+            constants.append("pub const MODEL_").append(LAYERS[l].toUpperCase().replace('#', '_')).append(": u64 = ").append(l).append("u64\n");
             layers.append("    (").append(parts).append("u32, ").append(list.size()).append("u32),\n");
             for (Part p : list) {
                 int first = quad;

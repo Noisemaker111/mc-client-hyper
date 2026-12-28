@@ -990,6 +990,23 @@ pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_usin
     out
 }
 
+/// The types that extend `AgeableMob`.
+priv fn is_ageable_type(et: i32) -> bool {
+    et == ENTITY_TYPE_COW || et == ENTITY_TYPE_MOOSHROOM || et == ENTITY_TYPE_PIG || et == ENTITY_TYPE_SHEEP
+        || et == ENTITY_TYPE_CHICKEN || et == ENTITY_TYPE_WOLF || et == ENTITY_TYPE_CAT || et == ENTITY_TYPE_OCELOT
+        || et == ENTITY_TYPE_PARROT || et == ENTITY_TYPE_FOX || et == ENTITY_TYPE_GOAT || et == ENTITY_TYPE_RABBIT
+        || et == ENTITY_TYPE_BEE || et == ENTITY_TYPE_LLAMA || et == ENTITY_TYPE_TRADER_LLAMA || et == ENTITY_TYPE_HORSE
+        || et == ENTITY_TYPE_DONKEY || et == ENTITY_TYPE_MULE || et == ENTITY_TYPE_SKELETON_HORSE || et == ENTITY_TYPE_ZOMBIE_HORSE
+        || et == ENTITY_TYPE_CAMEL || et == ENTITY_TYPE_PANDA || et == ENTITY_TYPE_POLAR_BEAR || et == ENTITY_TYPE_TURTLE
+        || et == ENTITY_TYPE_AXOLOTL || et == ENTITY_TYPE_FROG || et == ENTITY_TYPE_STRIDER || et == ENTITY_TYPE_HOGLIN
+        || et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_WANDERING_TRADER || et == ENTITY_TYPE_SNIFFER || et == ENTITY_TYPE_ARMADILLO
+}
+
+/// The types that extend `LivingEntity`, whose index 8 is its flags.
+priv fn is_living_type(et: i32) -> bool {
+    et == ENTITY_TYPE_PLAYER || is_supported_mob_type(et) && et != ENTITY_TYPE_ITEM || is_model_mob(et)
+}
+
 /// Inspects Play S2C `SetEntityData` (`0x58`) for:
 ///   - `self_entity_id`: metadata index `1` (`INT` serializer `1`) -> live underwater `air_ticks` (`0..300`)
 ///   - `ENTITY_TYPE_ITEM`: metadata index `8` (`Slot` serializer `7`) -> dropped item block state
@@ -1043,6 +1060,36 @@ pub fn apply_set_entity_data_packet(
                     world.upsert_entity(e1)
                     applied = true
                 }
+            }
+            cur = p1 + 1u64
+            continue
+        }
+        // `Entity.DATA_POSE` (6, `Pose.SLEEPING` is 2), `Entity.DATA_TICKS_FROZEN` (7, frozen through at 140) and the
+        // riptide bit of `LivingEntity.DATA_LIVING_ENTITY_FLAGS` (8).
+        if !is_self && ((idx == 6u8 && ser == 21) || (idx == 7u8 && ser == 1) || (idx == 8u8 && ser == 0 && is_living_type(etype))) {
+            let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
+            // A byte is one varint here: its riptide bit is below the varint's carry.
+            let after = if ser == 0 { p1 + 1u64 } else { p2 }
+            let (bit, on) = if idx == 6u8 { (0x01u8, value == 2) }
+                else if idx == 7u8 { (0x04u8, value >= 140) }
+                else { (0x02u8, (payload[p1] & 0x04u8) != 0u8) }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.stance = (e1.stance & (0xffu8 ^ bit)) | (if on { bit } else { 0u8 })
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = after
+            continue
+        }
+        // `AgeableMob.DATA_BABY_ID` and `Zoglin.DATA_BABY_ID` (16), `Piglin.DATA_BABY_ID` (17).
+        if !is_self && ser == 8 && p1 < payload.len()
+            && ((idx == 16u8 && (is_ageable_type(etype) || etype == ENTITY_TYPE_ZOGLIN)) || (idx == 17u8 && etype == ENTITY_TYPE_PIGLIN)) {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.baby = payload[p1] != 0u8
+                world.upsert_entity(e1)
+                applied = true
             }
             cur = p1 + 1u64
             continue
@@ -1182,12 +1229,40 @@ pub fn apply_set_entity_data_packet(
             cur = p2
             continue
         }
+        // `TamableAnimal.DATA_FLAGS_ID` (17) and `Fox.DATA_FLAGS_ID` (18) are bytes; `AbstractChestedHorse.DATA_ID_CHEST`
+        // (19) is a boolean.
+        if !is_self && p1 < payload.len()
+            && (((etype == ENTITY_TYPE_WOLF || etype == ENTITY_TYPE_CAT) && idx == 17u8 && ser == 0)
+                || (etype == ENTITY_TYPE_FOX && idx == 18u8 && ser == 0)
+                || ((etype == ENTITY_TYPE_LLAMA || etype == ENTITY_TYPE_TRADER_LLAMA) && idx == 19u8 && ser == 8)) {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.mob_flags = (e1.mob_flags & 0x80u8) | (payload[p1] & 0x7fu8)
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
+        // `Wolf.DATA_REMAINING_ANGER_TIME` (21) and `Bee.DATA_REMAINING_ANGER_TIME` (18).
+        if !is_self && ser == 1 && ((etype == ENTITY_TYPE_WOLF && idx == 21u8) || (etype == ENTITY_TYPE_BEE && idx == 18u8)) {
+            let .Ok((anger, p2)) = try mc_read_varint(payload, p1) else { break }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.mob_flags = (e1.mob_flags & 0x7fu8) | (if anger > 0 { 0x80u8 } else { 0u8 })
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
         if !is_self && etype == ENTITY_TYPE_BEE && idx == 17u8 && ser == 0 && p1 < payload.len() {
             // Exact Vanilla `Bee.DATA_FLAGS_ID` (metadata index 17, Byte, bit `0x08` = `FLAG_HAS_NECTAR`).
             // @derived net/minecraft/world/entity/animal/Bee
             let bf = payload[p1] & 0x08u8
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
+                e1.mob_flags = (e1.mob_flags & 0x80u8) | (payload[p1] & 0x7fu8)
                 e1.villager_prof = (e1.villager_prof & 0xc0u8) | bf
                 world.upsert_entity(e1)
                 applied = true

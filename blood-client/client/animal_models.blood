@@ -1,0 +1,320 @@
+/// Animals drawn from vanilla's own model layers: each one's `setupAnim`, `prepareMobModel` and renderer scale.
+namespace voxel_client
+
+/// `Entity.tickCount` driven limbs and head, the arguments `setupAnim` is given.
+@derive(Copy, Eq)
+priv struct Gait {
+    swing: f32
+    amount: f32
+    head_x: f32
+    head_y: f32
+}
+
+priv fn gait(ent: RemoteEntity) -> Gait {
+    let d2r: f32 = 0.0174532925f32
+    Gait {
+        swing: if ent.baby { ent.walk_phase * 3.0f32 } else { ent.walk_phase },
+        amount: if ent.dead { 0.0f32 } else if ent.walk_speed > 1.0f32 { 1.0f32 } else { ent.walk_speed },
+        head_x: ent.pitch_deg * d2r,
+        head_y: wrap_degrees(ent.head_yaw_deg - ent.yaw_deg) * d2r,
+    }
+}
+
+priv fn pitch_part(layer: u64, mut poses: Vec<ModelPose>, name: str, xr: f32) {
+    let at = model_part(layer, name)
+    let p = poses[at]
+    p.xr = xr
+    poses[at] = p
+}
+
+priv fn roll_part(layer: u64, mut poses: Vec<ModelPose>, name: str, zr: f32) {
+    let at = model_part(layer, name)
+    let p = poses[at]
+    p.zr = zr
+    poses[at] = p
+}
+
+priv fn move_part(layer: u64, mut poses: Vec<ModelPose>, name: str, dx: f32, dy: f32, dz: f32) {
+    let at = model_part(layer, name)
+    let p = poses[at]
+    p.x += dx; p.y += dy; p.z += dz
+    poses[at] = p
+}
+
+priv fn hide_part(layer: u64, mut poses: Vec<ModelPose>, name: str) {
+    let at = model_part(layer, name)
+    let p = poses[at]
+    p.hidden = true
+    poses[at] = p
+}
+
+/// The diagonal gait most four-legged models share.
+priv fn trot(layer: u64, mut poses: Vec<ModelPose>, g: Gait, reach: f32) {
+    let even = std.f32.cos(g.swing * 0.6662f32) * reach * g.amount
+    let odd = std.f32.cos(g.swing * 0.6662f32 + 3.1415927f32) * reach * g.amount
+    pitch_part(layer, mut poses, "right_hind_leg", even)
+    pitch_part(layer, mut poses, "left_hind_leg", odd)
+    pitch_part(layer, mut poses, "right_front_leg", odd)
+    pitch_part(layer, mut poses, "left_front_leg", even)
+}
+
+/// How `AgeableListModel.renderToBuffer` shrinks a young animal: the head by `1.5 / head_scale` when it scales
+/// the head at all (`head_scale` 0 when not), moved by `(y, z)` pixels; the body by `1 / body_scale`.
+/// @derived net/minecraft/client/model/AgeableListModel.renderToBuffer
+priv fn young_model(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: u64, root: Pose4, head: str, head_scale: f32, y: f32, z: f32,
+    body_scale: f32, poses: Vec<ModelPose>, sheet: ModelSheet, sky8: u8, blk8: u8,
+) -> u64 {
+    let hs: f32 = if head_scale > 0.0f32 { 1.5f32 / head_scale } else { 1.0f32 }
+    let head_root = root.mul(Pose4.scaling(hs, hs, hs)).mul(Pose4.translation(0.0f32, y / 16.0f32, z / 16.0f32))
+    let bs = 1.0f32 / body_scale
+    let body_root = root.mul(Pose4.scaling(bs, bs, bs)).mul(Pose4.translation(0.0f32, 1.5f32, 0.0f32))
+    let apart: Vec<(str, Pose4)> = [(head.clone(), head_root)]
+    render_model_apart(mut verts, mut inds, layer, body_root, apart, poses, sheet, sky8, blk8)
+}
+
+/// `WolfModel.prepareMobModel` & `setupAnim`, with `Wolf.getTailAngle`.
+/// @derived net/minecraft/client/model/WolfModel
+priv fn pose_wolf(ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait) {
+    let l = MODEL_WOLF
+    let sitting = (ent.mob_flags & 0x01u8) != 0u8
+    let angry = (ent.mob_flags & 0x80u8) != 0u8
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    let wag: f32 = if angry { 0.0f32 } else { std.f32.cos(g.swing * 0.6662f32) * 1.4f32 * g.amount }
+    let lift: f32 = if angry { 1.5393804f32 } else if (ent.mob_flags & 0x04u8) != 0u8 { 0.55f32 * 3.1415927f32 } else { 3.1415927f32 / 5.0f32 }
+    turn_part(l, mut poses, "tail", lift, wag, 0.0f32)
+    if sitting {
+        place_part(l, mut poses, "upper_body", -1.0f32, 16.0f32, -3.0f32)
+        turn_part(l, mut poses, "upper_body", 3.1415927f32 * 0.4f32, 0.0f32, 0.0f32)
+        place_part(l, mut poses, "body", 0.0f32, 18.0f32, 0.0f32)
+        pitch_part(l, mut poses, "body", 3.1415927f32 / 4.0f32)
+        place_part(l, mut poses, "tail", -1.0f32, 21.0f32, 6.0f32)
+        place_part(l, mut poses, "right_hind_leg", -2.5f32, 22.7f32, 2.0f32)
+        pitch_part(l, mut poses, "right_hind_leg", 3.1415927f32 * 1.5f32)
+        place_part(l, mut poses, "left_hind_leg", 0.5f32, 22.7f32, 2.0f32)
+        pitch_part(l, mut poses, "left_hind_leg", 3.1415927f32 * 1.5f32)
+        place_part(l, mut poses, "right_front_leg", -2.49f32, 17.0f32, -4.0f32)
+        pitch_part(l, mut poses, "right_front_leg", 5.811947f32)
+        place_part(l, mut poses, "left_front_leg", 0.51f32, 17.0f32, -4.0f32)
+        pitch_part(l, mut poses, "left_front_leg", 5.811947f32)
+    } else {
+        place_part(l, mut poses, "body", 0.0f32, 14.0f32, 2.0f32)
+        pitch_part(l, mut poses, "body", 3.1415927f32 / 2.0f32)
+        place_part(l, mut poses, "upper_body", -1.0f32, 14.0f32, -3.0f32)
+        pitch_part(l, mut poses, "upper_body", 3.1415927f32 / 2.0f32)
+        place_part(l, mut poses, "tail", -1.0f32, 12.0f32, 8.0f32)
+        place_part(l, mut poses, "right_hind_leg", -2.5f32, 16.0f32, 7.0f32)
+        place_part(l, mut poses, "left_hind_leg", 0.5f32, 16.0f32, 7.0f32)
+        place_part(l, mut poses, "right_front_leg", -2.5f32, 16.0f32, -4.0f32)
+        place_part(l, mut poses, "left_front_leg", 0.5f32, 16.0f32, -4.0f32)
+        trot(l, mut poses, g, 1.4f32)
+    }
+}
+
+/// `OcelotModel` & `CatModel`, walking or sitting.
+/// @derived net/minecraft/client/model/OcelotModel & CatModel
+priv fn pose_cat(layer: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait) {
+    turn_part(layer, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    pitch_part(layer, mut poses, "tail1", 0.9f32)
+    pitch_part(layer, mut poses, "body", 3.1415927f32 / 2.0f32)
+    trot(layer, mut poses, g, 1.0f32)
+    pitch_part(layer, mut poses, "tail2", 1.7278761f32 + 3.1415927f32 / 4.0f32 * std.f32.cos(g.swing) * g.amount)
+    if (ent.mob_flags & 0x01u8) != 0u8 {
+        pitch_part(layer, mut poses, "body", 3.1415927f32 / 4.0f32)
+        move_part(layer, mut poses, "body", 0.0f32, -4.0f32, 5.0f32)
+        move_part(layer, mut poses, "head", 0.0f32, -3.3f32, 1.0f32)
+        move_part(layer, mut poses, "tail1", 0.0f32, 8.0f32, -2.0f32)
+        move_part(layer, mut poses, "tail2", 0.0f32, 2.0f32, -0.8f32)
+        pitch_part(layer, mut poses, "tail1", 1.7278761f32)
+        pitch_part(layer, mut poses, "tail2", 2.670354f32)
+        for (name, x) in [("left_front_leg", 1.2f32), ("right_front_leg", -1.2f32)] {
+            pitch_part(layer, mut poses, name, -3.1415927f32 / 20.0f32)
+            place_part(layer, mut poses, name, x, 16.1f32, -7.0f32)
+        }
+        for (name, x) in [("left_hind_leg", 1.1f32), ("right_hind_leg", -1.1f32)] {
+            pitch_part(layer, mut poses, name, -3.1415927f32 / 2.0f32)
+            place_part(layer, mut poses, name, x, 21.0f32, 1.0f32)
+        }
+    }
+}
+
+/// `FoxModel.prepareMobModel` & `setupAnim`: walking, sitting or asleep.
+/// @derived net/minecraft/client/model/FoxModel
+priv fn pose_fox(ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait, age: f32) {
+    let l = MODEL_FOX
+    pitch_part(l, mut poses, "body", 3.1415927f32 / 2.0f32)
+    pitch_part(l, mut poses, "tail", -0.05235988f32)
+    trot(l, mut poses, g, 1.4f32)
+    place_part(l, mut poses, "head", -1.0f32, 16.5f32, -3.0f32)
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    place_part(l, mut poses, "body", 0.0f32, 16.0f32, -6.0f32)
+    place_part(l, mut poses, "right_hind_leg", -5.0f32, 17.5f32, 7.0f32)
+    place_part(l, mut poses, "left_hind_leg", -1.0f32, 17.5f32, 7.0f32)
+    if (ent.mob_flags & 0x20u8) != 0u8 {
+        roll_part(l, mut poses, "body", -3.1415927f32 / 2.0f32)
+        place_part(l, mut poses, "body", 0.0f32, 21.0f32, if ent.baby { -2.0f32 } else { -6.0f32 })
+        pitch_part(l, mut poses, "tail", if ent.baby { -2.1816616f32 } else { -3.1415927f32 * 5.0f32 / 6.0f32 })
+        place_part(l, mut poses, "head", 1.0f32, 19.49f32, -3.0f32)
+        turn_part(l, mut poses, "head", 0.0f32, -3.1415927f32 * 2.0f32 / 3.0f32, std.f32.cos(age * 0.027f32) / 22.0f32)
+        for name in ["right_hind_leg", "left_hind_leg", "right_front_leg", "left_front_leg"] { hide_part(l, mut poses, name) }
+    } else if (ent.mob_flags & 0x01u8) != 0u8 {
+        pitch_part(l, mut poses, "body", 3.1415927f32 / 6.0f32)
+        place_part(l, mut poses, "body", 0.0f32, 9.0f32, -3.0f32)
+        pitch_part(l, mut poses, "tail", 3.1415927f32 / 4.0f32)
+        place_part(l, mut poses, "tail", -4.0f32, 15.0f32, -2.0f32)
+        if ent.baby { place_part(l, mut poses, "head", -1.0f32, 13.0f32, -3.75f32) } else { place_part(l, mut poses, "head", -1.0f32, 10.0f32, -0.25f32) }
+        turn_part(l, mut poses, "head", 0.0f32, 0.0f32, 0.0f32)
+        pitch_part(l, mut poses, "right_hind_leg", -3.1415927f32 * 5.0f32 / 12.0f32)
+        place_part(l, mut poses, "right_hind_leg", -5.0f32, 21.5f32, 6.75f32)
+        pitch_part(l, mut poses, "left_hind_leg", -3.1415927f32 * 5.0f32 / 12.0f32)
+        place_part(l, mut poses, "left_hind_leg", -1.0f32, 21.5f32, 6.75f32)
+        pitch_part(l, mut poses, "right_front_leg", -3.1415927f32 / 12.0f32)
+        pitch_part(l, mut poses, "left_front_leg", -3.1415927f32 / 12.0f32)
+    }
+}
+
+/// `RabbitModel.setupAnim` between hops.
+/// @derived net/minecraft/client/model/RabbitModel.setupAnim
+priv fn pose_rabbit(mut poses: Vec<ModelPose>, g: Gait) {
+    let l = MODEL_RABBIT
+    let d2r: f32 = 0.0174532925f32
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    turn_part(l, mut poses, "nose", g.head_x, g.head_y, 0.0f32)
+    let lean: f32 = 3.1415927f32 / 12.0f32
+    for (name, way) in [("right_ear", -1.0f32), ("left_ear", 1.0f32)] {
+        let p = poses[model_part(l, name)]
+        turn_part(l, mut poses, name, g.head_x, g.head_y + way * lean, p.zr)
+    }
+    for name in ["left_haunch", "right_haunch"] { pitch_part(l, mut poses, name, -21.0f32 * d2r) }
+    for name in ["left_hind_foot", "right_hind_foot"] { pitch_part(l, mut poses, name, 0.0f32) }
+    for name in ["left_front_leg", "right_front_leg"] { pitch_part(l, mut poses, name, -11.0f32 * d2r) }
+}
+
+/// `BeeModel.setupAnim` of a bee on the wing.
+/// @derived net/minecraft/client/model/BeeModel.setupAnim
+priv fn pose_bee(ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32) {
+    let l = MODEL_BEE
+    let beat = std.f32.cos(age * 120.32113f32 * 0.0174532925f32) * 3.1415927f32 * 0.15f32
+    turn_part(l, mut poses, "right_wing", 0.0f32, 0.0f32, beat)
+    turn_part(l, mut poses, "left_wing", 0.0f32, 0.0f32, -beat)
+    for name in ["front_legs", "middle_legs", "back_legs"] { pitch_part(l, mut poses, name, 3.1415927f32 / 4.0f32) }
+    if (ent.mob_flags & 0x80u8) == 0u8 {
+        let c = std.f32.cos(age * 0.18f32)
+        pitch_part(l, mut poses, "bone", 0.1f32 + c * 3.1415927f32 * 0.025f32)
+        for name in ["left_antenna", "right_antenna"] { pitch_part(l, mut poses, name, c * 3.1415927f32 * 0.03f32) }
+        pitch_part(l, mut poses, "front_legs", -c * 3.1415927f32 * 0.1f32 + 3.1415927f32 / 8.0f32)
+        pitch_part(l, mut poses, "back_legs", -c * 3.1415927f32 * 0.05f32 + 3.1415927f32 / 4.0f32)
+        let p = poses[model_part(l, "bone")]
+        place_part(l, mut poses, "bone", p.x, 19.0f32 - c * 0.9f32, p.z)
+    }
+    if (ent.mob_flags & 0x04u8) != 0u8 { hide_part(l, mut poses, "stinger") }
+}
+
+priv fn llama_sheet(variant: u8) -> ModelSheet {
+    if variant == 1u8 { model_sheet(ENTITY_SHEET_LLAMA_WHITE_X, ENTITY_SHEET_LLAMA_WHITE_Y, 128u32, 64u32) }
+    else if variant == 2u8 { model_sheet(ENTITY_SHEET_LLAMA_BROWN_X, ENTITY_SHEET_LLAMA_BROWN_Y, 128u32, 64u32) }
+    else if variant == 3u8 { model_sheet(ENTITY_SHEET_LLAMA_GRAY_X, ENTITY_SHEET_LLAMA_GRAY_Y, 128u32, 64u32) }
+    else { model_sheet(ENTITY_SHEET_LLAMA_X, ENTITY_SHEET_LLAMA_Y, 128u32, 64u32) }
+}
+
+/// `LlamaModel`, which shrinks a young llama's head, body and legs each by their own amount.
+/// @derived net/minecraft/client/model/LlamaModel
+priv fn llama(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, layer: u64, root: Pose4, sheet: ModelSheet, sky8: u8, blk8: u8) -> u64 {
+    let g = gait(ent)
+    let poses = model_poses(layer)
+    turn_part(layer, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    trot(layer, mut poses, g, 1.4f32)
+    if ent.baby || (ent.mob_flags & 0x01u8) == 0u8 {
+        hide_part(layer, mut poses, "right_chest")
+        hide_part(layer, mut poses, "left_chest")
+    }
+    if !ent.baby { return render_model(mut verts, mut inds, layer, root, poses, sheet, sky8, blk8) }
+    let head = root.mul(Pose4.scaling(0.71428573f32, 0.64935064f32, 0.7936508f32)).mul(Pose4.translation(0.0f32, 1.3125f32, 0.22f32))
+    let body = root.mul(Pose4.scaling(0.625f32, 0.45454544f32, 0.45454544f32)).mul(Pose4.translation(0.0f32, 2.0625f32, 0.0f32))
+    let legs = root.mul(Pose4.scaling(0.45454544f32, 0.41322312f32, 0.45454544f32)).mul(Pose4.translation(0.0f32, 2.0625f32, 0.0f32))
+    let apart: Vec<(str, Pose4)> = [("head", head), ("body", body)]
+    render_model_apart(mut verts, mut inds, layer, legs, apart, poses, sheet, sky8, blk8)
+}
+
+pub fn is_animal_model(et: i32) -> bool {
+    et == ENTITY_TYPE_WOLF || et == ENTITY_TYPE_CAT || et == ENTITY_TYPE_OCELOT || et == ENTITY_TYPE_FOX
+        || et == ENTITY_TYPE_GOAT || et == ENTITY_TYPE_RABBIT || et == ENTITY_TYPE_BEE || et == ENTITY_TYPE_LLAMA
+        || et == ENTITY_TYPE_TRADER_LLAMA
+}
+
+/// The animals this file draws; `.None` leaves the entity to the other emitters.
+pub fn emit_animal_model(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8,
+) -> Option<u64> {
+    let et = ent.entity_type
+    if !is_animal_model(et) { return .None }
+    let g = gait(ent)
+    let one = (1.0f32, 1.0f32, 1.0f32)
+    let none = (0.0f32, 0.0f32, 0.0f32)
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, one, none)
+    if et == ENTITY_TYPE_WOLF {
+        let variant = (ent.villager_prof & 0x0fu8).to_u32()
+        let sheet = if variant >= 1u32 && variant <= 9u32 && variant != 4u32 {
+            let slot = if variant < 4u32 { variant - 1u32 } else { variant - 2u32 }
+            model_sheet(ENTITY_SHEET_WOLF_VAR_X + slot * 64u32, ENTITY_SHEET_WOLF_VAR_Y, 64u32, 32u32)
+        } else { model_sheet(ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, 64u32, 32u32) }
+        let poses = model_poses(MODEL_WOLF)
+        pose_wolf(ent, mut poses, g)
+        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_WOLF, root, "head", 0.0f32, 5.0f32, 2.0f32, 2.0f32, poses, sheet, sky8, blk8) }
+            else { render_model(mut verts, mut inds, MODEL_WOLF, root, poses, sheet, sky8, blk8) })
+    }
+    if et == ENTITY_TYPE_CAT || et == ENTITY_TYPE_OCELOT {
+        let ocelot = et == ENTITY_TYPE_OCELOT
+        let l = if ocelot { MODEL_OCELOT } else { MODEL_CAT }
+        let sheet = if ocelot { model_sheet(ENTITY_SHEET_OCELOT_X, ENTITY_SHEET_OCELOT_Y, 64u32, 32u32) }
+            else { model_sheet(ENTITY_SHEET_CAT_X, ENTITY_SHEET_CAT_Y, 64u32, 32u32) }
+        let size: f32 = if ocelot { 1.0f32 } else { 0.8f32 }
+        let at = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), none)
+        let poses = model_poses(l)
+        pose_cat(l, ent, mut poses, g)
+        return .Some(if ent.baby { young_model(mut verts, mut inds, l, at, "head", 2.0f32, 10.0f32, 4.0f32, 2.0f32, poses, sheet, sky8, blk8) }
+            else { render_model(mut verts, mut inds, l, at, poses, sheet, sky8, blk8) })
+    }
+    if et == ENTITY_TYPE_FOX {
+        let sheet = model_sheet(ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, 48u32, 32u32)
+        let poses = model_poses(MODEL_FOX)
+        pose_fox(ent, mut poses, g, age)
+        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_FOX, root, "head", 2.0f32, 8.0f32, 3.35f32, 2.0f32, poses, sheet, sky8, blk8) }
+            else { render_model(mut verts, mut inds, MODEL_FOX, root, poses, sheet, sky8, blk8) })
+    }
+    if et == ENTITY_TYPE_GOAT {
+        let sheet = model_sheet(ENTITY_SHEET_GOAT_X, ENTITY_SHEET_GOAT_Y, 64u32, 64u32)
+        let poses = model_poses(MODEL_GOAT)
+        turn_part(MODEL_GOAT, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+        trot(MODEL_GOAT, mut poses, g, 1.4f32)
+        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_GOAT, root, "head", 2.5f32, 19.0f32, 1.0f32, 2.0f32, poses, sheet, sky8, blk8) }
+            else { render_model(mut verts, mut inds, MODEL_GOAT, root, poses, sheet, sky8, blk8) })
+    }
+    if et == ENTITY_TYPE_RABBIT {
+        let sheet = model_sheet(ENTITY_SHEET_RABBIT_X, ENTITY_SHEET_RABBIT_Y, 64u32, 32u32)
+        let poses = model_poses(MODEL_RABBIT)
+        pose_rabbit(mut poses, g)
+        if !ent.baby {
+            let at = root.mul(Pose4.scaling(0.6f32, 0.6f32, 0.6f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32))
+            return .Some(render_model(mut verts, mut inds, MODEL_RABBIT, at, poses, sheet, sky8, blk8))
+        }
+        let head = root.mul(Pose4.scaling(0.56666666f32, 0.56666666f32, 0.56666666f32)).mul(Pose4.translation(0.0f32, 1.375f32, 0.125f32))
+        let body = root.mul(Pose4.scaling(0.4f32, 0.4f32, 0.4f32)).mul(Pose4.translation(0.0f32, 2.25f32, 0.0f32))
+        let apart: Vec<(str, Pose4)> = [("head", head), ("left_ear", head), ("right_ear", head), ("nose", head)]
+        return .Some(render_model_apart(mut verts, mut inds, MODEL_RABBIT, body, apart, poses, sheet, sky8, blk8))
+    }
+    if et == ENTITY_TYPE_BEE {
+        let sheet = if (ent.villager_prof & 0x08u8) != 0u8 { model_sheet(ENTITY_SHEET_BEE_NECTAR_X, ENTITY_SHEET_BEE_NECTAR_Y, 64u32, 64u32) }
+            else { model_sheet(ENTITY_SHEET_BEE_X, ENTITY_SHEET_BEE_Y, 64u32, 64u32) }
+        let poses = model_poses(MODEL_BEE)
+        pose_bee(ent, mut poses, age)
+        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_BEE, root, "", 0.0f32, 0.0f32, 0.0f32, 2.0f32, poses, sheet, sky8, blk8) }
+            else { render_model(mut verts, mut inds, MODEL_BEE, root, poses, sheet, sky8, blk8) })
+    }
+    let trader = et == ENTITY_TYPE_TRADER_LLAMA
+    let q = llama(mut verts, mut inds, ent, MODEL_LLAMA, root, llama_sheet(ent.villager_prof & 0x03u8), sky8, blk8)
+    if trader {
+        q += llama(mut verts, mut inds, ent, MODEL_LLAMA_DECOR, root, model_sheet(TRADER_LLAMA_DECOR_X, TRADER_LLAMA_DECOR_Y, 128u32, 64u32), sky8, blk8)
+    }
+    .Some(q)
+}
