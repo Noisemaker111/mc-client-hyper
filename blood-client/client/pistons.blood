@@ -70,7 +70,7 @@ priv fn moving_piston_state(sticky: bool, way: u64) -> u16 {
     MOVING_PISTON_STATES + FACING_OF_WAY[way] * 2u16 + (if sticky { 1u16 } else { 0u16 })
 }
 
-priv fn step_to(at: (i32, i32, i32), way: u64, far: i32) -> (i32, i32, i32) {
+pub fn step_to(at: (i32, i32, i32), way: u64, far: i32) -> (i32, i32, i32) {
     let (x, y, z) = PISTON_WAYS[way]
     (at.0 + x * far, at.1 + y * far, at.2 + z * far)
 }
@@ -203,7 +203,7 @@ priv fn Push.add_branches(mut p: Push, world: VoxelWorld, at: (i32, i32, i32)) -
 }
 
 priv fn VoxelWorld.put_moving(mut world: VoxelWorld, at: (i32, i32, i32), sticky: bool, block: MovingBlock) {
-    let _ = world.set_block(at.0, at.1, at.2, moving_piston_state(sticky, block.way))
+    world.put_and_tell(at, moving_piston_state(sticky, block.way))
     world.moving_blocks.insert(pack_cell(at), block)
 }
 
@@ -216,12 +216,14 @@ priv fn VoxelWorld.move_blocks(mut world: VoxelWorld, piston: (i32, i32, i32), w
     if !p.resolve(world, extending) { return false }
     let states: Vec<u16> = []
     for i in 0u64..p.moved.len() { states.push(world.get_block(p.moved[i].0, p.moved[i].1, p.moved[i].2)) }
+    let gone: Vec<u16> = []
     let b = p.broken.len()
     while b > 0u64 {
         b -= 1u64
         let at = p.broken[b]
         let state = world.get_block(at.0, at.1, at.2)
         let _ = world.set_block(at.0, at.1, at.2, STATE_AIR)
+        gone.push(state)
         if !is_fire(state) { world.level_events.push(LevelEvent { kind: PISTON_BREAK_EVENT, x: at.0, y: at.1, z: at.2, data: state.to_i32() }) }
     }
     let filled: Vec<(i32, i32, i32)> = []
@@ -236,37 +238,18 @@ priv fn VoxelWorld.move_blocks(mut world: VoxelWorld, piston: (i32, i32, i32), w
         world.put_moving(front, sticky, MovingBlock { state: piston_head_state(sticky, way, false), way, extending: true, source: true })
         filled.push(front)
     }
+    let left: Vec<u64> = []
     for k in 0u64..p.moved.len() {
         let stays = false
         for j in 0u64..filled.len() { if filled[j] == p.moved[k] { stays = true } }
-        if !stays { let _ = world.set_block(p.moved[k].0, p.moved[k].1, p.moved[k].2, STATE_AIR) }
+        if !stays { let _ = world.set_block(p.moved[k].0, p.moved[k].1, p.moved[k].2, STATE_AIR); left.push(k) }
     }
+    for i in 0u64..left.len() {
+        world.tell_wires(p.moved[left[i]], states[left[i]])
+        world.tell_around(p.moved[left[i]], STATE_AIR)
+    }
+    for i in 0u64..gone.len() { world.tell_wires(p.broken[gone.len() - 1u64 - i], gone[i]) }
     true
-}
-
-/// Read the neighbours where the block arrives, after the piston has moved.
-/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
-priv fn VoxelWorld.piston_neighbors(world: VoxelWorld, at: (i32, i32, i32)) -> [u16; 6] {
-    let around: [u16; 6] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
-    for side in 0u64..6u64 {
-        let pos = step_to(at, side, 1)
-        around[side] = world.get_block(pos.0, pos.1, pos.2)
-    }
-    around
-}
-
-/// A later member of the same stroke (including the head) can change the
-/// shape of a piece that was already put down. Notify its facing side.
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateNeighbourShapes
-priv fn VoxelWorld.settle_piece(mut world: VoxelWorld, at: (i32, i32, i32), state: u16) {
-    let _ = world.set_block(at.0, at.1, at.2, state)
-    for dir in 0u64..6u64 {
-        let pos = step_to(at, dir, 1)
-        let old = world.get_block(pos.0, pos.1, pos.2)
-        if is_air_state(old) || is_moving_piston(old) { continue }
-        let next = mc_rules.connected_1211(old, world.piston_neighbors(pos), dir ^ 1u64)
-        if next != old { let _ = world.set_block(pos.0, pos.1, pos.2, next) }
-    }
 }
 
 /// Puts a moving block down where it is going, at once.
@@ -274,8 +257,8 @@ priv fn VoxelWorld.settle_piece(mut world: VoxelWorld, at: (i32, i32, i32), stat
 priv fn VoxelWorld.end_move(mut world: VoxelWorld, at: (i32, i32, i32)) {
     let .Some(b) = world.moving_blocks.remove(pack_cell(at)) else { return }
     if is_moving_piston(world.get_block(at.0, at.1, at.2)) {
-        let state = if b.source { STATE_AIR } else { mc_rules.connected_1211(b.state, world.piston_neighbors(at)) }
-        world.settle_piece(at, state)
+        let state = if b.source { STATE_AIR } else { world.suited(at, b.state) }
+        world.put_and_tell(at, state)
     }
 }
 
@@ -289,7 +272,7 @@ pub fn VoxelWorld.piston_fires(mut world: VoxelWorld, at: (i32, i32, i32), actio
     let way = piston_way(piston)
     world.entities_dirty = true
     if action == 0u8 {
-        if world.move_blocks(at, way, sticky, true) { let _ = world.set_block(at.0, at.1, at.2, piston_state(sticky, way, true)) }
+        if world.move_blocks(at, way, sticky, true) { world.put_and_tell(at, piston_state(sticky, way, true)) }
         return true
     }
     let front = step_to(at, way, 1)
@@ -311,7 +294,7 @@ pub fn VoxelWorld.piston_fires(mut world: VoxelWorld, at: (i32, i32, i32), actio
     // Level.removeBlock restores the fluid in the cell, even on a failed pull.
     let old = world.get_block(front.0, front.1, front.2)
     let fluid = if old >= STATE_WATER && old < STATE_LAVA + 16u16 { old } else if holds_water(old) { STATE_WATER } else { STATE_AIR }
-    let _ = world.set_block(front.0, front.1, front.2, fluid)
+    world.put_and_tell(front, fluid)
     true
 }
 
@@ -340,8 +323,9 @@ pub fn VoxelWorld.move_on(mut world: VoxelWorld, cell: u64) {
             let (x, y, z) = mc_unpack_block_pos_1211(cell)
             let _ = world.moving_blocks.remove(cell)
             if is_moving_piston(world.get_block(x, y, z)) {
-                let state = mc_rules.arrival_1211(b.state, world.piston_neighbors((x, y, z)))
-                world.settle_piece((x, y, z), state)
+                // What nothing holds there stays as it is until the server breaks it.
+                let state = world.suited((x, y, z), b.state)
+                if is_air_state(state) { let _ = world.set_block(x, y, z, b.state) } else { world.put_and_tell((x, y, z), mc_rules.landed(state)) }
             }
             return
         }
