@@ -132,6 +132,10 @@ public class Drive {
         set("timer", new DeltaTracker.Timer(20.0f, 0L, f -> f));
         set("metricsRecorder", net.minecraft.util.profiling.metrics.profiling.InactiveMetricsRecorder.INSTANCE);
         set("chatListener", new net.minecraft.client.multiplayer.chat.ChatListener(mc));
+        var narrator = Vanilla.blank(net.minecraft.client.GameNarrator.class);
+        Vanilla.set(narrator, net.minecraft.client.GameNarrator.class, "minecraft", mc);
+        Vanilla.set(narrator, net.minecraft.client.GameNarrator.class, "narrator", com.mojang.text2speech.Narrator.EMPTY);
+        set("narrator", narrator);
         set("gui", new net.minecraft.client.gui.Gui(mc));
         set("tutorial", new net.minecraft.client.tutorial.Tutorial(mc, mc.options));
         Vanilla.set(mc.gameRenderer, net.minecraft.client.renderer.GameRenderer.class, "minecraft", mc);

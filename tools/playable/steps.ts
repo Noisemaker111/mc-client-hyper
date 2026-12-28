@@ -94,4 +94,24 @@ export const STEPS: Record<string, Step> = {
     // A jump and a click beside the button do nothing; then the click on Respawn.
     press: [...hold(40, 42, "key.jump"), [44, "cursor:20,20"], [45, "click:key.attack"], [50, "cursor:426,284"], [52, "click:key.attack"]], ticks: 80,
   },
+  fight: {
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "summon minecraft:husk 0.5 -60 2.5 {NoAI:1b}", "item replace entity {u} hotbar.0 with minecraft:iron_sword"],
+    press: [[1, "click:key.hotbar.1"], [20, "click:key.attack"], [23, "click:key.attack"], [50, "click:key.attack"]], ticks: 70,
+  },
+  breed: {
+    setup: ["tp {u} 0.5 -60 0.5 0 30", "summon minecraft:cow 0.5 -60 2.5 {NoAI:1b}", "item replace entity {u} hotbar.0 with minecraft:wheat 4"],
+    press: [[1, "click:key.hotbar.1"], [10, "click:key.use"], [20, "click:key.use"]], ticks: 40,
+  },
+  trade: {
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "summon minecraft:villager 0.5 -60 2.5 {NoAI:1b,VillagerData:{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"}}"],
+    press: [[10, "click:key.use"], [30, "click:key.escape"]], ticks: 45,
+  },
+  boat: {
+    setup: ["tp {u} 0.5 -60 0.5 0 45", "item replace entity {u} hotbar.0 with minecraft:oak_boat"],
+    press: [[1, "click:key.hotbar.1"], [5, "click:key.use"], [20, "click:key.use"], ...hold(30, 50, "key.forward"), ...hold(55, 57, "key.sneak")], ticks: 75,
+  },
+  chat: {
+    during: [[3, "say hello there"], [6, "tellraw {u} {\"text\":\"told\",\"color\":\"red\"}"], [9, "title {u} title {\"text\":\"big\"}"]],
+    ticks: 30,
+  },
 };
