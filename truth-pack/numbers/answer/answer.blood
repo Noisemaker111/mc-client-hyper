@@ -131,6 +131,191 @@ priv fn write_models(mut out: std.bytes.Bytes, reg: BakedRegistry) {
     }
 }
 
+/// One entity's quads: four vertices, then the atlas pixels they show at sixteen points across them.
+priv fn write_drawn(mut out: std.bytes.Bytes, mesh: ChunkMesh, pixels: Vec<u8>) {
+    let quads = mesh.vertices.len() / 4u64
+    out.push_u32_le(quads.to_u32())
+    let across: [f32; 4] = [0.08f32, 0.31f32, 0.69f32, 0.92f32]
+    let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
+    for q in 0u64..quads {
+        let v: [Vertex; 4] = [mesh.vertices[q * 4u64], mesh.vertices[q * 4u64 + 1u64], mesh.vertices[q * 4u64 + 2u64], mesh.vertices[q * 4u64 + 3u64]]
+        for k in 0u64..4u64 {
+            out.push_u32_le(v[k].x.to_bits())
+            out.push_u32_le(v[k].y.to_bits())
+            out.push_u32_le(v[k].z.to_bits())
+            out.push_u32_le(v[k].packed_color)
+            out.push_u32_le(v[k].packed_meta)
+        }
+        let tile = v[0u64].tile_id & 4_095u32
+        let raw = (v[0u64].packed_meta & 64u32) != 0u32
+        for j in 0u64..4u64 {
+            for i in 0u64..4u64 {
+                let s = across[i]; let t = across[j]
+                let u = (v[0u64].u * (1.0f32 - s) + v[1u64].u * s) * (1.0f32 - t) + (v[3u64].u * (1.0f32 - s) + v[2u64].u * s) * t
+                let w = (v[0u64].v * (1.0f32 - s) + v[1u64].v * s) * (1.0f32 - t) + (v[3u64].v * (1.0f32 - s) + v[2u64].v * s) * t
+                // As `sample_voxel_tile` in shaders.blood: a raw UV is of the whole atlas, any other of its tile.
+                let px = if raw { u * aw } else { (tile & 63u32).to_f32() * 16.0f32 + u * 16.0f32 }
+                let py = if raw { w * ah } else { ((tile >> 6u32) & 31u32).to_f32() * 16.0f32 + w * 16.0f32 }
+                let x = px.max(0.0f32).min(aw - 1.0f32).to_u64(); let y = py.max(0.0f32).min(ah - 1.0f32).to_u64()
+                let at = (y * ATLAS_WIDTH.to_u64() + x) * 4u64
+                for c in 0u64..4u64 { out.push_byte(pixels[at + c]) }
+            }
+        }
+    }
+}
+
+/// Every asked entity in an empty, evenly lit level: the packets go through the client's own handlers, its own ticks run,
+/// and `build_entity_meshes` draws.
+priv fn answer_entities(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let paintings: Vec<str> = []
+    let n = q.int().to_u64()
+    let _ = parse_painting_registry_packet(q.raw.slice(q.at, q.at + n), mut paintings)
+    q.at += n
+    let sky = q.byte(); let blk = q.byte()
+    let view_yaw = f32.from_bits(q.int().to_u32()); let view_pitch = f32.from_bits(q.int().to_u32())
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let cases = q.int()
+    for _ in 0..cases {
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = view_yaw; world.view_pitch_deg = view_pitch
+        world.painting_registry = paintings.clone()
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in 3i32..6i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        let names: Map<str, str> = Map.new(); let by_uuid: Map<str, i32> = Map.new()
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []; let air_ticks = 300
+        let ticks = 0
+        let steps = q.short()
+        for _ in 0u32..steps {
+            if q.byte() == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32) }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let payload = q.raw.slice(q.at - len + body, q.at)
+            // The order `McClientConn.poll` takes them in.
+            if pid == S2C_SET_ENTITY_DATA {
+                let _ = apply_set_entity_data_packet(payload, 1, mut air_ticks, mut world)
+            } else if apply_combat_play_packet(pid, payload, 1, mut view, mut combat, mut chat, mut world) {
+            } else if pid == S2C_PLAYER_INFO_UPDATE {
+                let _ = try apply_player_info_update_packet(payload, mut names, by_uuid, mut world)
+            } else {
+                let _ = try apply_entity_packet_with_names(pid, payload, 1, names, mut by_uuid, mut world)
+            }
+        }
+        // Vanilla's entities are drawn a whole tick after their last one, and count their age from their own first.
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        write_drawn(mut out, m.solid, packer.pixels)
+        write_drawn(mut out, m.see_through, packer.pixels)
+    }
+}
+
+/// Every asked block with a block entity, alone in the same level: the section's own quads and what `build_entity_meshes` adds.
+priv fn answer_block_entities(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let sky = q.byte(); let blk = q.byte()
+    let view_yaw = f32.from_bits(q.int().to_u32()); let view_pitch = f32.from_bits(q.int().to_u32())
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let key = SectionKey { cx: 0i32, sy: 4i32, cz: 0i32 }
+    let cases = q.int()
+    for _ in 0..cases {
+        let state = q.short().to_u16()
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = view_yaw; world.view_pitch_deg = view_pitch
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in 3i32..6i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        let held = air.clone()
+        held.set(8i64, 1i64, 8i64, state)
+        world.sections.insert(key, held)
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []
+        let ticks = 0
+        let steps = q.short()
+        for _ in 0u32..steps {
+            if q.byte() == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32); world.game_time += 1i64 }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let _ = apply_combat_play_packet(pid, q.raw.slice(q.at - len + body, q.at), 1, mut view, mut combat, mut chat, mut world)
+        }
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        write_drawn(mut out, m.solid, packer.pixels)
+        write_drawn(mut out, m.see_through, packer.pixels)
+        if build_section_mesh_job(world.sections, key, false) is .Some(job) {
+            let own = mesh_section_job(job, reg)
+            write_drawn(mut out, own.opaque, packer.pixels)
+            write_drawn(mut out, own.cutout, packer.pixels)
+            write_drawn(mut out, own.translucent, packer.pixels)
+        } else {
+            for _ in 0..3 { out.push_u32_le(0u32) }
+        }
+    }
+}
+
+/// The shaders the client draws sky and world with, its atlas, a corner for each light level, side and cloud, and what
+/// every shader is told about each moment. The scorer runs the shaders themselves, so what is compared is what is drawn.
+priv fn answer_sky(mut q: Question, mut out: std.bytes.Bytes, packer: DynamicAtlasPacker) {
+    for text in [wgsl_sky_shader(), wgsl_voxel_shader()] {
+        let bytes = std.bytes.of_str(text)
+        out.push_u32_le(bytes.len().to_u32())
+        out.push_bytes(bytes)
+    }
+    out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
+    out.push_bytes(packer.pixels.view_of())
+    let corners: Vec<Vertex> = Vec.new()
+    let corner = Vertex { x: 0.0f32, y: 0.0f32, z: 0.0f32, u: 0.5f32, v: 0.5f32, tile_id: 0u32, packed_color: 0xffff_ffffu32, packed_meta: 0u32 }
+    let east: u32 = 2u32
+    for sky in 0u32..16u32 {
+        for blk in 0u32..16u32 {
+            corner.packed_meta = east | (vanilla_light_to_u8(sky.to_f32()).to_u32() << 8u32) | (vanilla_light_to_u8(blk.to_f32()).to_u32() << 16u32)
+            corners.push(corner)
+        }
+    }
+    for side in 0u32..6u32 {
+        corner.packed_meta = side | (255u32 << 8u32) | (255u32 << 16u32)
+        corners.push(corner)
+    }
+    corner.tile_id = TILE_CLOUD_SENTINEL
+    corners.push(corner)
+    out.push_bytes(pack_vertices_bytes(corners.view_of()).view_of())
+    let moments = q.int()
+    for _ in 0..moments {
+        let dim = q.byte()
+        let biome = q.byte()
+        let time = q.int()
+        let rain = f32.from_bits(q.int().to_u32())
+        let thunder = f32.from_bits(q.int().to_u32())
+        let y = f32.from_bits(q.int().to_u32())
+        let yaw = f32.from_bits(q.int().to_u32())
+        let pitch = f32.from_bits(q.int().to_u32())
+        let chunks = q.byte()
+        let eye_block = q.short()
+        let effect = q.byte()
+        let boss = q.byte()
+        let effects = MobEffectsState.empty()
+        // Night vision, blindness, darkness, fire resistance.
+        let ids: [u64; 5] = [64u64, 15u64, 14u64, 32u64, 11u64]
+        if effect > 0u8 { effects.mask = 1u64 << ids[effect.to_u64()] }
+        let turn = 0.017453292f32
+        let cam = Camera.from_angles(math.Vec3.new(8.5f32, y, 8.5f32), yaw * turn, pitch * turn, 1280u32, 720u32)
+        let m = SkyMoment {
+            dim, biome_kind: vanilla_biome_kind_for_wire_id(biome.to_i32()), time_of_day: time.to_i64(), rain_level: rain, thunder_level: thunder,
+            chunks: chunks.to_u32(), eye_block: eye_block.to_u16(), effects, boss_fog: (boss & 1u8) != 0u8, boss_darkens: (boss & 2u8) != 0u8,
+        }
+        let frame = frame_sky(cam, m)
+        frame.atmo.shadow_strength = 0.0f32
+        out.push_bytes(frame_uniforms(cam, m, frame, 0.0f32).view_of())
+    }
+}
+
 /// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
 pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
@@ -145,9 +330,15 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
     let q = Question { raw: questions, at: 0u64 }
     let out = std.bytes.Bytes.with_capacity(67_108_864u64)
-    write_tiles(mut out, packer)
-    write_models(mut out, reg)
+    if args[2u64] == "sky" {
+        answer_sky(mut q, mut out, packer)
+    } else {
+        write_tiles(mut out, packer)
+        write_models(mut out, reg)
+    }
     if args[2u64] == "blocks" { answer_blocks(mut q, mut out, reg) }
+    if args[2u64] == "entities" { answer_entities(mut q, mut out, reg, packer) }
+    if args[2u64] == "block-entities" { answer_block_entities(mut q, mut out, reg, packer) }
     try { std.sys.Fs.write(args[4u64], std.bytes.Bytes.into_vec(move out))? } catch { std.sys.IoError { .. } => return 6u8 }
     0u8
 }

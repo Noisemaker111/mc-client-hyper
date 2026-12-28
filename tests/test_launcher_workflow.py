@@ -515,8 +515,7 @@ class BranchBuilds(unittest.TestCase):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         triggers = workflow.get("on", workflow.get(True))
         # A new trigger (tags, workflow_call, pull requests) needs its own cases above.
-        self.assertEqual(set(triggers), {"push", "schedule", "workflow_dispatch"})
-        self.assertEqual(set(triggers["push"]), {"branches", "paths"})
+        self.assertEqual(set(triggers), {"workflow_dispatch"})
         inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertEqual(set(inputs), {"dry_run", "force", "hosted_macos", "macos_on_intel"})
         for name in ("hosted_macos", "macos_on_intel"):
