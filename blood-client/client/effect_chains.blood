@@ -3,8 +3,8 @@
 namespace voxel_client
 
 /// The chains this client plays, and those of the game's it does not.
-priv const PLAYED: [str; 3] = ["creeper", "spider", "invert"]
-priv const NOT_PLAYED: [str; 3] = ["blur", "entity_outline", "transparency"]
+priv const PLAYED: [str; 4] = ["creeper", "spider", "invert", "blur"]
+priv const NOT_PLAYED: [str; 2] = ["entity_outline", "transparency"]
 
 /// The files the played chains read, under `assets/minecraft`, and where their pictures lie in the atlas.
 @derive(std.Default)
@@ -239,9 +239,9 @@ pub struct ChainPlan {
 
 pub fn ChainPlan.new(wide: u32, high: u32) -> ChainPlan { ChainPlan { wide, high, sizes: [(wide, high)] } }
 
-/// Adds a chain's passes; none of them when any cannot be run, and then the picture stays as it is.
+/// Adds a chain's passes, `radius` set over what each says of its own; none of them when any cannot be run, and then the picture stays as it is.
 /// @derived net/minecraft/client/renderer/PostChain.addPass & net/minecraft/client/renderer/PostChain.updateOrthoMatrix
-pub fn ChainPlan.add(mut plan: ChainPlan, book: EffectBook, name: str) -> bool {
+pub fn ChainPlan.add(mut plan: ChainPlan, book: EffectBook, name: str, radius: Option<f32> = .None) -> bool {
     let .Some(said) = book.files.get_view("shaders/post/${name}.json") else { return false }
     let .Ok(chain) = try read_chain(said) else { return false }
     let kept = (plan.sizes.len(), plan.passes.len(), plan.text.clone())
@@ -254,7 +254,7 @@ pub fn ChainPlan.add(mut plan: ChainPlan, book: EffectBook, name: str) -> bool {
         plan.sizes.push((if w == 0u32 { plan.wide } else { w }, if h == 0u32 { plan.high } else { h }))
     }
     for i in 0u64..chain.passes.len() {
-        if plan.add_pass(book, chain.passes[i], places) { continue }
+        if plan.add_pass(book, chain.passes[i], places, radius) { continue }
         while plan.sizes.len() > kept.0 { let _ = try plan.sizes.pop() }
         while plan.passes.len() > kept.1 { let _ = try plan.passes.pop() }
         plan.text = kept.2.clone()
@@ -264,7 +264,7 @@ pub fn ChainPlan.add(mut plan: ChainPlan, book: EffectBook, name: str) -> bool {
 }
 
 /// @derived net/minecraft/client/renderer/PostPass.process & net/minecraft/client/renderer/PostChain.parsePassNode
-priv fn ChainPlan.add_pass(mut plan: ChainPlan, book: EffectBook, pass: EffectPass, places: Map<str, u32>) -> bool {
+priv fn ChainPlan.add_pass(mut plan: ChainPlan, book: EffectBook, pass: EffectPass, places: Map<str, u32>, radius: Option<f32>) -> bool {
     let .Some(list) = book.files.get_view("shaders/program/${pass.program}.json") else { return false }
     let .Ok(program) = try read_program(list) else { return false }
     let .Some(vertex) = book.files.get_view("shaders/program/${program.vertex}.vsh") else { return false }
@@ -283,6 +283,7 @@ priv fn ChainPlan.add_pass(mut plan: ChainPlan, book: EffectBook, pass: EffectPa
     let (w, h) = (plan.wide.to_f32(), plan.high.to_f32())
     // A program only hears of these when its list names them.
     let own: Vec<(str, Vec<f32>)> = []
+    if radius is .Some(r) { own.push(("Radius", [r])) }
     own.push(("ProjMat", [2.0f32 / w, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32 / h, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -2.0f32 / 999.9f32, 0.0f32, -1.0f32, -1.0f32, -1_000.1f32 / 999.9f32, 1.0f32]))
     own.push(("InSize", [from_w.to_f32(), from_h.to_f32()]))
     own.push(("OutSize", [into_w.to_f32(), into_h.to_f32()]))
@@ -423,13 +424,16 @@ priv const EYES: [str; 4] = ["", "creeper", "spider", "invert"]
 /// What the finished picture goes through right now.
 pub struct ScreenEffects { shown: str = "" }
 
-/// Sees that a frame of this size goes through the chain of the eyes it is seen with. A chain that cannot be run leaves it as it is.
-/// @derived net/minecraft/client/renderer/GameRenderer.loadEffect
-pub fn ScreenEffects.show(mut e: ScreenEffects, book: EffectBook, eyes: u32, wide: u32, high: u32) needs { WgpuHost } {
-    let wanted = if eyes == 0u32 { "" } else { "${eyes} ${wide} ${high}" }
+/// Sees that a frame of this size goes through the chain of the eyes it is seen with and then, under a menu, is blurred `blur`
+/// pixels wide. A chain that cannot be run leaves it as it is.
+/// @derived net/minecraft/client/renderer/GameRenderer.loadEffect & net/minecraft/client/renderer/GameRenderer.processBlurEffect
+pub fn ScreenEffects.show(mut e: ScreenEffects, book: EffectBook, eyes: u32, blur: f32, wide: u32, high: u32) needs { WgpuHost } {
+    let wanted = if eyes == 0u32 && blur < 1.0f32 { "" } else { "${eyes} ${blur} ${wide} ${high}" }
     if e.shown == wanted { return }
     e.shown = wanted
     let plan = ChainPlan.new(wide, high)
     if eyes != 0u32 { let _ = plan.add(book, EYES[eyes.to_u64()]) }
+    plan.under_a_screen()
+    if blur >= 1.0f32 { let _ = plan.add(book, "blur", .Some(blur)) }
     let _ = plan.play()
 }
