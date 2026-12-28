@@ -12,6 +12,8 @@ pub const WIDGET_ICON_ACCESSIBILITY: u8 = 5u8
 pub const WIDGET_SCROLLBAR: u8 = 6u8
 /// A text field; `value` 1 is focused.
 pub const WIDGET_EDIT_BOX: u8 = 7u8
+/// Draws nothing: its box shows `text` as a tooltip, one line each, under the mouse.
+pub const WIDGET_TOOLTIP: u8 = 8u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -43,7 +45,7 @@ pub fn ui_lang(reg: BakedRegistry, key: str) -> str {
     try { reg.lang_en_us.get(key)? } catch { std.NotFound { .. } => "" }
 }
 
-priv fn ui_text_width(text: str, reg: BakedRegistry) -> i32 {
+pub fn ui_text_width(text: str, reg: BakedRegistry) -> i32 {
     (mc_text_width(text, 1.0f32, reg) + 0.5f32).to_i32()
 }
 
@@ -123,6 +125,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if name == "OptionsScreen" { return .Some(options_widgets(gui_w, gui_h, reg)) }
     if name == "PauseScreen" { return .Some(pause_widgets(gui_w, gui_h, reg)) }
     if name == "KeyBindsScreen" { return .Some(key_binds_widgets(gui_w, gui_h, scroll, reg)) }
+    if name == "EditGameRulesScreen" { return .Some(game_rules_widgets(gui_w, gui_h, scroll, reg)) }
     if options_list_widgets(name, gui_w, gui_h, scroll, reg, video) is .Some(list) { return .Some(list) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
@@ -141,12 +144,21 @@ priv fn widget_under(w: UiWidget, mouse_x: i32, mouse_y: i32) -> bool {
     mouse_x >= w.x && mouse_x < w.x + w.w && mouse_y >= w.y && mouse_y < w.y + w.h
 }
 
+/// Whether `name` is a screen of its own whose list runs between a 33-pixel header and footer.
+priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "EditGameRulesScreen" }
+
+/// Whether `name` is a menu drawn over a world.
+pub fn is_world_menu(name: str) -> bool {
+    name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
+}
+
 /// A list's scroll after `notches` of the wheel (up is positive): half a row a notch, within the list.
 /// @derived net/minecraft/client/gui/components/AbstractSelectionList.mouseScrolled & setScrollAmount
 pub fn menu_scrolled(name: str, scroll: i32, notches: i32, gui_h: i32) -> i32 {
-    let keys = name == "KeyBindsScreen"
-    let next = scroll - notches * (if keys { 20 } else { 25 }) / 2
-    if keys && next > key_binds_scroll_max(gui_h) { return key_binds_scroll_max(gui_h) }
+    let row = if name == "KeyBindsScreen" { 20 } else if name == "EditGameRulesScreen" { 24 } else { 25 }
+    let next = scroll - notches * row / 2
+    if name == "KeyBindsScreen" && next > key_binds_scroll_max(gui_h) { return key_binds_scroll_max(gui_h) }
+    if name == "EditGameRulesScreen" && next > game_rules_scroll_max(gui_h) { return game_rules_scroll_max(gui_h) }
     if next < 0 { 0 } else { next }
 }
 
@@ -206,7 +218,7 @@ priv fn MenuCanvas.rule(c: MenuCanvas, mut mesh: HudMesh, y: i32, gui_w: i32, ax
 
 /// Where a screen's list runs from and to, in GUI pixels.
 priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
-    if !options_title_key(name).is_empty() || name == "KeyBindsScreen" { return .Some((33, gui_h - 33)) }
+    if !options_title_key(name).is_empty() || is_row_list(name) { return .Some((33, gui_h - 33)) }
     if name == "JoinMultiplayerScreen" { return .Some((32, gui_h - 64)) }
     if name == "SelectWorldScreen" { return .Some((48, gui_h - 64)) }
     .None
@@ -247,13 +259,27 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         c.rule(mut mesh, bottom, gui_w, OVERLAY_FTR_SEP_X, OVERLAY_FTR_SEP_Y)
     }
     for i in 0u64..widgets.len() {
-        if !widgets[i].listed { continue }
+        if !widgets[i].listed || widgets[i].kind == WIDGET_TOOLTIP { continue }
         let before = mesh.vertices.len()
         c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg)
         clip_quads(mut mesh, before, c.sh, 33.0f32 * c.scale, (gui_h - 33).to_f32() * c.scale)
     }
     for i in 0u64..widgets.len() {
-        if !widgets[i].listed { c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg) }
+        if !widgets[i].listed && widgets[i].kind != WIDGET_TOOLTIP { c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg) }
+    }
+    for i in 0u64..widgets.len() {
+        let w = widgets[i]
+        if w.kind != WIDGET_TOOLTIP || !widget_under(w, mouse_x, mouse_y) || mouse_y < 33 || mouse_y >= gui_h - 33 { continue }
+        let parts = w.text.split("\n")
+        let lines: Vec<TooltipLine> = []
+        for k in 0u64..parts.len() {
+            // The id in yellow, what it says in white, its default in grey.
+            let (r, g, b) = if k == 0u64 { (1.0f32, 1.0f32, 85.0f32 / 255.0f32) }
+                else if k == parts.len() - 1u64 { (170.0f32 / 255.0f32, 170.0f32 / 255.0f32, 170.0f32 / 255.0f32) }
+                else { (1.0f32, 1.0f32, 1.0f32) }
+            lines.push(TooltipLine { text: parts[k].clone(), r, g, b })
+        }
+        append_tooltip(mut mesh, lines.view_of(), mouse_x, mouse_y, width, height, reg)
     }
 }
 
