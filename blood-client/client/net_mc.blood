@@ -1545,6 +1545,17 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `EnderDragon.DATA_PHASE`.
+        if !is_self && etype == ENTITY_TYPE_ENDER_DRAGON && idx == 16u8 && ser == 1 {
+            let .Ok((phase, p2)) = try mc_read_varint(payload, p1) else { break }
+            if world.entities.lookup(eid) is .Some(dragon) {
+                dragon.dragon_phase = if phase >= 0 && phase <= 10 { phase.to_u8() } else { 0u8 }
+                world.upsert_entity(dragon)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
         if !is_self && (etype == ENTITY_TYPE_SLIME || etype == ENTITY_TYPE_MAGMA_CUBE || etype == ENTITY_TYPE_PHANTOM) && idx == 16u8 && ser == 1 {
             // Exact Vanilla `Slime.ID_SIZE` / `Phantom.ID_SIZE` (metadata index 16, VarInt)
             // @derived net/minecraft/world/entity/monster/Slime & net/minecraft/world/entity/monster/Phantom
@@ -2900,6 +2911,13 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
             if etype == ENTITY_TYPE_FALLING_BLOCK {
                 let (data, _) = mc_read_varint(payload, _p9)?
                 if data > 0 && data < 30_000 { world.set_entity_item_state(eid, data.to_u16()) }
+            }
+            if etype == ENTITY_TYPE_ENDER_DRAGON {
+                let (_data, v0) = mc_read_varint(payload, _p9)?
+                let (vx, v1) = mc_read_i16_be(payload, v0)?
+                let (vy, v2) = mc_read_i16_be(payload, v1)?
+                let (vz, _v3) = mc_read_i16_be(payload, v2)?
+                dragon_velocity(mut world, eid, (vx.to_f32() / 8000.0f32, vy.to_f32() / 8000.0f32, vz.to_f32() / 8000.0f32))
             }
             if gravity > 0.0f64 || etype == ENTITY_TYPE_ITEM {
                 let (_data, v0) = mc_read_varint(payload, _p9)?
