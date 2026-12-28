@@ -756,7 +756,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let rem_crack_stage = conn.remote_crack_stage
     let respawn_cnt = conn.respawn_count
     let live_container = conn.container.clone_snapshot()
-    let live_boss_bar = conn.boss_bar.clone_snapshot(); let live_mob_effects = conn.mob_effects; let live_speed_amp = live_mob_effects.speed_amp
+    let live_boss_bar = conn.boss_bar.clone_snapshot(); let live_sidebar = conn.scoreboard.sidebar(); let live_mob_effects = conn.mob_effects; let live_speed_amp = live_mob_effects.speed_amp
     let live_rain_level = conn.rain_level
     let live_thunder_level = conn.thunder_level
     let live_weather_events = conn.weather_events_received
@@ -1042,6 +1042,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         slot_tool_tiles: [],
         container: live_container,
         boss_bar: live_boss_bar,
+        sidebar: live_sidebar,
         max_health: live_max_health,
         absorption_hearts: if live_absorption > 0.0f32 { (live_absorption + 0.999f32).to_i64().to_i32() } else if live_mob_effects.has(21) { (if live_mob_effects.absorption_amp >= 0i8 { live_mob_effects.absorption_amp.to_i32() + 1 } else { 1 }) * 4 } else { 0 },
         target_hit,
@@ -1297,7 +1298,7 @@ priv fn run_interactive_window_client(
     let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now());
     if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
     sounds.ready("weather.rain")
-    let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
+    let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
     let eye_clock = EyeClock {}
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
@@ -1322,7 +1323,7 @@ priv fn run_interactive_window_client(
         }
         if st.escape_pressed { if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } } else if !chat_input.open {
             // Escape opens the pause menu, steps back through its screens, and closes it.
-            if !paused { paused = true; menu_name = "PauseScreen" } else {
+            if !paused { paused = true; menu_name = "PauseScreen"; menu_turned.clear() } else {
                 menu_name = menu_parent(menu_name, true)
                 if menu_name.is_empty() { paused = false }
             }
@@ -1332,10 +1333,11 @@ priv fn run_interactive_window_client(
             menu_scroll = menu_scrolled(menu_name, menu_scroll, st.scroll_delta, (cur_h / 2u32).to_i32())
         }
         if paused && st.lmb_clicked {
-            if menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video) is .Some(widgets) {
+            if menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone()) is .Some(widgets) {
                 let (action, opens) = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
                 if action == ACTION_BACK_TO_GAME { paused = false }
                 if action == ACTION_TURN {
+                    if is_world_setup_screen(menu_name) { menu_turned.push(opens.clone()) }
                     let video = world.video
                     video.press(opens)
                     world.set_video(video)
@@ -1606,7 +1608,7 @@ priv fn run_interactive_window_client(
         }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
         if paused {
-            if menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video) is .Some(widgets) {
+            if menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone()) is .Some(widgets) {
                 draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry)
             }
         }
