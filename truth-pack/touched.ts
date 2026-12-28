@@ -1,0 +1,80 @@
+/**
+ * Which families a change to the client can move, read from its source: a family's answers come from one function of
+ * `numbers/answer/answer.blood`, and everything that function names, and what those name in turn, is what it depends on.
+ * A method called on a value is taken for every method of that name, so it says too many families rather than too few. What the screens and the HUD
+ * depend on needs the pictures; what neither reaches (the window, the sound) no family can see.
+ */
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+/** One top-level definition, where it is, and what its text names: `f` a function or a type, `T.f` a method of `T`, `.f` one of any type. */
+interface Item { name: string; file: string; from: number; to: number; names: Set<string> }
+
+/** The files that draw screens and the HUD. */
+const SCREENS = /\/(hud|.*screen.*|container.*|book_model|title.*)\.blood$/;
+const OPENS = /^(?:pub |priv |extern )*(?:fn|const|static|struct|enum|service|type|trait|impl)\s+([\w.]+)/;
+
+export function itemsOf(file: string, text: string): Item[] {
+  // A shader is text in Blood and has functions of its own.
+  let quoted = false;
+  const lines = text.split("\n");
+  const inText = lines.map((l) => { const was = quoted; if ((l.match(/"""/g)?.length ?? 0) % 2) quoted = !quoted; return was; });
+  const at = lines.flatMap((l, i) => { const m = inText[i] ? null : OPENS.exec(l); return m ? [{ i, name: m[1]! }] : []; });
+  return at.map(({ i, name }, k) => {
+    // The comment and derives above the next one are the next one's.
+    let to = at[k + 1]?.i ?? lines.length;
+    while (to > i + 1 && /^(\/\/|@|\s*$)/.test(lines[to - 1]!)) to--;
+    const body = lines.slice(i, to).map((l) => l.replace(/\/\/.*$/, "")).join("\n");
+    return { name, file, from: i + 1, to, names: new Set([
+      ...[...body.matchAll(/(?<![\w.])([A-Z]\w*)(?:\.([a-z_]\w*)(?=\s*[(<]))?/g)].flatMap(([, type, method]) => (method ? [type!, `${type}.${method}`] : [type!])),
+      ...[...body.matchAll(/(?<=[\w)\]?}])\s*\.([a-z_]\w*)(?=\s*[(<])/g)].map(([, method]) => `.${method}`),
+      ...[...body.matchAll(/(?<![\w.])([a-z_]\w*)(?=\s*[(<])/g)].map(([, f]) => f!),
+      // A function handed over by its name: `par_map(rows, pack_row)`.
+      ...[...body.matchAll(/[(,]\s*([a-z]\w*_\w+)\s*(?=[,)])/g)].map(([, f]) => f!),
+    ]) };
+  });
+}
+
+/** Everything the definitions called `roots` depend on. */
+export function reached(items: Item[], roots: string[]): Set<Item> {
+  const named = Map.groupBy(items.flatMap((i) => (i.name.includes(".") ? [{ n: i.name, i }, { n: `.${i.name.split(".").at(-1)}`, i }] : [{ n: i.name, i }])), (x) => x.n);
+  const of = (n: string) => (named.get(n) ?? []).map((x) => x.i);
+  const seen = new Set<Item>();
+  const todo = roots.flatMap(of);
+  for (let item = todo.pop(); item; item = todo.pop()) {
+    if (seen.has(item)) continue;
+    seen.add(item);
+    for (const n of item.names) for (const next of of(n)) if (!seen.has(next)) todo.push(next);
+  }
+  return seen;
+}
+
+/** The families to score for what differs between `base` and the files as they are, and why; `null` families when all of them must be. */
+export function familiesTouched(root: string, base: string, numberFamilies: string[], drawn: string[]): { families: string[]; changed: string[] } {
+  const git = (...args: string[]) => spawnSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 1 << 28, windowsHide: true }).stdout;
+  const all = [...numberFamilies, ...drawn];
+  const files = [...git("diff", "--name-only", base, "--", "blood-client", "truth-pack").split("\n"), ...git("ls-files", "-o", "--exclude-standard", "--", "blood-client", "truth-pack").split("\n")].filter(Boolean);
+  const counts = files.filter((f) => !/_tests\.blood$|\.md$|\/package\.blood$/.test(f));
+  if (counts.some((f) => !f.endsWith(".blood") || f.startsWith("truth-pack/") || !fs.existsSync(path.join(root, f)))) return { families: all, changed: counts };
+  const client = path.join(root, "blood-client", "client");
+  const items = fs.readdirSync(client).filter((f) => f.endsWith(".blood") && !f.endsWith("_tests.blood")).flatMap((f) => itemsOf(`blood-client/client/${f}`, fs.readFileSync(path.join(client, f), "utf8")));
+  const answers = itemsOf("answer", fs.readFileSync(path.join(import.meta.dir, "numbers", "answer", "answer.blood"), "utf8"));
+  const changed = new Set<Item>();
+  for (const file of counts) {
+    const here = items.filter((i) => i.file === file);
+    const tracked = git("ls-files", "--", file).trim() !== "";
+    if (!tracked) for (const i of here) changed.add(i);
+    for (const [, from, count] of git("diff", "-U0", base, "--", file).matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)) {
+      const a = Number(from), b = a + Math.max(Number(count ?? 1), 1) - 1;
+      for (const i of here) if (i.from <= b && i.to >= a) changed.add(i);
+    }
+  }
+  const depends = (roots: string[]) => reached([...items, ...answers], roots);
+  const by = new Map(numberFamilies.map((f) => [f, depends([`answer_${f.replaceAll("-", "_")}`])]));
+  const families = numberFamilies.filter((f) => [...changed].some((c) => by.get(f)!.has(c)));
+  // The pictures judge the screens and the HUD: they are drawn for what those depend on and no number already judges.
+  const screens = depends(items.filter((i) => SCREENS.test(i.file)).map((i) => i.name));
+  if ([...changed].some((c) => screens.has(c) && ![...by.values()].some((s) => s.has(c)))) families.push(...drawn);
+  return { families, changed: [...changed].map((c) => c.name) };
+}

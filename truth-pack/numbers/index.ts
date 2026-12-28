@@ -5,7 +5,7 @@
  * questions go to the client's own functions (answer/answer.blood, compiled into the scorer's copy of the client) and every
  * number is compared. A miss names the block or mob, what is wrong with it, both numbers, and the part of the client at fault.
  */
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -44,19 +44,46 @@ export function addAnswerer(clientCopy: string) {
   fs.writeFileSync(file, main.slice(0, at + line.length) + hook + main.slice(at + line.length));
 }
 
+/** `scoreNumbers` for several families at once: comparing is all processor, so each has a thread. In the order asked. */
+export async function scoreAllNumbers(exe: string, jar: string, families: string[]): Promise<Report[]> {
+  const reports = new Map<string, Report>(), todo = [...families];
+  await Promise.all(Array.from({ length: Math.min(os.availableParallelism(), families.length) }, async () => {
+    const worker = new Worker(import.meta.path);
+    try {
+      for (let family = todo.shift(); family; family = todo.shift()) {
+        const said = await new Promise<Report>((done, failed) => {
+          worker.onmessage = (e) => done(e.data);
+          worker.onerror = (e) => failed(new Error(`comparing ${family}: ${e.message}`));
+          worker.postMessage([exe, jar, family]);
+        });
+        reports.set(family, Object.assign(new Report(family), said));
+      }
+    } finally {
+      worker.terminate();
+    }
+  }));
+  return families.map((f) => reports.get(f)!);
+}
+
+if (!Bun.isMainThread) {
+  self.onmessage = async (e: MessageEvent<[string, string, string]>) => { postMessage({ ...(await scoreNumbers(...e.data)) }); };
+}
+
 /** Asks the built client one family and compares. A client that gives no answer gets every check wrong. */
-export function scoreNumbers(exe: string, jar: string, family: string): Report {
+export async function scoreNumbers(exe: string, jar: string, family: string): Promise<Report> {
   const report = new Report(family);
   const read = (kind: string) => zlib.gunzipSync(fs.readFileSync(path.join(RECORDED, `${family}.${kind}.gz`)));
   const dir = fs.mkdtempSync(path.join(fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir(), "numbers-"));
   try {
     const asked = path.join(dir, "asked"), answered = path.join(dir, "answered");
     fs.writeFileSync(asked, read("asked"));
-    const ran = spawnSync(exe, ["answer", jar, family, asked, answered], { encoding: "utf8", timeout: 120_000, windowsHide: true });
-    const ours = ran.status === 0 && fs.existsSync(answered) ? fs.readFileSync(answered) : null;
+    const ran = await new Promise<{ failed: string | null; stderr: string }>((done) => {
+      execFile(exe, ["answer", jar, family, asked, answered], { encoding: "utf8", timeout: 120_000, maxBuffer: 1 << 26, windowsHide: true }, (e, _out, stderr) => done({ failed: e ? String(e.code ?? e.signal) : null, stderr }));
+    });
+    const ours = ran.failed === null && fs.existsSync(answered) ? fs.readFileSync(answered) : null;
     if (ours) {
       try { COMPARE[family]!(read("said"), ours, report, () => new Jar(jar), fs.existsSync(path.join(RECORDED, `${family}.how.gz`)) ? read("how") : undefined); } catch (e: any) { report.wrong("no answer", "the client's answer cannot be read", family, String(e?.message ?? e)); }
-    } else report.wrong("no answer", `the client gave no answer (exit ${ran.status ?? ran.signal})`, family, (ran.stderr || "").trim().split("\n").slice(0, 3).join(" | "));
+    } else report.wrong("no answer", `the client gave no answer (exit ${ran.failed})`, family, (ran.stderr || "").trim().split("\n").slice(0, 3).join(" | "));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

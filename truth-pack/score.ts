@@ -34,8 +34,9 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { spawn, spawnSync } from "node:child_process";
 
-import { addAnswerer, answererHash, NUMBER_FAMILIES, numbersHash, scoreNumbers } from "./numbers";
+import { addAnswerer, answererHash, NUMBER_FAMILIES, numbersHash, scoreAllNumbers } from "./numbers";
 import type { Report } from "./numbers/report";
+import { familiesTouched } from "./touched";
 
 interface FeatureResult {
   id: string;
@@ -1304,11 +1305,39 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+/** Waits until no other run holds `file`, then holds it. A run that died holds nothing. Returns what lets go of it. */
+function turn(file: string, what: string): () => void {
+  for (let told = false; ; Bun.sleepSync(200)) {
+    try {
+      fs.writeFileSync(file, String(process.pid), { flag: "wx" });
+      return () => fs.rmSync(file, { force: true });
+    } catch {
+      let owner = 0;
+      try { owner = Number(fs.readFileSync(file, "utf8").trim()); } catch { continue; }
+      if (owner && !isPidAlive(owner)) fs.rmSync(file, { force: true });
+      else if (!told) { console.error(`${what} is running; waiting for it`); told = true; }
+    }
+  }
+}
+
+/** What the merge queue keeps on the `score` branch of each trunk commit it made. */
+type Published = { commit: string; matched: number; total: number; passed?: string[] };
+
+/** Trunk's kept score of the newest commit that this checkout has in its history. */
+function published(): Published | null {
+  const git = (...a: string[]) => { const g = spawnSync("git", a, { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28, windowsHide: true }); return g.status === 0 ? g.stdout.trim() : null; };
+  git("fetch", "-q", "--depth", "60", "origin", "+refs/heads/score:refs/remotes/origin/score");
+  for (const at of git("log", "--format=%H", "origin/score")?.split("\n") ?? []) {
+    const score = JSON.parse(git("show", `${at}:score.json`) ?? "null") as Published | null;
+    if (score && git("merge-base", "--is-ancestor", score.commit, "HEAD") !== null) return score;
+  }
+  return null;
+}
+
 function pruneOldCachedBins(binsRoot: string, keep = 16) {
   try {
     const entries = fs
       .readdirSync(binsRoot, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
       .map((e) => {
         const full = path.join(binsRoot, e.name);
         return { full, mtime: fs.statSync(full).mtimeMs };
@@ -1344,26 +1373,12 @@ function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string;
   const workRoot = path.join(cacheRoot, "work");
   fs.mkdirSync(workRoot, { recursive: true });
 
-  const primaryDir = path.join(workRoot, `${slot}-${wtHash}`);
-  const pidFile = path.join(primaryDir, ".building.pid");
-  let buildDir = primaryDir;
-  let ephemWork = false;
-  let claimedPidFile = false;
-
-  fs.mkdirSync(primaryDir, { recursive: true });
-  try {
-    fs.writeFileSync(pidFile, String(process.pid), { flag: "wx" });
-    claimedPidFile = true;
-  } catch {
-    const existingPid = Number(fs.existsSync(pidFile) ? fs.readFileSync(pidFile, "utf8").trim() : "0");
-    if (isPidAlive(existingPid)) {
-      // Never block on a sibling build: use a private isolated workspace for this concurrent run.
-      buildDir = path.join(workRoot, `${slot}-${wtHash}-${process.pid}-${Math.random().toString(36).slice(2, 7)}`);
-      ephemWork = true;
-    } else {
-      try { fs.writeFileSync(pidFile, String(process.pid)); claimedPidFile = true; } catch {}
-    }
-  }
+  // Always the same folder, one build at a time: there a change compiles only itself, and a second run of the same source finds
+  // it built. A folder of its own for whoever came second compiled the whole client again.
+  const buildDir = path.join(workRoot, `${slot}-${wtHash}`);
+  fs.mkdirSync(buildDir, { recursive: true });
+  const done = turn(path.join(buildDir, ".building.pid"), "another build of the client");
+  if (fs.existsSync(finalExe)) { done(); return { exe: finalExe, cached: true, cleanup: () => {} }; }
 
   const tmpOut = path.join(binDir, `mc-client.${process.pid}.${Math.random().toString(36).slice(2, 7)}${ext}`).replace(/\\/g, "/");
   try {
@@ -1395,8 +1410,7 @@ function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string;
     pruneOldCachedBins(binsRoot, 16);
     return { exe: finalExe, cached: false, cleanup: () => {} };
   } finally {
-    if (claimedPidFile) { try { fs.rmSync(pidFile, { force: true }); } catch {} }
-    if (ephemWork) { try { fs.rmSync(buildDir, { recursive: true, force: true }); } catch {} }
+    done();
   }
 }
 
@@ -1905,8 +1919,9 @@ async function scoreAgainstTruth(
 
   // Vanilla's own numbers: what the client's code returns for the same questions.
   const numbers: Report[] = [];
-  for (const family of hasSceneFilter ? [] : NUMBER_FAMILIES.filter(wantFamily)) {
-    const report = scoreNumbers(exe, jarPath, family);
+  const asking = hasSceneFilter ? [] : NUMBER_FAMILIES.filter(wantFamily);
+  for (const report of await scoreAllNumbers(exe, jarPath, asking)) {
+    const family = report.family;
     numbers.push(report);
     for (const [check, wrong] of report.checks) add(family, check, wrong === 0, report.why.get(check) ?? "");
   }
@@ -1938,6 +1953,9 @@ async function scoreAgainstTruth(
   };
 }
 
+/** What this run printed since its question was known, to be kept. */
+const printed: string[] = [];
+
 async function main() {
   const args = process.argv.slice(2);
   const flag = (n: string) => (args.includes(n) ? args[args.indexOf(n) + 1] : undefined);
@@ -1962,6 +1980,19 @@ async function main() {
   const explicitExe = flag("--probe-exe");
   const rawScenes = multiFlag("--scene");
   const filterFamilies = multiFlag("--family");
+  // The plain command is a builder's: what the change touches, against what the queue keeps of trunk. It refuses nothing.
+  const plain = args.length === 0;
+  const trunk = plain ? published() : null;
+  if (plain && trunk) {
+    const { families, changed } = familiesTouched(ROOT, trunk.commit, NUMBER_FAMILIES, ["framebuffer_color", "multiplayer_wire_actions"]);
+    const says = `trunk at ${trunk.commit.slice(0, 9)} matches ${trunk.matched} of ${trunk.total}`;
+    if (!families.length) {
+      console.log(`Hyper MC client: ${changed.length ? `no family can see what this change touches (${changed.slice(0, 6).join(", ")})` : "nothing it is built from has changed"}, so the score is trunk's (${says})`);
+      return;
+    }
+    console.log(`scoring what this change touches: ${families.join(", ")} (${says}; the queue scores the rest)`);
+    for (const f of families) filterFamilies.add(f);
+  }
   const isFiltered = rawScenes.size > 0 || filterFamilies.size > 0;
   const verbose = args.includes("--verbose") || isFiltered;
   const explicitHeldout = args.includes("--heldout");
@@ -2016,6 +2047,25 @@ async function main() {
 
   const filter: ScoreFilter | undefined = isFiltered ? { scenes: filterScenes, families: filterFamilies } : undefined;
   const jarPath = findClientJar();
+
+  // The same question about the same client is answered once: asked again, or by a second run beside the first, it is read back.
+  if (!baseRef && !explicitExe && !explicitHeldout && !args.some((a) => a.startsWith("--verify"))) {
+    const jar = fs.statSync(jarPath);
+    const scorer = ["score.ts", "touched.ts", "recordings/stock_1_21_1_truth.json"].map((f) => fs.readFileSync(path.join(ROOT, "truth-pack", f)));
+    const asked = crypto.createHash("sha256");
+    for (const part of [hashPackageSources(CLIENT_PKG_DIR), numbersHash(), ...scorer, jarPath, `${jar.size}:${jar.mtimeMs}`, JSON.stringify([args, [...filterFamilies], trunk?.commit])]) asked.update(part).update("\0");
+    const dir = path.join(os.homedir(), ".cache", "truth-pack-build", "looks");
+    fs.mkdirSync(dir, { recursive: true });
+    const kept = path.join(dir, `${asked.digest("hex").slice(0, 24)}.txt`);
+    const done = fs.existsSync(kept) ? () => {} : turn(`${kept}.pid`, "the same score");
+    process.on("exit", (code) => {
+      if (code === 0 && printed.length && !fs.existsSync(kept)) { fs.writeFileSync(`${kept}.new`, `${printed.join("\n")}\n`); fs.renameSync(`${kept}.new`, kept); pruneOldCachedBins(dir, 64); }
+      done();
+    });
+    if (fs.existsSync(kept)) { process.stdout.write(fs.readFileSync(kept, "utf8")); return; }
+    const log = console.log;
+    console.log = (...line: unknown[]) => { printed.push(line.join(" ")); log(...line); };
+  }
 
   if (verifyAcceptance) {
     const gp = loadGridPack(path.join(REC_DIR, truth.grid_pack.file));
@@ -2297,6 +2347,7 @@ async function main() {
         features: curRes.features,
       }),
     );
+    if (curRes.cannedRejected) process.exit(1);
     return;
   }
 
@@ -2448,7 +2499,7 @@ async function main() {
     ? ` [filtered: ${[
         rawScenes.size ? `scene=${[...rawScenes].join(",")}` : "",
         filterFamilies.size ? `family=${[...filterFamilies].join(",")}` : "",
-      ].filter(Boolean).join(" ")} (${filterScenes.size || validSceneNames.size} scenes)]`
+      ].filter(Boolean).join(" ")}${filterScenes.size ? ` (${filterScenes.size} scenes)` : ""}]`
     : "";
   const cacheNote = explicitExe ? "" : buildCached ? ", cached_bin" : ", rebuilt_bin";
   const hoStr = heldoutRes
@@ -2487,6 +2538,14 @@ async function main() {
     for (const f of lost.slice(0, curRes.health.first ? 8 : 15)) console.log(`  [LOST] ${f.id} — ${f.detail}`);
     sayClient();
     process.exit(1);
+  }
+  if (trunk?.passed) {
+    const was = new Set(trunk.passed);
+    const gone = curRes.features.filter((f) => !f.pass && was.has(f.id));
+    const won = curRes.features.filter((f) => f.pass && !was.has(f.id));
+    for (const f of gone.slice(0, 40)) console.log(`  LOST ${f.id}: ${f.detail}`);
+    console.log(`against trunk: ${won.length} won, ${gone.length} lost`);
+    return;
   }
   if (verbose) {
     for (const f of curRes.features) {
