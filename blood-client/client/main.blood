@@ -1612,18 +1612,6 @@ priv fn run_interactive_window_client(
                 if connected && conn.phase == ClientPhase.Play { connected = conn.send_attack_entity(eh.entity_id, own.mover.keys.sneak) }
             } else if st.rmb_clicked && ent_hit is .Some(_) {
                 // The use key below says it: nothing is dug meanwhile.
-            } else if is_creative {
-                let none: Vec<MiningAction> = []
-                mining.step_dig(false, .None, 0.0f32, mut none)
-                if hit_opt is .Some(hit) && st.lmb_clicked && !may_break(item_name_of(conn.container.hotbar_item(selected_slot)), true) {
-                    mining.trigger_swing()
-                } else if hit_opt is .Some(hit) && st.lmb_clicked {
-                    mining.trigger_swing()
-                    particles.engine.destroy_block(world, assets.registry, hit.bx, hit.by, hit.bz, world.get_block(hit.bx, hit.by, hit.bz))
-                    world.sounds.push(block_break_cue(world.get_block(hit.bx, hit.by, hit.bz), hit.bx, hit.by, hit.bz))
-                    predict_break(mut world, hit.bx, hit.by, hit.bz); blocks_broken += 1u64
-                    if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
-                }
             } else {
                 // A swing at nothing holds digging off for half a second, until the button is let go.
                 if !st.lmb_held { mining.missed = 0u32 }
@@ -1635,30 +1623,33 @@ priv fn run_interactive_window_client(
                     let held_id = conn.container.hotbar_item(selected_slot)
                     let per_tick = match hit_opt { .Some(h) => dig_per_tick(world.get_block(h.bx, h.by, h.bz), if held_id.is_empty() { 0 } else { held_id.item_id }, conn.combat.own_attributes, conn.combat.mining_speed_mult(), is_water_state(world.get_block(eye[0u64].to_i64().to_i32(), eye[1u64].to_i64().to_i32(), eye[2u64].to_i64().to_i32())), own.mover.on_ground), .None => 0.0f32 }
                     let acts: Vec<MiningAction> = []
-                    mining.step_dig(st.lmb_held && st.captured && mining.missed == 0u32, hit_opt, per_tick, mut acts)
+                    mining.step_dig(st.lmb_held && st.captured && mining.missed == 0u32, hit_opt, per_tick, is_creative, held_id, mut acts)
                     if mining.missed > 0u32 { mining.missed -= 1u32 }
                     for i in 0u64..acts.len() {
                         let live = connected && conn.phase == ClientPhase.Play
                         match acts[i] {
-                            MiningAction.StartDig { bx, by, bz, face_id } => {
-                                predict_attack(mut world, bx, by, bz)
-                                if live { connected = conn.send_start_dig(bx, by, bz, face_id) }
+                            MiningAction.StartDig { bx, by, bz } => { predict_attack(mut world, bx, by, bz) },
+                            MiningAction.CreativeDig { bx, by, bz } => {
+                                // A sword and its like swing without breaking; the server is still told.
+                                if may_break(item_name_of(held_id), true) {
+                                    particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                                    world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                                    predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                                }
                             },
-                            MiningAction.AbortDig { bx, by, bz, face_id } => { if live { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
-                            MiningAction.FinishDig { bx, by, bz, face_id } => {
+                            MiningAction.FinishDig { bx, by, bz } => {
                                 particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
                                 world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
                                 predict_break(mut world, bx, by, bz); blocks_broken += 1u64
-                                if live { connected = conn.send_finish_dig(bx, by, bz, face_id) }
                             },
                             MiningAction.Broke { bx, by, bz } => {
                                 particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
                                 world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
                                 predict_break(mut world, bx, by, bz); blocks_broken += 1u64
                             },
-                            MiningAction.Swing => { if live { connected = conn.send_swing(0) } },
-                            MiningAction.Idle => {},
+                            MiningAction.AbortDig { .. } | MiningAction.Swing | MiningAction.Idle => {},
                         }
+                        if live { connected = say_dig(mut conn, acts[i]) }
                     }
                 }
             }

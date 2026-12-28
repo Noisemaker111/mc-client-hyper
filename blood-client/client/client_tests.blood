@@ -875,16 +875,31 @@ test "timed survival mining and destroy_stage_0..9 cracks" {
     assert each > 0.0666f32 && each < 0.0667f32
     let out: Vec<MiningAction> = []
     mining.pressed = true
-    mining.step_dig(true, .Some(hit), each, mut out)
+    mining.step_dig(true, .Some(hit), each, false, ContainerSlotItem.empty(), mut out)
     assert out.len() == 2u64 && out[0u64] == MiningAction.StartDig { bx: 3, by: 64, bz: -2, face_id: 3 } && out[1u64] == MiningAction.Swing
-    for _ in 0u64..7u64 { mining.step_dig(true, .Some(hit), each, mut out) }
+    for _ in 0u64..7u64 { mining.step_dig(true, .Some(hit), each, false, ContainerSlotItem.empty(), mut out) }
     assert mining.active && mining.stage == 5
     let crack = build_block_cracks(dug, make_test_assets().registry, mining.bx, mining.by, mining.bz, mining.stage)
     assert crack.greedy_quads == 6u64 && crack.vertices[0u64].tile_id == TILE_DESTROY_STAGE_0 + mining.stage.to_u32()
     out.clear()
-    for _ in 0u64..7u64 { mining.step_dig(true, .Some(hit), each, mut out) }
+    for _ in 0u64..7u64 { mining.step_dig(true, .Some(hit), each, false, ContainerSlotItem.empty(), mut out) }
     assert out[out.len() - 1u64] == MiningAction.FinishDig { bx: 3, by: 64, bz: -2, face_id: 3 }
     assert !mining.active && mining.stage == -1 && mining.delay == 5u32
+
+    // Another item in hand begins the block again; creative strikes once every six ticks.
+    let swapped = MiningState.new()
+    swapped.pressed = true
+    for _ in 0u64..4u64 { swapped.step_dig(true, .Some(hit), each, false, ContainerSlotItem.empty(), mut out) }
+    out.clear()
+    swapped.step_dig(true, .Some(hit), each, false, ContainerSlotItem { item_id: 1, count: 1 }, mut out)
+    assert out[0u64] == MiningAction.AbortDig { bx: 3, by: 64, bz: -2, face_id: 3 } && out[1u64] == MiningAction.StartDig { bx: 3, by: 64, bz: -2, face_id: 3 }
+    let struck = MiningState.new()
+    struck.pressed = true
+    out.clear()
+    for _ in 0u64..13u64 { struck.step_dig(true, .Some(hit), each, true, ContainerSlotItem.empty(), mut out) }
+    let strikes = 0u64
+    for i in 0u64..out.len() { if out[i] is .CreativeDig { .. } { strikes += 1u64 } }
+    assert strikes == 3u64
 }
 
 test "protocol 767 SetHealth, SetExperience, SystemChat NBT, and PlayerChat decoders" {

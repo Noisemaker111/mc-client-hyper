@@ -65,6 +65,8 @@ pub enum MiningAction {
     Broke { bx: i32, by: i32, bz: i32 }
     /// The arm swings again.
     Swing
+    /// Creative's strike: the block is gone at once and the server is told so.
+    CreativeDig { bx: i32, by: i32, bz: i32, face_id: i32 }
 }
 
 /// Timed survival block-breaking progress + first-person arm swing state.
@@ -81,6 +83,10 @@ pub struct MiningState {
     pub stage: i32
     /// Ticks before the next block is begun, after one is dug out.
     pub delay: u32
+    /// The block and the stack in hand that the progress belongs to, until another is begun.
+    pub aimed: bool = false
+    pub held_item: i32 = 0
+    pub held_patch: u64 = 0u64
     /// A click that no tick has taken yet.
     pub pressed: bool
     pub swing_progress: f32
@@ -147,7 +153,7 @@ pub fn MiningState.animate(mut m: MiningState, dt: f32) {
 /// One game tick of the attack key against the block picked, `per_tick` of which this tick digs. What is to be said
 /// and done goes onto `out`, in order.
 /// @derived net/minecraft/client/Minecraft.startAttack, net/minecraft/client/Minecraft.continueAttack & net/minecraft/client/multiplayer/MultiPlayerGameMode.continueDestroyBlock
-pub fn MiningState.step_dig(mut m: MiningState, held: bool, hit_opt: Option<RaycastHit>, per_tick: f32, mut out: Vec<MiningAction>) {
+pub fn MiningState.step_dig(mut m: MiningState, held: bool, hit_opt: Option<RaycastHit>, per_tick: f32, creative: bool, in_hand: ContainerSlotItem, mut out: Vec<MiningAction>) {
     let clicked = m.pressed
     m.pressed = false
     let on: Option<RaycastHit> = if held || clicked { hit_opt } else { .None }
@@ -159,13 +165,23 @@ pub fn MiningState.step_dig(mut m: MiningState, held: bool, hit_opt: Option<Rayc
         return
     }
     if clicked {
-        if m.begin(hit, per_tick, mut out) { return }
+        if creative {
+            out.push(MiningAction.CreativeDig { bx: hit.bx, by: hit.by, bz: hit.bz, face_id: hit.face_id })
+            m.delay = 5u32
+            m.swing_active = true
+            m.swing_progress = 0.0f32
+        } else if m.begin(hit, per_tick, in_hand, mut out) { return }
         if !held { return }
     }
     if m.delay > 0u32 {
         m.delay -= 1u32
         out.push(MiningAction.Swing)
-    } else if m.active && hit.bx == m.bx && hit.by == m.by && hit.bz == m.bz {
+    } else if creative {
+        out.push(MiningAction.CreativeDig { bx: hit.bx, by: hit.by, bz: hit.bz, face_id: hit.face_id })
+        out.push(MiningAction.Swing)
+        m.delay = 5u32
+    } else if m.aimed && m.same_target(hit, in_hand) {
+        m.active = true
         m.face_id = hit.face_id
         m.progress += per_tick
         if m.progress >= 1.0f32 {
@@ -179,15 +195,23 @@ pub fn MiningState.step_dig(mut m: MiningState, held: bool, hit_opt: Option<Rayc
             out.push(MiningAction.Swing)
         }
     } else {
-        let _ = m.begin(hit, per_tick, mut out)
+        let _ = m.begin(hit, per_tick, in_hand, mut out)
     }
     m.swing_active = true
 }
 
+/// The same block, with a stack of the same item and components in hand.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.sameDestroyTarget
+priv fn MiningState.same_target(m: MiningState, hit: RaycastHit, in_hand: ContainerSlotItem) -> bool {
+    let item = if in_hand.is_empty() { 0 } else { in_hand.item_id }
+    let patch = if in_hand.is_empty() { 0u64 } else { in_hand.patch }
+    hit.bx == m.bx && hit.by == m.by && hit.bz == m.bz && item == m.held_item && patch == m.held_patch
+}
+
 /// `MultiPlayerGameMode.startDestroyBlock`; true if the block is already gone.
-priv fn MiningState.begin(mut m: MiningState, hit: RaycastHit, per_tick: f32, mut out: Vec<MiningAction>) -> bool {
+priv fn MiningState.begin(mut m: MiningState, hit: RaycastHit, per_tick: f32, in_hand: ContainerSlotItem, mut out: Vec<MiningAction>) -> bool {
     m.swing_active = true
-    if m.active && hit.bx == m.bx && hit.by == m.by && hit.bz == m.bz { return false }
+    if m.active && m.same_target(hit, in_hand) { return false }
     if m.active { out.push(MiningAction.AbortDig { bx: m.bx, by: m.by, bz: m.bz, face_id: hit.face_id }) }
     out.push(MiningAction.StartDig { bx: hit.bx, by: hit.by, bz: hit.bz, face_id: hit.face_id })
     m.bx = hit.bx
@@ -198,8 +222,28 @@ priv fn MiningState.begin(mut m: MiningState, hit: RaycastHit, per_tick: f32, mu
     m.stage = -1
     m.swing_progress = 0.0f32
     m.active = per_tick < 1.0f32
+    if m.active {
+        m.aimed = true
+        m.held_item = if in_hand.is_empty() { 0 } else { in_hand.item_id }
+        m.held_patch = if in_hand.is_empty() { 0u64 } else { in_hand.patch }
+    } else {
+        m.aimed = false
+    }
     if !m.active { out.push(MiningAction.Broke { bx: hit.bx, by: hit.by, bz: hit.bz }) }
     !m.active
+}
+
+/// What the server is told of one thing digging did; false once it can no longer be told anything.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.startPrediction
+pub fn say_dig(mut conn: McClientConn, act: MiningAction) -> bool needs { std.sys.Net } {
+    match act {
+        MiningAction.StartDig { bx, by, bz, face_id } => conn.send_start_dig(bx, by, bz, face_id),
+        MiningAction.CreativeDig { bx, by, bz, face_id } => conn.send_break_block(bx, by, bz, face_id),
+        MiningAction.AbortDig { bx, by, bz, face_id } => conn.send_abort_dig(bx, by, bz, face_id),
+        MiningAction.FinishDig { bx, by, bz, face_id } => conn.send_finish_dig(bx, by, bz, face_id),
+        MiningAction.Swing => conn.send_swing(0),
+        _ => true,
+    }
 }
 
 /// Right-handed 4x3 affine pose matrix matching Mojang's `com.mojang.blaze3d.vertex.PoseStack`

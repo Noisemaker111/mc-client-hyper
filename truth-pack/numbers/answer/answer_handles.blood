@@ -272,6 +272,14 @@ priv fn held_sign(world: VoxelWorld, x: i32, y: i32, z: i32) -> Vec<str> {
     said
 }
 
+/// What the server has offered to finish the line with.
+priv fn held_offers(conn: McClientConn) -> Vec<str> {
+    let said: Vec<str> = []
+    for i in 0u64..conn.completions.len() { said.push("offer ${conn.completion_at} ${conn.completion_over} ${conn.completions[i]}") }
+    if said.len() == 0u64 { said.push("nothing taken") }
+    said
+}
+
 priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
     let conn = McClientConn.offline()
     let world = VoxelWorld.new()
@@ -290,6 +298,8 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         // The player's own number, which the server would have said on joining.
         let mine = about.len() == 1u64 && about[0u64] == 99i32
         if mine || name == "set_passengers" { conn.entity_id = 99 }
+        // Which asking this client last made.
+        if name == "command_suggestions" { conn.completing = about[0u64]; conn.completions = [] }
         conn.combat.pushes.clear()
         world.sounds.clear()
         let configuring = name.starts_with("configuration/")
@@ -299,6 +309,7 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         else { conn.apply_play_packet(mut world, raw[0u64].to_i32(), body.view_of()) }
         let lines: Vec<str> = if name == "game_event" { held_after_event(raw.view_of(), conn) }
             else if name == "status/status_response" { held_status(conn) }
+            else if name == "command_suggestions" { held_offers(conn) }
             else if name == "block_entity_data" { held_sign(world, about[0u64], about[1u64], about[2u64]) }
             else if name == "status/pong_response" { ["pinged ${flag_of(conn.ping_answered)}"] }
             else if name == "set_passengers" { ["riding ${conn.combat.riding_vehicle_eid}", "ridden ${flag_of(world.ridden.contains(about[0u64]))}", "opens ${flag_of(rides_with_inventory(world, conn.combat.riding_vehicle_eid))}"] }
