@@ -80,7 +80,8 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
           }
           const inward = [[0, -1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1], [0, 0, 0], [0, 0, 0]][dir]!;
           const b = [0, 1, 2].map((c) => {
-            const v = mid[c]! + inward[c]! * 0.01 - [cx, sy, cz][c]!;
+            // Less than the smallest gap a model leaves: iron bars' caps stand 0.001 of a pixel off the block's edge.
+            const v = mid[c]! + inward[c]! * 0.00002 - [cx, sy, cz][c]!;
             return world === "alone" ? Math.round((v - 1.5) / 3) * 3 + 1 : Math.floor(v);
           });
           quad.fluid = FLUID.test(quad.sprite);
