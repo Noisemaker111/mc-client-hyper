@@ -186,11 +186,104 @@ public class AskHandles {
             say("cooldown", new ClientboundCooldownPacket(item, ticks), () -> List.of("cooling " + flag(me.getCooldowns().isOnCooldown(item)), "left " + part(me.getCooldowns().getCooldownPercent(item, 0))));
         }
 
+        for (boolean reset : new boolean[] { false, true }) {
+            say("set_title_text", new ClientboundSetTitleTextPacket(Component.literal("gone")), () -> List.of("title " + words("title")));
+            say("clear_titles", new ClientboundClearTitlesPacket(reset), () -> List.of("title " + words("title"), "subtitle " + words("subtitle"), "in " + field("titleFadeInTime"), "stay " + field("titleStayTime"), "out " + field("titleFadeOutTime")));
+        }
+        for (int r : new int[] { 2, 8, 12, 32 })
+            say("set_chunk_cache_radius", new ClientboundSetChunkCacheRadiusPacket(r), () -> {
+                try { var f = ClientPacketListener.class.getDeclaredField("serverChunkRadius"); f.setAccessible(true); return List.of("radius " + f.get(Stage.connection)); } catch (Exception e) { throw new RuntimeException(e); }
+            });
+
+        // The sidebar as `Gui.displayScoreboardSidebar` reads the client's scoreboard.
+        var board = new net.minecraft.world.scores.Scoreboard();
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "scoreboard", board);
+        var server = new net.minecraft.world.scores.Scoreboard();
+        var kills = server.addObjective("kills", net.minecraft.world.scores.criteria.ObjectiveCriteria.DUMMY, Component.literal("Kills"), net.minecraft.world.scores.criteria.ObjectiveCriteria.RenderType.INTEGER, false, null);
+        var coins = server.addObjective("coins", net.minecraft.world.scores.criteria.ObjectiveCriteria.DUMMY, Component.literal("Coins of the North"), net.minecraft.world.scores.criteria.ObjectiveCriteria.RenderType.INTEGER, false, net.minecraft.network.chat.numbers.BlankFormat.INSTANCE);
+        Supplier<List<String>> sidebar = () -> sidebar(board);
+        say("set_objective", new ClientboundSetObjectivePacket(kills, 0), sidebar);
+        say("set_objective", new ClientboundSetObjectivePacket(coins, 0), sidebar);
+        say("set_display_objective", new ClientboundSetDisplayObjectivePacket(net.minecraft.world.scores.DisplaySlot.SIDEBAR, kills), sidebar);
+        String[] owners = { "bob", "Alice", "carol", "#hidden", "dave" };
+        for (int i = 0; i < 20; i++) {
+            String who = i < owners.length ? owners[i] : "p" + i;
+            var shown = i == 2 ? Optional.of((Component) Component.literal("Carol the Great")) : Optional.<Component>empty();
+            var format = i == 4 ? Optional.of((net.minecraft.network.chat.numbers.NumberFormat) new net.minecraft.network.chat.numbers.FixedFormat(Component.literal("many"))) : Optional.<net.minecraft.network.chat.numbers.NumberFormat>empty();
+            say("set_score", new ClientboundSetScorePacket(who, "kills", i % 3 * 7 - 1, shown, format), sidebar);
+        }
+        var team = new net.minecraft.world.scores.PlayerTeam(server, "red");
+        team.setPlayerPrefix(Component.literal("[R] "));
+        team.setPlayerSuffix(Component.literal(" *"));
+        team.setColor(net.minecraft.ChatFormatting.RED);
+        team.getPlayers().add("Alice");
+        say("set_player_team", ClientboundSetPlayerTeamPacket.createAddOrModifyPacket(team, true), sidebar);
+        say("set_player_team", ClientboundSetPlayerTeamPacket.createPlayerPacket(team, "bob", ClientboundSetPlayerTeamPacket.Action.ADD), sidebar);
+        say("set_player_team", ClientboundSetPlayerTeamPacket.createPlayerPacket(team, "bob", ClientboundSetPlayerTeamPacket.Action.REMOVE), sidebar);
+        say("set_player_team", ClientboundSetPlayerTeamPacket.createRemovePacket(team), sidebar);
+        say("reset_score", new ClientboundResetScorePacket("bob", "kills"), sidebar);
+        say("reset_score", new ClientboundResetScorePacket("Alice", null), sidebar);
+        say("set_display_objective", new ClientboundSetDisplayObjectivePacket(net.minecraft.world.scores.DisplaySlot.SIDEBAR, coins), sidebar);
+        say("set_score", new ClientboundSetScorePacket("bob", "coins", 5, Optional.empty(), Optional.empty()), sidebar);
+        say("set_objective", new ClientboundSetObjectivePacket(coins, 1), sidebar);
+
+        for (var p : put) Collections.addAll(ABOUT, p.getX(), p.getY(), p.getZ());
+        put.clear();
+        put.add(new BlockPos(3, 70, 5));
+        ABOUT.clear();
+        for (int[] c : new int[][] { { 0, 0 }, { -1, 1 } }) {
+            var at = new BlockPos(c[0] * 16 + 3, 70, c[1] * 16 + 5);
+            put.clear(); put.add(at);
+            Collections.addAll(ABOUT, at.getX(), at.getY(), at.getZ());
+            say("block_update", new ClientboundBlockUpdatePacket(at, Blocks.STONE.defaultBlockState()), cells);
+            Collections.addAll(ABOUT, at.getX(), at.getY(), at.getZ());
+            say("forget_level_chunk", new ClientboundForgetLevelChunkPacket(new net.minecraft.world.level.ChunkPos(c[0], c[1])), () -> List.of(cells.get().get(0).replace(":" + Block.getId(Blocks.VOID_AIR.defaultBlockState()), ":0")));
+        }
+
+        me.setId(99);
+        stage.addEntity(me);
+        Supplier<List<String>> effects = () -> {
+            var all = new ArrayList<String>();
+            for (var e : me.getActiveEffects())
+                all.add(BuiltInRegistries.MOB_EFFECT.getId(e.getEffect().value()) + ":" + e.getAmplifier() + ":" + e.getDuration() + ":" + flag(e.showIcon()) + flag(e.isAmbient()));
+            all.sort(Comparator.comparingInt(s -> Integer.parseInt(s.substring(0, s.indexOf(':')))));
+            return List.of("effects " + String.join(" ", all));
+        };
+        var given = List.of(net.minecraft.world.effect.MobEffects.MOVEMENT_SPEED, net.minecraft.world.effect.MobEffects.NIGHT_VISION, net.minecraft.world.effect.MobEffects.ABSORPTION, net.minecraft.world.effect.MobEffects.DARKNESS, net.minecraft.world.effect.MobEffects.MOVEMENT_SPEED);
+        for (int i = 0; i < given.size(); i++) {
+            var instance = new net.minecraft.world.effect.MobEffectInstance(given.get(i), i == 3 ? -1 : 200 + i * 40, i % 3, i == 1, true, i != 2);
+            say("update_mob_effect", new ClientboundUpdateMobEffectPacket(99, instance, false), effects);
+        }
+        for (var gone : List.of(given.get(1), given.get(0), given.get(3)))
+            say("remove_mob_effect", new ClientboundRemoveMobEffectPacket(99, gone), effects);
+
+        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.CLIENTBOUND));
+        double[][] moves = { { 100.5, 64, -20.25, 90, 10, 0 }, { 1, 2, 3, 15, -5, 31 }, { -8, 0, 8, 0, 0, 5 }, { 0.125, 300, -0.5, -170, 80, 8 }, { 0, -1, 0, 30, 1, 18 } };
+        for (int i = 0; i < moves.length; i++) {
+            double[] m = moves[i];
+            var relative = EnumSet.noneOf(net.minecraft.world.entity.RelativeMovement.class);
+            for (var r : net.minecraft.world.entity.RelativeMovement.values()) if (((int) m[5] >> r.ordinal() & 1) != 0) relative.add(r);
+            say("player_position", new ClientboundPlayerPositionPacket(m[0], m[1], m[2], (float) m[3], (float) m[4], relative, 7 + i), () -> List.of("at " + part(me.getX()) + " " + part(me.getY()) + " " + part(me.getZ()), "yaw " + part(me.getYRot()), "pitch " + part(me.getXRot())));
+        }
+
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
         write(out + "/handles.said.gz", saidBytes);
         System.out.println(cases + " packets");
         Runtime.getRuntime().halt(0);
+    }
+
+    static List<String> sidebar(net.minecraft.world.scores.Scoreboard board) {
+        var shown = board.getDisplayObjective(net.minecraft.world.scores.DisplaySlot.SIDEBAR);
+        if (shown == null) return List.of("title ");
+        var lines = new ArrayList<String>();
+        lines.add("title " + shown.getDisplayName().getString());
+        var format = shown.numberFormatOrDefault(net.minecraft.network.chat.numbers.StyledFormat.SIDEBAR_DEFAULT);
+        board.listPlayerScores(shown).stream().filter(e -> !e.isHidden())
+            .sorted(Comparator.comparing(net.minecraft.world.scores.PlayerScoreEntry::value).reversed().thenComparing(net.minecraft.world.scores.PlayerScoreEntry::owner, String.CASE_INSENSITIVE_ORDER))
+            .limit(15)
+            .forEach(e -> lines.add("row " + net.minecraft.world.scores.PlayerTeam.formatNameForTeam(board.getPlayersTeam(e.owner()), e.ownerName()).getString() + "=" + e.formatValue(format).getString()));
+        return lines;
     }
 
     static Object centre(Object of, String name) throws Exception { var f = of.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(of); }

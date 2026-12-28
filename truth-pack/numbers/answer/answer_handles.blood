@@ -20,6 +20,38 @@ priv fn held_slots(st: ContainerScreenState) -> str {
     said
 }
 
+/// A text without its `§` codes, as `Component.getString` gives it.
+priv fn unstyled(said: str) -> str {
+    let all: [u8] = said
+    let kept: Vec<u8> = []
+    let i = 0u64
+    while i < all.len() {
+        if i + 2u64 < all.len() && all[i] == 0xc2u8 && all[i + 1u64] == 0xa7u8 { i += 3u64; continue }
+        kept.push(all[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(kept.view_of())
+}
+
+priv fn sidebar_words(bar: Sidebar) -> Vec<str> {
+    let said: Vec<str> = ["title ${unstyled(bar.title)}"]
+    for i in 0u64..bar.rows.len() { said.push("row ${unstyled(bar.rows[i].name)}=${unstyled(bar.rows[i].score)}") }
+    said
+}
+
+priv fn effect_words(st: MobEffectsState) -> str {
+    let said = "effects "
+    let first = true
+    for id in 0i32..40i32 {
+        if !st.has(id) { continue }
+        let at = id.to_u64()
+        let bit = 1u64 << at
+        said = "${said}${if first { "" } else { " " }}${id}:${st.amplifier[at]}:${st.duration[at]}:${flag_of(st.icon_mask & bit != 0u64)}${flag_of(st.ambient & bit != 0u64)}"
+        first = false
+    }
+    said
+}
+
 /// The values the client holds that the packet `name` says, as words.
 priv fn held_after(name: str, conn: McClientConn, world: VoxelWorld) -> Vec<str> {
     let c = conn.combat
@@ -44,6 +76,11 @@ priv fn held_after(name: str, conn: McClientConn, world: VoxelWorld) -> Vec<str>
     if name == "set_border_center" || name == "set_border_size" || name == "initialize_border" {
         return ["x ${part_of(c.border_cx)}", "z ${part_of(c.border_cz)}", "size ${part_of(c.border_half_size * 2.0f64)}"]
     }
+    if name == "clear_titles" { return ["title ${c.title}", "subtitle ${c.subtitle}", "in ${c.title_fade_in}", "stay ${c.title_stay}", "out ${c.title_fade_out}"] }
+    if name == "set_chunk_cache_radius" { return ["radius ${conn.view_distance}"] }
+    if name == "set_objective" || name == "set_display_objective" || name == "set_score" || name == "reset_score" || name == "set_player_team" { return sidebar_words(conn.scoreboard.sidebar()) }
+    if name == "update_mob_effect" || name == "remove_mob_effect" { return [effect_words(conn.mob_effects)] }
+    if name == "player_position" { return ["at ${part_of(conn.player_x)} ${part_of(conn.player_y)} ${part_of(conn.player_z)}", "yaw ${part_of(conn.player_yaw.to_f64())}", "pitch ${part_of(conn.player_pitch.to_f64())}"] }
     if name == "boss_event" {
         let b = conn.boss_bar
         if !b.active { return ["name "] }
@@ -100,7 +137,7 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         for _ in 0u8..q.byte() { about.push(q.int()) }
         conn.apply_play_packet(mut world, raw[0u64].to_i32(), body.view_of())
         let lines = if name == "game_event" { held_after_event(raw.view_of(), conn) }
-            else if name == "block_update" || name == "section_blocks_update" {
+            else if name == "block_update" || name == "section_blocks_update" || name == "forget_level_chunk" {
                 let one: Vec<str> = [held_cells(world, about.view_of())]
                 one
             }
