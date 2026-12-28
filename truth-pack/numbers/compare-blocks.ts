@@ -65,7 +65,10 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
             }
             // One face of a run shows the whole sprite, from whichever corner the run starts at.
             quad.uv.push(nu * nv > 1 ? (f(k, 3) !== 0 ? 1 : 0) : f(k, 3), nu * nv > 1 ? (f(k, 4) !== 0 ? 1 : 0) : f(k, 4));
-            quad.shade.push(u(k, 6) >>> 24); quad.sky.push(levelOf((u(k, 7) >> 8) & 255)); quad.blk.push(levelOf((u(k, 7) >> 16) & 255));
+            quad.shade.push(u(k, 6) >>> 24);
+            // Light past level 15, which a block's own glow reaches, is in eighths of a level; on an entity's quad those bits are something else.
+            const m = u(k, 7), past = (m & 96) === 96 ? 0 : m >>> 25;
+            quad.sky.push(levelOf((m >> 8) & 255) + (past & 7) * 2); quad.blk.push(levelOf((m >> 16) & 255) + ((past >> 3) & 7) * 2);
           }
           const inward = [[0, -1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1], [0, 0, 0], [0, 0, 0]][dir]!;
           const b = [0, 1, 2].map((c) => {
