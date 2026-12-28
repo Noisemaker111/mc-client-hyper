@@ -168,27 +168,16 @@ pub fn McClientConn.send_release_use_item(mut conn: McClientConn) -> bool needs 
     conn.send_inventory_action(5)
 }
 
-/// Builds Play C2S `ClientInformation (0x0A)` payload (locale, view_distance, chat_mode, colors, skin_mask, main_hand).
-/// @derived net/minecraft/network/protocol/common/ServerboundClientInformationPacket
-pub fn build_client_information_payload(locale: str, view_distance: u8, skin_mask: u8, right_main_hand: bool) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(locale.len() + 12u64)
-    mc_write_string(mut b, locale)
-    b.push_byte(view_distance)
-    mc_write_varint(mut b, 0) // FULL chat visibility
-    b.push_byte(1u8) // chat colors enabled
-    b.push_byte(skin_mask) // 0x7F = all skin layers
-    mc_write_varint(mut b, if right_main_hand { 1 } else { 0 })
-    b.push_byte(0u8) // disable text filtering
-    b.push_byte(1u8) // allow server listings
-    std.bytes.Bytes.into_vec(move b)
-}
-
-/// Sends Play C2S `ClientInformation (0x0A)` to update live view distance and skin visibility on the server.
+/// Tells the server how the client is set, when that is not what it was last told.
 /// @derived net/minecraft/client/Options.broadcastOptions
-pub fn McClientConn.send_client_information(mut conn: McClientConn, view_distance: u8) -> bool needs { std.sys.Net } {
-    if conn.phase != ClientPhase.Play { return false }
-    let p = build_client_information_payload("en_us", view_distance, 0x7fu8, true)
-    queue_packet(mut conn.tx, C2S_CLIENT_INFORMATION_PLAY, p.view_of(), conn.threshold, mut conn.packets_out)
+pub fn McClientConn.send_client_information(mut conn: McClientConn, said: ClientSettings) -> bool needs { std.sys.Net } {
+    let id = if conn.phase == ClientPhase.Play { C2S_CLIENT_INFORMATION_PLAY } else if conn.phase == ClientPhase.Config { 0x00 } else { return false }
+    let body = client_information_body(said)
+    let told: [u8] = conn.told_settings.view_of()
+    let now: [u8] = body.view_of()
+    if told == now { return true }
+    queue_packet(mut conn.tx, id, now, conn.threshold, mut conn.packets_out)
+    conn.told_settings = move body
     conn.flush()
 }
 
