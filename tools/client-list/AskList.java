@@ -144,6 +144,8 @@ public class AskList {
         "handles play/disconnect",
         "handles configuration/disconnect",
         "handles play/level_chunk_with_light",
+        "handles play/block_entity_data",
+        "handles play/set_player_team",
         "handles play/chunk_batch_start",
         "handles play/chunk_batch_finished",
         "handles play/player_combat_enter",
