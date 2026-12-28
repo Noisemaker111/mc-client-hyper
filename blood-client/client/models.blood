@@ -4968,36 +4968,41 @@ priv fn parse_jar_display_transform(
     out
 }
 
-/// Default vertex colour of a tinted `layer0`: undyed leather, and a potion with no contents.
-/// @derived net/minecraft/client/color/item/ItemColors.createDefault
-priv fn item_layer0_tint(name: str) -> (u32, u32, u32) {
-    if name.starts_with("leather_") { return (160u32, 101u32, 64u32) }
-    if name == "splash_potion" || name == "lingering_potion" || name == "tipped_arrow" { return (56u32, 93u32, 198u32) }
-    (255u32, 255u32, 255u32)
+/// A tint from 0xRRGGBB to the byte order of a vertex colour.
+priv fn vertex_tint(rgb: u32) -> u32 {
+    ((rgb >> 16u32) & 255u32) | (rgb & 0xff00u32) | ((rgb & 255u32) << 16u32)
 }
 
-priv fn keep_tile_layers(mut reg: BakedRegistry, tile: u32, layers: [u32], tint: (u32, u32, u32)) {
+priv fn layer_tint(tints: (u32, u32), layer: u64) -> u32 {
+    if layer == 0u64 { tints.0 } else if layer == 1u64 { tints.1 } else { 0xffffffu32 }
+}
+
+priv fn keep_tile_layers(mut reg: BakedRegistry, tile: u32, layers: [u32], tints: (u32, u32)) {
     if tile == TILE_MISSING { return }
     let kept: Vec<(u32, u32)> = []
-    for i in 0u64..layers.len() { kept.push((layers[i], if i == 0u64 { tint.0 | (tint.1 << 8u32) | (tint.2 << 16u32) } else { 0x00ff_ffffu32 })) }
+    for i in 0u64..layers.len() {
+        let tint = layer_tint(tints, i)
+        if tint != LAYER_HIDDEN { kept.push((layers[i], vertex_tint(tint))) }
+    }
     reg.tile_layers.insert(tile, kept)
 }
 
 /// Stacks a generated item's `layer0`, `layer1`, ... textures into one new atlas tile.
 /// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.generateBlockModel
-priv fn stack_item_layers(mut packer: DynamicAtlasPacker, layers: [u32], tint: (u32, u32, u32)) -> u32 {
+priv fn stack_item_layers(mut packer: DynamicAtlasPacker, layers: [u32], tints: (u32, u32)) -> u32 {
     if packer.next_tile >= ATLAS_MAX_TILES { return TILE_MISSING }
     let tile = packer.next_tile
     packer.next_tile += 1u32
-    let (tr, tg, tb) = tint
     let row = ATLAS_WIDTH.to_u64() * 4u64
     for py in 0u32..ATLAS_TILE_PX {
         for px in 0u32..ATLAS_TILE_PX {
             let dst = ((tile / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + py).to_u64() * row + (((tile % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + px) * 4u32).to_u64()
             for li in 0u64..layers.len() {
+                let tint = layer_tint(tints, li)
+                if tint == LAYER_HIDDEN { continue }
                 let src = ((layers[li] / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + py).to_u64() * row + (((layers[li] % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + px) * 4u32).to_u64()
                 if packer.pixels[src + 3u64] < 128u8 { continue }
-                let (mr, mg, mb) = if li == 0u64 { (tr, tg, tb) } else { (255u32, 255u32, 255u32) }
+                let (mr, mg, mb) = ((tint >> 16u32) & 255u32, (tint >> 8u32) & 255u32, tint & 255u32)
                 packer.pixels[dst] = ((packer.pixels[src].to_u32() * mr) / 255u32).to_u8()
                 packer.pixels[dst + 1u64] = ((packer.pixels[src + 1u64].to_u32() * mg) / 255u32).to_u8()
                 packer.pixels[dst + 2u64] = ((packer.pixels[src + 2u64].to_u32() * mb) / 255u32).to_u8()
@@ -5096,15 +5101,14 @@ pub fn bake_item_visuals(
                 let (tile, _cut, _trans) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex)
                 if tile != TILE_MISSING { layers.push(tile) }
             }
-            let tint = item_layer0_tint(name)
-            let (tr, tg, tb) = tint
+            let tints = item_layer_tints(name)
             let flat = if layers.len() == 0u64 {
                 0u32
-            } else if layers.len() == 1u64 && tr + tg + tb == 765u32 {
+            } else if layers.len() == 1u64 && tints.0 == 0xffffffu32 {
                 layers[0u64]
             } else {
-                let tile = stack_item_layers(mut packer, layers.view_of(), tint)
-                keep_tile_layers(mut reg, tile, layers.view_of(), tint)
+                let tile = stack_item_layers(mut packer, layers.view_of(), tints)
+                keep_tile_layers(mut reg, tile, layers.view_of(), tints)
                 tile
             }
             reg.item_tiles.push(flat)
@@ -5162,9 +5166,8 @@ pub fn bake_item_visuals(
                 continue
             }
             let layers: Vec<u32> = [overlay, glass]
-            let tint = (c >> 16u32, (c >> 8u32) & 255u32, c & 255u32)
-            let tile = stack_item_layers(mut packer, layers.view_of(), tint)
-            keep_tile_layers(mut reg, tile, layers.view_of(), tint)
+            let tile = stack_item_layers(mut packer, layers.view_of(), (c, 0xffffffu32))
+            keep_tile_layers(mut reg, tile, layers.view_of(), (c, 0xffffffu32))
             reg.brew_tiles.push(tile)
         }
     }
