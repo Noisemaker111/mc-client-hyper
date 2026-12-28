@@ -192,6 +192,32 @@ pub fn project_player_nameplates(world: VoxelWorld, cam: Camera, sw: f32, sh: f3
 /// A GUI pixel in window pixels.
 priv fn gui_px(v: i32, scale: f32) -> f32 { v.to_f32() * scale }
 
+/// `Entity.getTicksRequiredToFreeze`.
+pub const TICKS_TO_FREEZE: i32 = 140
+
+/// `Gui$HeartType`, as `HudState.heart_style`.
+pub const HEART_NORMAL: u8 = 0u8
+pub const HEART_POISONED: u8 = 1u8
+pub const HEART_WITHERED: u8 = 2u8
+pub const HEART_FROZEN: u8 = 3u8
+pub const HEART_ABSORBING: u8 = 4u8
+
+/// Where the full and half heart of `style` lie in the atlas.
+/// @derived net/minecraft/client/gui/Gui$HeartType.getSprite
+priv fn heart_sprites(style: u8, hardcore: bool) -> ((u32, u32), (u32, u32)) {
+    if !hardcore && style != HEART_FROZEN {
+        if style == HEART_POISONED { return ((SPRITE_HEART_POISON_FULL_X, SPRITE_HEART_POISON_FULL_Y), (SPRITE_HEART_POISON_HALF_X, SPRITE_HEART_POISON_HALF_Y)) }
+        if style == HEART_WITHERED { return ((SPRITE_HEART_WITHER_FULL_X, SPRITE_HEART_WITHER_FULL_Y), (SPRITE_HEART_WITHER_HALF_X, SPRITE_HEART_WITHER_HALF_Y)) }
+        if style == HEART_ABSORBING { return ((SPRITE_HEART_ABSORB_FULL_X, SPRITE_HEART_ABSORB_FULL_Y), (SPRITE_HEART_ABSORB_HALF_X, SPRITE_HEART_ABSORB_HALF_Y)) }
+        return ((SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y), (SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y))
+    }
+    // The place of the pair's full heart among the others.
+    let slot: u32 = if style == HEART_FROZEN { if hardcore { 11u32 } else { 9u32 } }
+        else if style == HEART_POISONED { 3u32 } else if style == HEART_WITHERED { 5u32 } else if style == HEART_ABSORBING { 7u32 } else { 1u32 }
+    let x = SPRITE_HEART_MORE_X + slot * 12u32
+    ((x, SPRITE_HEART_MORE_Y), (x + 12u32, SPRITE_HEART_MORE_Y))
+}
+
 /// Snapshot of live game state displayed on the 2D HUD overlay.
 pub struct HudState {
     pub width: u32
@@ -238,6 +264,10 @@ pub struct HudState {
     pub boss_bar: BossBarState = BossBarState.none()
     pub sidebar: Sidebar = Sidebar {}
     pub heart_style: u8 = 0u8
+    /// A hardcore world's hearts have eyes.
+    pub hardcore: bool = false
+    /// How long the player has been freezing; frozen through at `TICKS_TO_FREEZE`.
+    pub ticks_frozen: i32 = 0
     /// Who the player list shows, and the server's lines above and below it.
     pub players: Vec<TabEntry> = []
     pub tab_header: str = ""
@@ -738,7 +768,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let slot_cy = bar_y + 11.0f32 * gui_scale
         let live_item = state.container.hotbar_item(si)
         if !live_item.is_empty() {
-            push_slot_item_with_count(
+            push_slot_stack(
                 mut vertices, mut indices, sw, sh, gui_scale,
                 slot_cx, slot_cy, live_item, reg,
             )
@@ -755,7 +785,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             SPRITE_HOTBAR_OFFHAND_X, SPRITE_HOTBAR_OFFHAND_Y, SPRITE_HOTBAR_OFFHAND_W, SPRITE_HOTBAR_OFFHAND_H,
             1.0f32,
         )
-        push_slot_item_with_count(
+        push_slot_stack(
             mut vertices, mut indices, sw, sh, gui_scale,
             bar_x - 18.0f32 * gui_scale, bar_y + 11.0f32 * gui_scale, state.container.player_slots[45u64], reg,
         )
@@ -798,13 +828,11 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         // @derived net/minecraft/client/gui/Gui.renderHearts & Gui$HeartType.forPlayer
         let hp_raw = (state.health + 0.5f32).to_i64().to_i32()
         let hp = if hp_raw < 0 { 0 } else { hp_raw }
-        let (hf_x, hf_y, hh_x, hh_y) = if state.heart_style == 2u8 {
-            (SPRITE_HEART_WITHER_FULL_X, SPRITE_HEART_WITHER_FULL_Y, SPRITE_HEART_WITHER_HALF_X, SPRITE_HEART_WITHER_HALF_Y)
-        } else if state.heart_style == 1u8 {
-            (SPRITE_HEART_POISON_FULL_X, SPRITE_HEART_POISON_FULL_Y, SPRITE_HEART_POISON_HALF_X, SPRITE_HEART_POISON_HALF_Y)
-        } else {
-            (SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y, SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y)
-        }
+        // `Gui$HeartType.getSprite`: the full and half heart of this player's kind, and of the golden ones,
+        // which a withered player draws withered.
+        let (full, half) = heart_sprites(state.heart_style, state.hardcore)
+        let (gold_full, gold_half) = heart_sprites(if state.heart_style == HEART_WITHERED { HEART_WITHERED } else { HEART_ABSORBING }, state.hardcore)
+        let (bg_hx, bg_hy) = if state.hardcore { (SPRITE_HEART_MORE_X, SPRITE_HEART_MORE_Y) } else { (SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y) }
         let status_y = sh - 39.0f32 * gui_scale
         // `renderHearts`: a container for every two points of `max_health`, golden ones after them, ten to a row
         // going up, drawn from the last to the first. At four half hearts or fewer each hops a pixel or not.
@@ -825,18 +853,16 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             let hx = bar_x + (i % 10 * 8).to_f32() * gui_scale
             let hy = status_y - (i / 10 * row_h).to_f32() * gui_scale
             if hp + gold <= 4 { hy += rand.below(2u64).to_f32() * gui_scale }
-            push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, bg_hx, bg_hy, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
             if i >= containers {
                 let j = (i - containers) * 2
-                let (ax, ay, bx, by) = if state.heart_style == 2u8 { (hf_x, hf_y, hh_x, hh_y) }
-                    else { (SPRITE_HEART_ABSORB_FULL_X, SPRITE_HEART_ABSORB_FULL_Y, SPRITE_HEART_ABSORB_HALF_X, SPRITE_HEART_ABSORB_HALF_Y) }
                 if j < gold {
-                    push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, if j + 1 == gold { bx } else { ax }, if j + 1 == gold { by } else { ay }, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+                    push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, if j + 1 == gold { gold_half.0 } else { gold_full.0 }, if j + 1 == gold { gold_half.1 } else { gold_full.1 }, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
                 }
             }
             if i * 2 < hp && i < containers {
-                let half = i * 2 + 1 == hp
-                push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, if half { hh_x } else { hf_x }, if half { hh_y } else { hf_y }, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+                let (ax, ay) = if i * 2 + 1 == hp { half } else { full }
+                push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, ax, ay, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
             }
         }
 
@@ -1151,7 +1177,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     if state.container.is_open() && state.container.title != "__lectern__" {
         append_container_overlay_mesh(mut vertices, mut indices, sw, sh, gui_scale, state.container, state.xp_level, state.is_creative, reg)
         if !state.container.carried.is_empty() && state.cursor_x >= 0.0f32 && state.cursor_y >= 0.0f32 {
-            push_slot_item_with_count(
+            push_slot_stack(
                 mut vertices, mut indices, sw, sh, gui_scale,
                 state.cursor_x, state.cursor_y,
                 state.container.carried,
