@@ -232,10 +232,12 @@ def module_dir(path):
 def shipped_files():
     """The shipped Rust files, relative to the root, minus test modules."""
     layers = json.loads((ROOT / "tools" / "layers.json").read_text())["crates"]
-    roots = [ROOT / "launcher" / "src"]
-    for crate in sorted((ROOT / "crates").iterdir()):
-        if (crate / "src").is_dir() and layers.get(crate.name) != "tool":
-            roots.append(crate / "src")
+    roots = [ROOT / "launcher" / "src"] if (ROOT / "launcher" / "src").is_dir() else []
+    crates_dir = ROOT / "crates"
+    if crates_dir.is_dir():
+        for crate in sorted(crates_dir.iterdir()):
+            if (crate / "src").is_dir() and layers.get(crate.name) != "tool":
+                roots.append(crate / "src")
     files = []
     for root in roots:
         for dirpath, dirnames, filenames in os.walk(root):

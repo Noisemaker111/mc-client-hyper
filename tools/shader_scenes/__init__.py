@@ -1,1 +1,0 @@
-"""A fixed-scene screenshot suite for shader-pack work: see README.md."""

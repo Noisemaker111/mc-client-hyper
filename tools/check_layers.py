@@ -300,7 +300,12 @@ def workspace_packages(config):
     # Every crate in every checked workspace, not just each manifest's own members: layers.json's `crates` is the
     # authoritative inventory of local crates, so a patch pointing across workspaces is still a candidate.
     known = set(config["crates"])
-    return [package for manifest in config["workspaces"] for package in metadata(ROOT / manifest, known)]
+    return [
+        package
+        for manifest in config["workspaces"]
+        if (ROOT / manifest).is_file()
+        for package in metadata(ROOT / manifest, known)
+    ]
 
 
 def main(argv=None):
