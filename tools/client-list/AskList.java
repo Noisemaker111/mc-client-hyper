@@ -491,6 +491,32 @@ public class AskList {
             { "addParticle", "^controls\\.LevelRenderer\\.addParticle," }, { "addParticleInternal", "^controls\\.LevelRenderer\\.addParticleInternal," },
             { "calculateParticleLevel", "^controls\\.LevelRenderer\\.calculateParticleLevel," }, { "doEntityOutline", "^controls\\.LevelRenderer\\.doEntityOutline," },
             { "tick", "^controls\\.LevelRenderer\\.tick," },
+            { "addFrustumQuad", "^controls\\.LevelRenderer\\.addFrustumQuad," }, { "addFrustumVertex", "^controls\\.LevelRenderer\\.addFrustumVertex," },
+            { "addRecentlyCompiledSection", "^controls\\.LevelRenderer\\.addRecentlyCompiledSection," }, { "allChanged", "^controls\\.LevelRenderer\\.allChanged," },
+            { "applyFrustum", "^controls\\.LevelRenderer\\.applyFrustum," }, { "blockChanged", "^controls\\.LevelRenderer\\.blockChanged," },
+            { "buildSkyDisc", "^controls\\.LevelRenderer\\.buildSkyDisc," }, { "captureFrustum", "^controls\\.LevelRenderer\\.captureFrustum," },
+            { "checkPoseStack", "^controls\\.LevelRenderer\\.checkPoseStack," }, { "clear", "^controls\\.LevelRenderer\\.clear," },
+            { "close", "^controls\\.LevelRenderer\\.close," }, { "compileSections", "^controls\\.LevelRenderer\\.compileSections," },
+            { "countRenderedSections", "^controls\\.LevelRenderer\\.countRenderedSections," }, { "deinitTransparency", "^controls\\.LevelRenderer\\.deinitTransparency," },
+            { "entityTarget", "^controls\\.LevelRenderer\\.entityTarget," }, { "getCloudsTarget", "^controls\\.LevelRenderer\\.getCloudsTarget," },
+            { "getEntityStatistics", "^controls\\.LevelRenderer\\.getEntityStatistics," }, { "getItemEntityTarget", "^controls\\.LevelRenderer\\.getItemEntityTarget," },
+            { "getLastViewDistance", "^controls\\.LevelRenderer\\.getLastViewDistance," }, { "getParticlesTarget", "^controls\\.LevelRenderer\\.getParticlesTarget," },
+            { "getSectionRenderDispatcher", "^controls\\.LevelRenderer\\.getSectionRenderDispatcher," }, { "getSectionStatistics", "^controls\\.LevelRenderer\\.getSectionStatistics," },
+            { "getTotalSections", "^controls\\.LevelRenderer\\.getTotalSections," }, { "getTranslucentTarget", "^controls\\.LevelRenderer\\.getTranslucentTarget," },
+            { "getWeatherTarget", "^controls\\.LevelRenderer\\.getWeatherTarget," }, { "graphicsChanged", "^controls\\.LevelRenderer\\.graphicsChanged," },
+            { "hasRenderedAllSections", "^controls\\.LevelRenderer\\.hasRenderedAllSections," }, { "initOutline", "^controls\\.LevelRenderer\\.initOutline," },
+            { "initTransparency", "^controls\\.LevelRenderer\\.initTransparency," }, { "isSectionCompiled", "^controls\\.LevelRenderer\\.isSectionCompiled," },
+            { "killFrustum", "^controls\\.LevelRenderer\\.killFrustum," }, { "mixColor", "^controls\\.LevelRenderer\\.mixColor," },
+            { "needsUpdate", "^controls\\.LevelRenderer\\.needsUpdate," }, { "offsetFrustum", "^controls\\.LevelRenderer\\.offsetFrustum," },
+            { "onChunkLoaded", "^controls\\.LevelRenderer\\.onChunkLoaded," }, { "onResourceManagerReload", "^controls\\.LevelRenderer\\.onResourceManagerReload," },
+            { "prepareCullFrustum", "^controls\\.LevelRenderer\\.prepareCullFrustum," }, { "renderDebug", "^controls\\.LevelRenderer\\.renderDebug," },
+            { "renderFace", "^controls\\.LevelRenderer\\.renderFace," }, { "renderLevel", "^controls\\.LevelRenderer\\.renderLevel," },
+            { "renderSectionLayer", "^controls\\.LevelRenderer\\.renderSectionLayer," }, { "renderVoxelShape", "^controls\\.LevelRenderer\\.renderVoxelShape," },
+            { "resize", "^controls\\.LevelRenderer\\.resize," }, { "setBlockDirty", "^controls\\.LevelRenderer\\.setBlockDirty," },
+            { "setBlocksDirty", "^controls\\.LevelRenderer\\.setBlocksDirty," }, { "setLevel", "^controls\\.LevelRenderer\\.setLevel," },
+            { "setSectionDirty", "^controls\\.LevelRenderer\\.setSectionDirty," }, { "setSectionDirtyWithNeighbors", "^controls\\.LevelRenderer\\.setSectionDirtyWithNeighbors," },
+            { "setupRender", "^controls\\.LevelRenderer\\.setupRender," }, { "shiftHue", "^controls\\.LevelRenderer\\.shiftHue," },
+            { "shouldShowEntityOutlines", "^controls\\.LevelRenderer\\.shouldShowEntityOutlines," }, { "updateGlobalBlockEntities", "^controls\\.LevelRenderer\\.updateGlobalBlockEntities," },
             { "renderSky", "^sky\\..*/(sky|sun|moon|sunrise|stars|where the stars are|below the horizon)$" }, { "createStars", "^sky\\..*/where the stars are$" }, { "drawStars", "^sky\\..*/where the stars are$" }, { "createLightSky", "^sky\\..*/sky$" }, { "createDarkSky", "^sky\\..*/below the horizon$" }, { "renderEndSky", "^sky\\..*the_end.*/sky$" },
             { "renderHitOutline", "^overlays\\..*/outline$" }, { "renderShape", "^overlays\\..*/outline$" }, { "renderWorldBorder", "^overlays\\.the border, " }, { "levelEvent", "^level-events\\." }, { "shootParticles", "^level-events\\.level event (2000|2010) " },
             { "globalLevelEvent", "^block-sounds\\.level event (1023|1028|1038)/" } };
@@ -589,19 +615,15 @@ public class AskList {
         }
         pack("sounds.json");
         pack("sounds");
-        var sent = new HashSet<Object>(); for (var r : RegistryDataLoader.SYNCHRONIZED_REGISTRIES) sent.add(r.key());
-        for (var r : RegistryDataLoader.WORLDGEN_REGISTRIES) {
+        // Only client-synchronized data pack kinds (RegistryDataLoader.SYNCHRONIZED_REGISTRIES plus tags, recipe, advancement);
+        // server-only worldgen, dimension, loot_table, function, and structure packs are never sent to a vanilla 1.21.1 client.
+        for (var r : RegistryDataLoader.SYNCHRONIZED_REGISTRIES) {
             String kind = r.key().location().getPath();
-            if (sent.contains(r.key())) add("data pack kind", kind, "net/minecraft/resources/RegistryDataLoader", "^registries\\." + quote(kind) + "/");
-            else add("data pack kind", kind, "net/minecraft/resources/RegistryDataLoader");
+            add("data pack kind", kind, "net/minecraft/resources/RegistryDataLoader", "^registries\\." + quote(kind) + "/");
         }
-        for (var r : RegistryDataLoader.DIMENSION_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
         add("data pack kind", "tags", "net/minecraft/tags/TagLoader", "^handles\\.handles (play|configuration)/update_tags, ");
         add("data pack kind", "recipe", "net/minecraft/world/item/crafting/RecipeManager", "^handles\\.handles play/update_recipes, ");
-        add("data pack kind", "loot_table", "net/minecraft/server/ReloadableServerRegistries");
         add("data pack kind", "advancement", "net/minecraft/server/ServerAdvancementManager", "^handles\\.handles play/update_advancements, ");
-        add("data pack kind", "function", "net/minecraft/server/ServerFunctionLibrary");
-        add("data pack kind", "structure", "net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager");
     }
 
     static void pack(String kind) { add("resource pack kind", kind, "assets/minecraft", "^packs\\." + quote(kind) + "/"); }
