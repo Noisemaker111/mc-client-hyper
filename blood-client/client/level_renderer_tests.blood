@@ -1,0 +1,86 @@
+namespace voxel_client
+
+test "level_renderer_color_and_geometry" {
+    let c0 = level_renderer_mix_color(0.0f32)
+    assert(c0.0 == 1.0 && c0.1 == 0.0 && c0.2 == 0.0)
+    let c_mid = level_renderer_mix_color(0.5f32)
+    assert(c_mid.2 > 0.9999)
+    let shifted = level_renderer_shift_hue(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert(shifted.0 == 1.0 && shifted.1 == 0.0 && shifted.2 == 0.0)
+
+    let disc: Vec<f32> = []
+    level_renderer_build_sky_disc(16.0f32, mut disc)
+    assert(disc.len() == 30u64)
+    assert(disc[0u64] == 0.0f32 && disc[1u64] == 16.0f32 && disc[2u64] == 0.0f32)
+
+    let face: Vec<ColoredVertex> = []
+    level_renderer_render_face(1u8, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.25f32, 1.0f32, mut face)
+    assert(face.len() == 4u64)
+    assert(face[0u64].y == 1.0f32)
+
+    let boxes: [ShapeAabb; 2] = [
+        ShapeAabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 0.5, max_z: 1.0 },
+        ShapeAabb { min_x: 0.0, min_y: 0.5, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 },
+    ]
+    let edges: Vec<ColoredLineEdge> = []
+    level_renderer_render_voxel_shape(boxes, 0.0, 0.0, 0.0, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, mut edges)
+    assert(edges.len() == 24u64)
+}
+
+test "level_renderer_targets_sections_and_frustum" {
+    let lr = LevelRendererState.new(854u32, 480u32)
+    lr.on_resource_manager_reload()
+    assert(lr.should_show_entity_outlines())
+    assert(lr.entity_target().is_some())
+    assert(lr.get_translucent_target().is_none())
+
+    lr.fabulous_graphics = true
+    lr.graphics_changed()
+    assert(lr.get_translucent_target().is_some())
+    assert(lr.get_item_entity_target().is_some())
+    assert(lr.get_particles_target().is_some())
+    assert(lr.get_weather_target().is_some())
+    assert(lr.get_clouds_target().is_some())
+
+    lr.resize(1280u32, 720u32)
+    let .Some(tr) = lr.get_translucent_target() else { assert(false); return }
+    assert(tr.width == 1280u32 && tr.height == 720u32)
+
+    lr.set_level(true, 1, 0, 2)
+    assert(lr.get_total_sections() == 18.0)
+    assert(lr.get_last_view_distance() == 1.0)
+    assert(!lr.has_rendered_all_sections())
+
+    let solid = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+    assert(solid > 0u32)
+    assert(lr.is_section_compiled(0, 0, 0))
+    assert(lr.count_rendered_sections() > 0)
+    assert(lr.get_section_statistics().starts_with("C: "))
+    assert(lr.get_entity_statistics().starts_with("E: 0/0, B: 0, SD: 10"))
+
+    lr.block_changed(0, 0, 0, 8)
+    assert(!lr.has_rendered_all_sections())
+    lr.set_section_dirty_with_neighbors(0, 0, 0)
+    lr.set_blocks_dirty(0, 0, 0, 16, 16, 16)
+    lr.on_chunk_loaded(0, 0)
+    lr.add_recently_compiled_section(0u64)
+
+    lr.request_capture_frustum()
+    lr.prepare_cull_frustum(10.0, 64.0, -5.0, 0.0f32, 0.0f32, -1.0f32)
+    let quads: Vec<ColoredVertex> = []
+    let lines: Vec<ColoredVertex> = []
+    lr.render_debug(mut quads, mut lines)
+    assert(quads.len() == 24u64 && lines.len() == 24u64)
+    lr.kill_frustum()
+    assert(!lr.has_captured_frustum)
+
+    assert(LevelRendererState.check_pose_stack(1u32))
+    assert(!LevelRendererState.check_pose_stack(2u32))
+
+    lr.update_global_block_entities([], [42i64])
+    assert(lr.global_block_entities.len() == 1u64)
+    lr.clear()
+    assert(lr.global_block_entities.len() == 0u64)
+    lr.close()
+    assert(!lr.should_show_entity_outlines())
+}
