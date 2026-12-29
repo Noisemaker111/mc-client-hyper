@@ -1,10 +1,10 @@
-# Hyper MC client: 114969 of 115131 recorded features match
+# Hyper MC client: 114970 of 115131 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`5fad8f08b`](https://github.com/Noisemaker111/mc-client-hyper/commit/5fad8f08b40cd2edf68ae85e540222d765f0aa44), 2026-12-29 04:56 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`1ec78e4c7`](https://github.com/Noisemaker111/mc-client-hyper/commit/1ec78e4c75db972da9ec357deff41f30ecc54c07), 2026-12-29 05:13 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
-| framebuffer_color | 179 of 181 |
+| framebuffer_color | 180 of 181 |
 | multiplayer_wire_actions | 15 of 15 |
 | block-entities | 5670 of 5670 |
 | block-sounds | 17161 of 17161 |
@@ -39,7 +39,3 @@ Written by the merge queue from the locked scorer's own output at [`5fad8f08b`](
 | ui | 6720 of 6876 |
 | uses | 12106 of 12106 |
 | weather | 876 of 876 |
-
-Trunk is missing, and still expected to have:
-
-- framebuffer_color.spyglass_scope_overlay.fine_1x1_cell_min, since #671
