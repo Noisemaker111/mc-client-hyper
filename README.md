@@ -1,6 +1,6 @@
-# Hyper MC client: 114894 of 115076 recorded features match
+# Hyper MC client: 114911 of 115076 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`d070e1bb0`](https://github.com/Noisemaker111/mc-client-hyper/commit/d070e1bb01766b6ebfcf5bb97c41c120f3b3229a), 2026-12-29 00:28 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`de548baf3`](https://github.com/Noisemaker111/mc-client-hyper/commit/de548baf3f629fdbeec89f246416e5f58a5fd41d), 2026-12-29 00:55 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -36,6 +36,6 @@ Written by the merge queue from the locked scorer's own output at [`d070e1bb0`](
 | soundevents | 8011 of 8011 |
 | sounds | 461 of 461 |
 | textures | 1950 of 1950 |
-| ui | 6694 of 6871 |
+| ui | 6711 of 6871 |
 | uses | 12106 of 12106 |
 | weather | 876 of 876 |
