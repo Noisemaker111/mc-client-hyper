@@ -595,11 +595,13 @@ final class EveryScreen {
     }
     static void steeds() {
         for (double most : new double[] { 15, 20, 30, 53 }) for (float part : new float[] { 1, 0.5f, 0.05f }) keep(hud("on a horse with " + part + " of " + most, steed(net.minecraft.world.entity.EntityType.HORSE, most, (float) (most * part))));
+        keep(hud("on a saddled horse", steed(net.minecraft.world.entity.EntityType.HORSE, 20, 20)).tell(data(STEED, net.minecraft.world.entity.animal.horse.AbstractHorse.class, "DATA_ID_FLAGS", (byte) 4)));
         for (var t : List.of(net.minecraft.world.entity.EntityType.PIG, net.minecraft.world.entity.EntityType.CAMEL, net.minecraft.world.entity.EntityType.STRIDER)) keep(hud("on a " + BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath(), steed(t, 10, 7)));
         keep(hud("in a boat", new ClientboundAddEntityPacket(STEED, new UUID(3, 0), Stage.X, Stage.Y, Stage.Z, 0, 0, net.minecraft.world.entity.EntityType.BOAT, 0, net.minecraft.world.phys.Vec3.ZERO, 0), steed(net.minecraft.world.entity.EntityType.PIG, 1, 1)[3]));
     }
     static void worn() {
         keep(hud("through a pumpkin", slot(39, stack("carved_pumpkin", 1))));
+        keep(hud("through a spyglass", slot(0, stack("spyglass", 1)), data(ME, LivingEntity.class, "DATA_LIVING_ENTITY_FLAGS", (byte) 1)));
         for (int cold : new int[] { 20, 70, 140 }) keep(hud("freezing for " + cold, data(ME, net.minecraft.world.entity.Entity.class, "DATA_TICKS_FROZEN", cold)));
     }
 

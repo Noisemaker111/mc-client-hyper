@@ -2,13 +2,25 @@
 # Asks vanilla 1.21.1's own code everything the scorer compares, and records its answers. Recorder only; needs no game.
 #   bash truth-pack/numbers/ask.sh            # every family
 #   bash truth-pack/numbers/ask.sh Blocks     # one: the name of its Ask*.java
+#   bash truth-pack/numbers/ask.sh --force Blocks # ignore stock hash cache
 set -euo pipefail
+force=false
+if [ "${1:-}" = "--force" ]; then force=true; shift; fi
 here=$(cd "$(dirname "$0")" && pwd)
 bash "$here/setup.sh"
 game=${MC_GAME:-$HOME/.mmt/game/1.21.1}
 [ -x "$game/jdk/bin/javac" ] && PATH="$game/jdk/bin:$PATH"
-classes=$(mktemp -d /var/tmp/ask.XXXXXX); trap 'rm -rf "$classes"' EXIT
-# There is no screen: the few calls to one that stand in the middle of what is asked do nothing, and what would be drawn is kept.
+cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/truth-pack-build
+mkdir -p "$cache_root/ask-classes" "$cache_root/ask-stock"
+
+jar_sig=$(stat -c '%s:%Y' "$game/client-named.jar" 2>/dev/null || stat -f '%z:%m' "$game/client-named.jar")
+javac_ver=$(javac -version 2>&1 | head -1)
+compile_hash=$({ printf '%s\n%s\n' "$javac_ver" "$jar_sig"; sha256sum "$here/ask.sh" "$here"/ask/*.java; } | sha256sum | cut -c1-20)
+classes_cache="$cache_root/ask-classes/$compile_hash"
+if [ ! -f "$classes_cache/.compiled" ]; then
+  classes="$classes_cache.$$"
+  trap 'rm -rf "$classes"' EXIT
+  # There is no screen: the few calls to one that stand in the middle of what is asked do nothing, and what would be drawn is kept.
 mkdir -p "$classes/src"
 cat > "$classes/src/GL11.java" <<'JAVA'
 package org.lwjgl.opengl;
@@ -110,7 +122,14 @@ public class BufferUploader {
 }
 JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
-javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
+  javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
+  touch "$classes/.compiled"
+  mv "$classes" "$classes_cache" 2>/dev/null || rm -rf "$classes"
+  trap - EXIT
+  # Keep only the 4 most recent compiled class sets.
+  ls -dt "$cache_root/ask-classes"/* 2>/dev/null | tail -n +5 | xargs -r rm -rf
+fi
+classes="$classes_cache"
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
 # Each Ask file has one entry point. Some also define helpers in the same source.
 declare -A by=()
@@ -122,9 +141,33 @@ for source in "$here"/ask/Ask*.java; do
   by[${ask%.java}]=$main
 done
 if [ "$#" = 0 ]; then set -- "${!by[@]}"; fi
+shared_helpers=()
+for f in "$here"/ask/*.java; do
+  case "${f##*/}" in Ask*.java) ;; *) shared_helpers+=("$f") ;; esac
+done
 for ask in "$@"; do
   main=${by[$ask]:?unknown question family}
+  stock_inputs=("$here/ask.sh" "$here/ask/Ask$ask.java" "${shared_helpers[@]}")
+  [ -f "$here/ask/Ask$ask.sh" ] && stock_inputs+=("$here/ask/Ask$ask.sh")
+  stock_hash=$({ printf '%s\n%s\n' "$javac_ver" "$jar_sig"; sha256sum "${stock_inputs[@]}"; } | sha256sum | cut -c1-20)
+  stamp_dir="$cache_root/ask-stock/${ask}-${stock_hash}"
+  if [ "$force" = "false" ] && [ -f "$stamp_dir/.ok" ]; then
+    cp -f "$stamp_dir"/*.gz "$out/" 2>/dev/null || true
+    echo "$ask: cached ($stock_hash)"
+    continue
+  fi
   if [ -f "$here/ask/Ask$ask.sh" ]; then source "$here/ask/Ask$ask.sh"; fi
+  run_dir=$(mktemp -d /var/tmp/ask-run.XXXXXX)
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
-  (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$out" "$game" "$classes" 2>&1) | grep -v '^WARNING\|^$'
+  (cd "$run_dir" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$run_dir" "$game" "$classes" 2>&1) | grep -v '^WARNING\|^$'
+  if compgen -G "$run_dir/*.gz" >/dev/null; then
+    cp -f "$run_dir"/*.gz "$out/"
+    part_stamp="$stamp_dir.$$"
+    mkdir -p "$part_stamp"
+    cp -f "$run_dir"/*.gz "$part_stamp/"
+    touch "$part_stamp/.ok"
+    mv "$part_stamp" "$stamp_dir" 2>/dev/null || rm -rf "$part_stamp"
+    ls -dt "$cache_root/ask-stock/${ask}-"* 2>/dev/null | tail -n +3 | xargs -r rm -rf
+  fi
+  rm -rf "$run_dir"
 done

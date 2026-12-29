@@ -36,7 +36,7 @@ import { spawn, spawnSync } from "node:child_process";
 
 import { addAnswerer, answererHash, NUMBER_FAMILIES, numbersHash, scoreAllNumbers } from "./numbers";
 import type { Report } from "./numbers/report";
-import { familiesTouched } from "./touched";
+import { familiesTouched, familySourceHashes } from "./touched";
 
 interface FeatureResult {
   id: string;
@@ -1621,6 +1621,7 @@ async function scoreAgainstTruth(
   jarPath: string,
   filter?: ScoreFilter,
   health = new ClientHealth(),
+  familyKeys?: Map<string, string>,
 ) {
   const wantScenes = filter?.scenes ?? new Set<string>();
   const wantFamilies = filter?.families ?? new Set<string>();
@@ -1992,7 +1993,7 @@ async function scoreAgainstTruth(
   // Vanilla's own numbers: what the client's code returns for the same questions.
   const numbers: Report[] = [];
   const asking = hasSceneFilter ? [] : NUMBER_FAMILIES.filter(wantFamily);
-  for (const report of await scoreAllNumbers(exe, jarPath, asking)) {
+  for (const report of await scoreAllNumbers(exe, jarPath, asking, familyKeys)) {
     const family = report.family;
     numbers.push(report);
     for (const [check, wrong] of report.checks) add(family, check, wrong === 0, report.why.get(check) ?? "");
@@ -2389,9 +2390,10 @@ async function main() {
   }, SCORER_LIMIT_MS);
   limit?.unref();
 
-  const evalExe = async (exe: string) => {
+  const evalExe = async (exe: string, useFamilyCache = false) => {
     phase = "running the client under test";
-    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath, filter, health);
+    const fKeys = useFamilyCache ? familySourceHashes(ROOT, NUMBER_FAMILIES) : undefined;
+    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath, filter, health, fKeys);
     let ho: { matched: number; total: number } | null = null;
     if (!pub.health.dead && heldoutPath && fs.existsSync(heldoutPath)) {
       const hoTruth = JSON.parse(fs.readFileSync(heldoutPath, "utf8"));
@@ -2402,14 +2404,14 @@ async function main() {
   };
 
   if (explicitExe) {
-    const r = await evalExe(explicitExe);
+    const r = await evalExe(explicitExe, false);
     curRes = r.pub;
     heldoutRes = r.ho;
   } else {
     const built = buildClientBinary(CLIENT_PKG_DIR, "cur");
     buildCached = built.cached;
     try {
-      const r = await evalExe(built.exe);
+      const r = await evalExe(built.exe, true);
       curRes = r.pub;
       heldoutRes = r.ho;
     } finally {

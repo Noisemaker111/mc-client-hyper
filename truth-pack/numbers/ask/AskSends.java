@@ -176,6 +176,48 @@ public class AskSends {
         for (long stamp : new long[] { 0, 1, 987654321L, -1 })
             said("status/ping_request", encode(status, new net.minecraft.network.protocol.ping.ServerboundPingRequestPacket(stamp)), Long.toString(stamp));
 
+        // Configuration C2S packets.
+        var config = net.minecraft.network.protocol.configuration.ConfigurationProtocols.SERVERBOUND;
+        said("configuration/finish_configuration", encode(config, net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket.INSTANCE));
+        for (long[] pair : new long[][] { { 0x0102030405060708L, 0x1112131415161718L }, { -1L, 42L } }) {
+            var uuid = new UUID(pair[0], pair[1]);
+            said("configuration/resource_pack", encode(config, new net.minecraft.network.protocol.common.ServerboundResourcePackPacket(uuid, net.minecraft.network.protocol.common.ServerboundResourcePackPacket.Action.DECLINED)), Long.toString(pair[0]), Long.toString(pair[1]));
+            say("play/resource_pack", new net.minecraft.network.protocol.common.ServerboundResourcePackPacket(uuid, net.minecraft.network.protocol.common.ServerboundResourcePackPacket.Action.DECLINED), Long.toString(pair[0]), Long.toString(pair[1]));
+            say("play/teleport_to_entity", new ServerboundTeleportToEntityPacket(uuid), Long.toString(pair[0]), Long.toString(pair[1]));
+        }
+
+        // Extended Play C2S packets.
+        for (var diff : net.minecraft.world.Difficulty.values())
+            say("play/change_difficulty", new ServerboundChangeDifficultyPacket(diff), diff.getId());
+        for (int off : new int[] { 0, 1, 20, 128 })
+            say("play/chat_ack", new ServerboundChatAckPacket(off), off);
+        for (String cmd : new String[] { "say hi", "msg Steve hello" })
+            say("play/chat_command_signed", new ServerboundChatCommandSignedPacket(cmd, java.time.Instant.ofEpochMilli(1700000000000L), 123456789L, net.minecraft.commands.arguments.ArgumentSignatures.EMPTY, new net.minecraft.network.chat.LastSeenMessages.Update(0, new BitSet(20))), cmd, "1700000000000", "123456789");
+        {
+            var kpg = java.security.KeyPairGenerator.getInstance("RSA");
+            kpg.initialize(1024, new java.security.SecureRandom(new byte[] { 1, 2, 3, 4 }));
+            var pubKey = kpg.generateKeyPair().getPublic();
+            byte[] keyBytes = pubKey.getEncoded();
+            byte[] sigBytes = new byte[] { 0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f };
+            var uuid = new UUID(0x1122334455667788L, 0x99aabbccddeeff00L);
+            var data = new net.minecraft.network.chat.RemoteChatSession.Data(uuid, new net.minecraft.world.entity.player.ProfilePublicKey.Data(java.time.Instant.ofEpochMilli(1800000000000L), pubKey, sigBytes));
+            say("play/chat_session_update", new ServerboundChatSessionUpdatePacket(data), Long.toString(uuid.getMostSignificantBits()), Long.toString(uuid.getLeastSignificantBits()), "1800000000000", HexFormat.of().formatHex(keyBytes), HexFormat.of().formatHex(sigBytes));
+        }
+        for (String brand : new String[] { "vanilla", "hyper-mc" })
+            say("play/custom_payload", new net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket(new net.minecraft.network.protocol.common.custom.BrandPayload(brand)), brand);
+        say("play/debug_sample_subscription", new ServerboundDebugSampleSubscriptionPacket(net.minecraft.util.debugchart.RemoteDebugSampleType.TICK_TIME), 0);
+        for (int tx : new int[] { 0, 7, 1024 }) for (int eid : new int[] { 1, 99 })
+            say("play/entity_tag_query", new ServerboundEntityTagQueryPacket(tx, eid), tx, eid);
+        for (boolean locked : new boolean[] { false, true })
+            say("play/lock_difficulty", new ServerboundLockDifficultyPacket(locked), locked);
+        for (long stamp : new long[] { 0, 42, 987654321L, -1 })
+            say("play/ping_request", new net.minecraft.network.protocol.ping.ServerboundPingRequestPacket(stamp), Long.toString(stamp));
+        for (String id : new String[] { "minecraft:stone", "minecraft:oak_planks" })
+            say("play/recipe_book_seen_recipe", new ServerboundRecipeBookSeenRecipePacket(new net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.Recipe<?>>(ResourceLocation.parse(id), null)), id);
+        for (String tab : new String[] { "minecraft:story/root", "minecraft:nether/root" })
+            say("play/seen_advancements", new ServerboundSeenAdvancementsPacket(ServerboundSeenAdvancementsPacket.Action.OPENED_TAB, ResourceLocation.parse(tab)), 0, tab);
+        say("play/seen_advancements", ServerboundSeenAdvancementsPacket.closedScreen(), 1, "");
+
         String out = args[0];
         write(out + "/sends.asked.gz", askedBytes);
         write(out + "/sends.said.gz", saidBytes);

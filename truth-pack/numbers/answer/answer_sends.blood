@@ -10,6 +10,39 @@ priv fn said_number(words: [str], at: u64) -> i32 {
     try { std.num.parse_i64(words[at])?.to_i32() } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
 }
 
+priv fn said_i64(words: [str], at: u64) -> i64 {
+    try { std.num.parse_i64(words[at])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+    else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+    else { 0u8 }
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2u64)
+    let i = 0u64
+    while i + 1u64 < raw.len() {
+        out.push(hex_val(raw[i]) * 16u8 + hex_val(raw[i + 1u64]))
+        i += 2u64
+    }
+    out
+}
+
+priv fn resource_pack_push_body(hi: i64, lo: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_i64_be(mut b, hi)
+    mc_write_i64_be(mut b, lo)
+    mc_write_string(mut b, "https://example.invalid/pack.zip")
+    mc_write_string(mut b, "0123456789abcdef")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
 /// A look or a place on a face, sent along in hundredths.
 priv fn said_part(words: [str], at: u64) -> f32 { said_number(words, at).to_f32() / 100.0f32 }
 
@@ -180,6 +213,46 @@ priv fn say_one(mut conn: McClientConn, name: str, words: [str]) needs { std.sys
         if words[1u64] == "attack" { let _ = conn.send_attack_entity(said_number(words, 0u64), said_number(words, 2u64) != 0) }
         else { let _ = conn.send_interact_entity(said_number(words, 0u64), said_number(words, 2u64) != 0) }
     }
+    else if name == "configuration/finish_configuration" {
+        conn.phase = ClientPhase.Config
+        let world = VoxelWorld.new()
+        let none: [u8] = []
+        conn.apply_config_packet(mut world, S2C_CONFIG_FINISH_CONFIGURATION, none)
+        let _ = conn.flush()
+    }
+    else if name == "configuration/resource_pack" {
+        conn.phase = ClientPhase.Config
+        let world = VoxelWorld.new()
+        let body = resource_pack_push_body(said_i64(words, 0u64), said_i64(words, 1u64))
+        conn.apply_config_packet(mut world, S2C_CONFIG_RESOURCE_PACK_PUSH, body.view_of())
+        let _ = conn.flush()
+    }
+    else if name == "play/resource_pack" {
+        let world = VoxelWorld.new()
+        let body = resource_pack_push_body(said_i64(words, 0u64), said_i64(words, 1u64))
+        conn.apply_play_packet(mut world, S2C_RESOURCE_PACK_PUSH, body.view_of())
+        let _ = conn.flush()
+    }
+    else if name == "play/change_difficulty" { let _ = conn.send_change_difficulty(said_number(words, 0u64).to_u8()) }
+    else if name == "play/chat_ack" { let _ = conn.send_chat_ack(said_number(words, 0u64)) }
+    else if name == "play/chat_command_signed" { let _ = conn.send_chat_command_signed(words[0u64].clone(), said_i64(words, 1u64), said_i64(words, 2u64)) }
+    else if name == "play/chat_session_update" {
+        let key_bytes = hex_bytes(words[3u64].clone())
+        let sig_bytes = hex_bytes(words[4u64].clone())
+        let _ = conn.send_chat_session_update(said_i64(words, 0u64).to_u64(), said_i64(words, 1u64).to_u64(), said_i64(words, 2u64), key_bytes.view_of(), sig_bytes.view_of())
+    }
+    else if name == "play/custom_payload" {
+        let b = std.bytes.Bytes.with_capacity(words[0u64].len() + 5u64)
+        mc_write_string(mut b, words[0u64].clone())
+        let _ = conn.send_custom_payload("minecraft:brand", b.view_of())
+    }
+    else if name == "play/debug_sample_subscription" { let _ = conn.send_debug_sample_subscription(said_number(words, 0u64)) }
+    else if name == "play/entity_tag_query" { let _ = conn.send_entity_tag_query(said_number(words, 0u64), said_number(words, 1u64)) }
+    else if name == "play/lock_difficulty" { let _ = conn.send_lock_difficulty(said_number(words, 0u64) != 0) }
+    else if name == "play/ping_request" { let _ = conn.send_play_ping_request(said_i64(words, 0u64)) }
+    else if name == "play/recipe_book_seen_recipe" { let _ = conn.send_recipe_book_seen_recipe(words[0u64].clone()) }
+    else if name == "play/seen_advancements" { let _ = conn.send_seen_advancements(said_number(words, 0u64), words[1u64].clone()) }
+    else if name == "play/teleport_to_entity" { let _ = conn.send_teleport_to_entity(said_i64(words, 0u64).to_u64(), said_i64(words, 1u64).to_u64()) }
 }
 
 /// Everything a mover gave to be sent, sent.

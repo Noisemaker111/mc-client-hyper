@@ -30,7 +30,10 @@ function must(cmd: string, args: string[], cwd = root) {
 function built(what: string, sources: string[], make: (to: string) => void) {
   const hash = createHash("sha256");
   const add = (p: string) => {
-    if (p.endsWith("/")) for (const e of readdirSync(p, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) add(join(p, e.name) + (e.isDirectory() ? "/" : ""));
+    if (p.endsWith("/")) for (const e of readdirSync(p, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (e.name === ".blood") continue;
+      add(join(p, e.name) + (e.isDirectory() ? "/" : ""));
+    }
     else hash.update(p.slice(root.length)).update(readFileSync(p));
   };
   sources.forEach(add);
@@ -56,7 +59,18 @@ export const serverJar = () => {
 
 const vanillaClient = () => built("vanilla", [join(here, "vanilla") + "/", join(root, "truth-pack/numbers/ask") + "/", join(root, "truth-pack/numbers/ask.sh")],
   (to) => { must("bash", [join(here, "vanilla/build.sh"), to]); });
-const ourClient = () => built("client", [join(root, "blood-client") + "/"], (to) => { must("blood", ["build", "voxel_client.main", "-o", join(to, "client")], join(root, "blood-client")); });
+const ourClient = () => built("client", [join(root, "blood-client") + "/"], (to) => {
+  const cwd = join(root, "blood-client");
+  const out = join(to, "client");
+  const r = spawnSync("blood", ["build", "voxel_client.main", "-o", out], { cwd, encoding: "utf8", maxBuffer: 1 << 26 });
+  if (r.status === 0) return;
+  if (/run blood pkg fetch|No such file or directory/i.test(r.stderr || r.stdout)) {
+    must("blood", ["pkg", "fetch"], cwd);
+    must("blood", ["build", "voxel_client.main", "-o", out], cwd);
+    return;
+  }
+  throw new Error(`blood build voxel_client.main -o ${out} failed:\n${(r.stdout + r.stderr).slice(-3000)}`);
+});
 const javaOpts = ["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-Xmx2g"];
 const classpath = (classes: string) => `${classes}:${game}/client-named.jar:${game}/libs/*`;
 

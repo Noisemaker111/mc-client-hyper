@@ -41,6 +41,7 @@ public class AskHandles {
     static final class Quiet extends net.minecraft.client.GameNarrator {
         Quiet() { super(null); }
         @Override public void sayNow(Component what) {}
+        @Override public boolean isActive() { return false; }
     }
     static final ByteArrayOutputStream askedBytes = new ByteArrayOutputStream(), saidBytes = new ByteArrayOutputStream();
     static final DataOutputStream asked = new DataOutputStream(askedBytes), said = new DataOutputStream(saidBytes);
@@ -60,6 +61,7 @@ public class AskHandles {
         Vanilla.set(mode, mode.getClass(), "localPlayerMode", net.minecraft.world.level.GameType.SURVIVAL);
         var telemetry = Vanilla.blank(net.minecraft.client.telemetry.WorldSessionTelemetryManager.class);
         Vanilla.set(telemetry, telemetry.getClass(), "worldUnloadEvent", Vanilla.blank(net.minecraft.client.telemetry.events.WorldUnloadEvent.class));
+        Vanilla.set(telemetry, telemetry.getClass(), "worldLoadEvent", Vanilla.blank(net.minecraft.client.telemetry.events.WorldLoadEvent.class));
         Vanilla.set(Stage.connection, ClientPacketListener.class, "telemetryManager", telemetry);
         // What the listener sends back, kept in place of a socket.
         answers = net.minecraft.network.protocol.game.GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(access));
@@ -485,8 +487,8 @@ public class AskHandles {
             say("chunk_batch_finished", new ClientboundChunkBatchFinishedPacket(n), List::of);
         }
         // A fight beginning and ending changes nothing the player holds.
-        say("player_combat_enter", ClientboundPlayerCombatEnterPacket.INSTANCE, List::of);
-        for (int n : new int[] { 0, 600 }) say("player_combat_end", new ClientboundPlayerCombatEndPacket(n), List::of);
+        say("player_combat_enter", ClientboundPlayerCombatEnterPacket.INSTANCE, () -> List.of("combat 1"));
+        for (int n : new int[] { 0, 600 }) say("player_combat_end", new ClientboundPlayerCombatEndPacket(n), () -> List.of("combat 0"));
         // How far gone a block someone else is breaking looks; past the ninth stage it is mended.
         for (int[] c : new int[][] { { 501, 3, 64, -7, 0 }, { 501, 3, 64, -7, 9 }, { 501, 3, 64, -7, 10 }, { 77, -30000, -60, 29999, 4 }, { 77, 1, 319, -1, 7 }, { 77, 1, 319, -1, -1 } }) {
             ABOUT.add(c[0]);
@@ -615,6 +617,204 @@ public class AskHandles {
         }
         keeps = List::of;
 
+        // Extended Configuration S2C packets.
+        var srvData = new net.minecraft.client.multiplayer.ServerData("Test", "127.0.0.1", net.minecraft.client.multiplayer.ServerData.Type.OTHER);
+        srvData.setResourcePackStatus(net.minecraft.client.multiplayer.ServerData.ServerPackStatus.DISABLED);
+        var packIds = new ArrayList<UUID>();
+        var packSrc = new net.minecraft.client.resources.server.DownloadedPackSource(mc, Files.createTempDirectory("packs"), new net.minecraft.client.main.GameConfig.UserData(null, null, null, null)) {
+            @Override public void pushPack(UUID id, java.net.URL url, String hash) {
+                packIds.add(id);
+                replied.add(new net.minecraft.network.protocol.common.ServerboundResourcePackPacket(id, net.minecraft.network.protocol.common.ServerboundResourcePackPacket.Action.DECLINED));
+            }
+            @Override public void popPack(UUID id) { packIds.remove(id); }
+            @Override public void popAll() { packIds.clear(); }
+        };
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "downloadedPackSource", packSrc);
+        Vanilla.set(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "serverData", srvData);
+        Vanilla.set(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "telemetryManager", telemetry);
+        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "serverData", srvData);
+        for (String brand : new String[] { "vanilla", "hyper-mc" }) {
+            keeps = () -> {
+                try { return List.of("brand " + Vanilla.get(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "serverBrand")); }
+                catch (Exception e) { throw new RuntimeException(e); }
+            };
+            configuring("custom_payload", new net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket(new net.minecraft.network.protocol.common.custom.BrandPayload(brand)), p -> p.handle(configuration));
+        }
+        {
+            var details = new LinkedHashMap<String, String>();
+            details.put("engine", "hyper");
+            details.put("mode", "headless");
+            keeps = () -> {
+                try {
+                    @SuppressWarnings("unchecked") var got = (Map<String, String>) Vanilla.get(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "customReportDetails");
+                    var ls = new ArrayList<String>();
+                    got.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(e -> ls.add("detail " + e.getKey() + "=" + e.getValue()));
+                    return ls;
+                } catch (Exception e) { throw new RuntimeException(e); }
+            };
+            configuring("custom_report_details", new net.minecraft.network.protocol.common.ClientboundCustomReportDetailsPacket(details), p -> p.handle(configuration));
+        }
+        {
+            var links = List.of(new net.minecraft.server.ServerLinks.UntrustedEntry(com.mojang.datafixers.util.Either.left(net.minecraft.server.ServerLinks.KnownLinkType.BUG_REPORT), "https://example.invalid/bug"));
+            keeps = () -> {
+                try {
+                    var got = (net.minecraft.server.ServerLinks) Vanilla.get(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "serverLinks");
+                    var ls = new ArrayList<String>();
+                    for (var e : got.entries()) ls.add("link " + e.link());
+                    return ls;
+                } catch (Exception e) { throw new RuntimeException(e); }
+            };
+            configuring("server_links", new net.minecraft.network.protocol.common.ClientboundServerLinksPacket(links), p -> p.handle(configuration));
+        }
+        {
+            var packUuid = new UUID(0x0102030405060708L, 0x1112131415161718L);
+            keeps = () -> List.of("packs " + packIds.size());
+            configuring("resource_pack_push", new net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket(packUuid, "https://example.invalid/pack.zip", "0123456789abcdef", false, Optional.empty()), p -> p.handle(configuration));
+            configuring("resource_pack_pop", new net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket(Optional.empty()), p -> p.handle(configuration));
+        }
+        {
+            keeps = () -> List.of("chat 0");
+            configuring("reset_chat", net.minecraft.network.protocol.configuration.ClientboundResetChatPacket.INSTANCE, p -> {});
+        }
+        {
+            var feats = Set.of(net.minecraft.resources.ResourceLocation.withDefaultNamespace("vanilla"));
+            keeps = () -> List.of("features minecraft:vanilla");
+            configuring("update_enabled_features", new net.minecraft.network.protocol.configuration.ClientboundUpdateEnabledFeaturesPacket(feats), p -> p.handle(configuration));
+        }
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "searchTrees", new net.minecraft.client.multiplayer.SessionSearchTrees());
+        {
+            var tb = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer());
+            tb.writeVarInt(1); tb.writeResourceLocation(net.minecraft.resources.ResourceLocation.withDefaultNamespace("mineable/pickaxe")); tb.writeIntIdList(it.unimi.dsi.fastutil.ints.IntList.of(1, 2, 3));
+            var tagPayload = net.minecraft.tags.TagNetworkSerialization.NetworkPayload.read(tb);
+            var tagMap = Map.<net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<?>>, net.minecraft.tags.TagNetworkSerialization.NetworkPayload>of(net.minecraft.core.registries.Registries.BLOCK, tagPayload);
+            keeps = () -> List.of("tags 1");
+            configuring("update_tags", new net.minecraft.network.protocol.common.ClientboundUpdateTagsPacket(tagMap), p -> {});
+        }
+        keeps = List::of;
+
+        // Extended Play S2C packets.
+        for (String brand : new String[] { "vanilla", "hyper-mc" }) {
+            say("custom_payload", new net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket(new net.minecraft.network.protocol.common.custom.BrandPayload(brand)), () -> {
+                try { return List.of("brand " + Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "serverBrand")); }
+                catch (Exception e) { throw new RuntimeException(e); }
+            });
+        }
+        {
+            var details = new LinkedHashMap<String, String>();
+            details.put("engine", "hyper");
+            details.put("mode", "play");
+            say("custom_report_details", new net.minecraft.network.protocol.common.ClientboundCustomReportDetailsPacket(details), () -> {
+                try {
+                    @SuppressWarnings("unchecked") var got = (Map<String, String>) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "customReportDetails");
+                    var ls = new ArrayList<String>();
+                    got.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(e -> ls.add("detail " + e.getKey() + "=" + e.getValue()));
+                    return ls;
+                } catch (Exception e) { throw new RuntimeException(e); }
+            });
+        }
+        {
+            var links = List.of(new net.minecraft.server.ServerLinks.UntrustedEntry(com.mojang.datafixers.util.Either.left(net.minecraft.server.ServerLinks.KnownLinkType.BUG_REPORT), "https://example.invalid/play-bug"));
+            say("server_links", new net.minecraft.network.protocol.common.ClientboundServerLinksPacket(links), () -> {
+                try {
+                    var got = (net.minecraft.server.ServerLinks) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "serverLinks");
+                    var ls = new ArrayList<String>();
+                    for (var e : got.entries()) ls.add("link " + e.link());
+                    return ls;
+                } catch (Exception e) { throw new RuntimeException(e); }
+            });
+        }
+        for (int delay : new int[] { 0, 15, 30 }) {
+            border.setWarningTime(delay);
+            say("set_border_warning_delay", new ClientboundSetBorderWarningDelayPacket(border), () -> List.of("delay " + stage.getWorldBorder().getWarningTime()));
+        }
+        for (int dist : new int[] { 0, 5, 16 }) {
+            border.setWarningBlocks(dist);
+            say("set_border_warning_distance", new ClientboundSetBorderWarningDistancePacket(border), () -> List.of("distance " + stage.getWorldBorder().getWarningBlocks()));
+        }
+        for (Object[] ts : new Object[][] { { 20.0f, false }, { 10.0f, true }, { 40.0f, false } })
+            say("ticking_state", new ClientboundTickingStatePacket((float) ts[0], (boolean) ts[1]), () -> List.of("rate " + part(stage.tickRateManager().tickrate()), "frozen " + flag(stage.tickRateManager().isFrozen())));
+        for (int steps : new int[] { 0, 5, 20 })
+            say("ticking_step", new ClientboundTickingStepPacket(steps), () -> List.of("steps " + stage.tickRateManager().frozenTicksToRun()));
+        {
+            var root = new com.mojang.brigadier.tree.RootCommandNode<net.minecraft.commands.SharedSuggestionProvider>();
+            root.addChild(com.mojang.brigadier.builder.LiteralArgumentBuilder.<net.minecraft.commands.SharedSuggestionProvider>literal("help").build());
+            root.addChild(com.mojang.brigadier.builder.LiteralArgumentBuilder.<net.minecraft.commands.SharedSuggestionProvider>literal("say").build());
+            say("commands", new ClientboundCommandsPacket(root), () -> {
+                var cmds = new ArrayList<String>();
+                for (var n : Stage.connection.getCommands().getRoot().getChildren()) cmds.add("cmd " + n.getName());
+                Collections.sort(cmds);
+                return cmds;
+            });
+        }
+        for (var act : new Object[][] {
+            { ClientboundCustomChatCompletionsPacket.Action.SET, List.of("alpha", "beta") },
+            { ClientboundCustomChatCompletionsPacket.Action.ADD, List.of("gamma") },
+            { ClientboundCustomChatCompletionsPacket.Action.REMOVE, List.of("beta") },
+        }) {
+            @SuppressWarnings("unchecked") var entries = (List<String>) act[1];
+            say("custom_chat_completions", new ClientboundCustomChatCompletionsPacket((ClientboundCustomChatCompletionsPacket.Action) act[0], entries), () -> {
+                var ls = new ArrayList<String>();
+                for (var s : Stage.connection.getSuggestionsProvider().getCustomTabSugggestions()) ls.add("comp " + s);
+                Collections.sort(ls);
+                return ls;
+            });
+        }
+        {
+            var packUuid = new UUID(0x2122232425262728L, 0x3132333435363738L);
+            say("resource_pack_push", new net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket(packUuid, "https://example.invalid/play-pack.zip", "fedcba9876543210", false, Optional.empty()), () -> List.of("packs " + packIds.size()));
+            say("resource_pack_pop", new net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket(Optional.empty()), () -> List.of("packs " + packIds.size()));
+        }
+        {
+            var fireball = new net.minecraft.world.entity.projectile.SmallFireball(net.minecraft.world.entity.EntityType.SMALL_FIREBALL, stage);
+            fireball.setId(910);
+            stage.addEntity(fireball);
+            for (double pwr : new double[] { 0.1, 0.25, 1.5 }) {
+                ABOUT.add(910);
+                say("projectile_power", new ClientboundProjectilePowerPacket(910, pwr), () -> List.of("power " + part(((net.minecraft.world.entity.projectile.AbstractHurtingProjectile) stage.getEntity(910)).accelerationPower)));
+            }
+        }
+        var bundleDelim = play.codec().decode(Unpooled.wrappedBuffer(new byte[] { 0 }));
+        say("bundle_delimiter", bundleDelim, () -> List.of("bundle 1"));
+        say("bundle_delimiter", bundleDelim, () -> List.of("bundle 0"));
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "debugQueryHandler", new net.minecraft.client.DebugQueryHandler(Stage.connection));
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "advancements", new net.minecraft.client.multiplayer.ClientAdvancements(mc, telemetry));
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "pingDebugMonitor", new net.minecraft.client.multiplayer.PingDebugMonitor(Stage.connection, new net.minecraft.util.debugchart.LocalSampleLogger(1)));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "chatListener", new net.minecraft.client.multiplayer.chat.ChatListener(mc));
+        var chatComp = Vanilla.blank(net.minecraft.client.gui.components.ChatComponent.class);
+        Vanilla.set(chatComp, net.minecraft.client.gui.components.ChatComponent.class, "minecraft", mc);
+        Vanilla.set(chatComp, net.minecraft.client.gui.components.ChatComponent.class, "allMessages", new ArrayList<>());
+        Vanilla.set(chatComp, net.minecraft.client.gui.components.ChatComponent.class, "trimmedMessages", new ArrayList<>());
+        Vanilla.set(chatComp, net.minecraft.client.gui.components.ChatComponent.class, "messageDeletionQueue", new ArrayList<>());
+        Vanilla.set(gui, Gui.class, "chat", chatComp);
+        for (int tx : new int[] { 7, 42 }) {
+            say("tag_query", new ClientboundTagQueryPacket(tx, new net.minecraft.nbt.CompoundTag()), () -> List.of("query " + tx));
+        }
+        for (long stamp : new long[] { 0, 987654321L })
+            say("pong_response", new net.minecraft.network.protocol.ping.ClientboundPongResponsePacket(stamp), () -> List.of("pinged 1"));
+        say("select_advancements_tab", new ClientboundSelectAdvancementsTabPacket(net.minecraft.resources.ResourceLocation.withDefaultNamespace("story/root")), () -> List.of("tab minecraft:story/root"));
+        say("select_advancements_tab", new ClientboundSelectAdvancementsTabPacket(null), () -> List.of("tab "));
+        say("server_data", new ClientboundServerDataPacket(Component.literal("Hello Hyper"), Optional.empty()), () -> List.of("motd " + srvData.motd.getString()));
+        var dbg = Vanilla.blank(net.minecraft.client.gui.components.DebugScreenOverlay.class);
+        Vanilla.set(dbg, net.minecraft.client.gui.components.DebugScreenOverlay.class, "remoteSupportingLoggers", Map.of(net.minecraft.util.debugchart.RemoteDebugSampleType.TICK_TIME, new net.minecraft.util.debugchart.LocalSampleLogger(240)));
+        Vanilla.set(gui, Gui.class, "debugOverlay", dbg);
+        say("debug_sample", new ClientboundDebugSamplePacket(new long[] { 10, 20, 30 }, net.minecraft.util.debugchart.RemoteDebugSampleType.TICK_TIME), () -> List.of("samples 3 0"));
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "messageSignatureCache", net.minecraft.network.chat.MessageSignatureCache.createDefault());
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "lastSeenMessages", new net.minecraft.network.chat.LastSeenMessagesTracker(20));
+        say("delete_chat", new ClientboundDeleteChatPacket(new net.minecraft.network.chat.MessageSignature.Packed(new net.minecraft.network.chat.MessageSignature(new byte[256]))), () -> List.of("deleted 1"));
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "searchTrees", new net.minecraft.client.multiplayer.SessionSearchTrees());
+        {
+            var tb = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer());
+            tb.writeVarInt(1); tb.writeResourceLocation(net.minecraft.resources.ResourceLocation.withDefaultNamespace("logs")); tb.writeIntIdList(it.unimi.dsi.fastutil.ints.IntList.of(10, 11));
+            var tagPayload = net.minecraft.tags.TagNetworkSerialization.NetworkPayload.read(tb);
+            var tagMap = Map.<net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<?>>, net.minecraft.tags.TagNetworkSerialization.NetworkPayload>of(net.minecraft.core.registries.Registries.BLOCK, tagPayload);
+            say("update_tags", new net.minecraft.network.protocol.common.ClientboundUpdateTagsPacket(tagMap), () -> List.of("tags 1"));
+        }
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "mouseHandler", Vanilla.blank(net.minecraft.client.MouseHandler.class));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "window", Vanilla.blank(com.mojang.blaze3d.platform.Window.class));
+        say("container_close", new ClientboundContainerClosePacket(0), () -> List.of("open 0"));
+        for (var hand : net.minecraft.world.InteractionHand.values())
+            say("open_book", new ClientboundOpenBookPacket(hand), () -> List.of("hand " + hand.ordinal()));
+
         // What a server says of itself to the list, and its ping coming back.
         for (var one : new Object[][] { { "A Server", 3, 20 }, { "", 0, 0 }, { "日本語 ✓ two\nlines", 127, 100000 } }) {
             var says = new net.minecraft.network.protocol.status.ServerStatus(Component.literal((String) one[0]).append(one[0].equals("") ? "" : " and more"),
@@ -699,7 +899,7 @@ public class AskHandles {
         var bytes = new byte[buf.readableBytes()];
         buf.readBytes(bytes);
         replied.clear();
-        packet.handle(Stage.connection);
+        if (!(packet instanceof net.minecraft.network.protocol.BundleDelimiterPacket)) packet.handle(Stage.connection);
         var lines = new ArrayList<>(read.get());
         for (var reply : replied) {
             var out = Unpooled.buffer();
