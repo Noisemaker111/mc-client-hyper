@@ -375,6 +375,221 @@ priv fn route_controls(_args: [str], _raw: [u8], mut q: Question, mut out: std.b
         } else if op == "item_air" {
             let kind = held_item_kind(ContainerSlotItem { item_id: ctrl_i32(a[0u64]), count: 0 }, reg)
             res.push("none ${ctrl_flag(kind is .None)}")
+        } else if op == "lr_mix_color" {
+            let c0 = level_renderer_mix_color(ctrl_i32(a[0u64]).to_f32() / 100.0f32)
+            let c1 = level_renderer_mix_color(ctrl_i32(a[1u64]).to_f32() / 100.0f32)
+            res.push("r0 ${std.f64.round(c0.0 * 1000.0).to_i64()}")
+            res.push("g0 ${std.f64.round(c0.1 * 1000.0).to_i64()}")
+            res.push("b50 ${std.f64.round(c1.2 * 1000.0).to_i64()}")
+        } else if op == "lr_shift_hue" {
+            let sh = level_renderer_shift_hue(
+                ctrl_i32(a[0u64]).to_f32() / 100.0f32,
+                ctrl_i32(a[1u64]).to_f32() / 100.0f32,
+                ctrl_i32(a[2u64]).to_f32() / 100.0f32,
+                ctrl_i32(a[3u64]).to_f32() / 100.0f32,
+            )
+            res.push("r ${std.f64.round(sh.0 * 1000.0).to_i64()}")
+            res.push("g ${std.f64.round(sh.1 * 1000.0).to_i64()}")
+            res.push("b ${std.f64.round(sh.2 * 1000.0).to_i64()}")
+        } else if op == "lr_sky_disc" {
+            let verts: Vec<f32> = []
+            level_renderer_build_sky_disc(ctrl_i32(a[0u64]).to_f32(), mut verts)
+            res.push("floats ${verts.len()}")
+            res.push("y0 ${verts[1u64].to_i32()}")
+        } else if op == "lr_render_face" {
+            let verts: Vec<ColoredVertex> = []
+            level_renderer_render_face(ctrl_i32(a[0u64]).to_u8(), 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, mut verts)
+            res.push("verts ${verts.len()}")
+            res.push("y0 ${verts[0u64].y.to_i32()}")
+        } else if op == "lr_voxel_shape" {
+            let boxes: [ShapeAabb; 2] = [
+                ShapeAabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 0.5, max_z: 1.0 },
+                ShapeAabb { min_x: 0.0, min_y: 0.5, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 },
+            ]
+            let edges: Vec<ColoredLineEdge> = []
+            level_renderer_render_voxel_shape(boxes, 0.0, 0.0, 0.0, 1.0f32, 1.0f32, 1.0f32, 1.0f32, ctrl_i32(a[0u64]) != 0, mut edges)
+            res.push("edges ${edges.len()}")
+        } else if op == "lr_targets" {
+            let mode = a[0u64].clone()
+            let lr = LevelRendererState.new(854u32, 480u32)
+            if mode == "outline" {
+                lr.init_outline()
+                res.push("outline ${ctrl_flag(lr.entity_target().is_some())}")
+                res.push("show ${ctrl_flag(lr.should_show_entity_outlines())}")
+            } else if mode == "fabulous" {
+                lr.init_transparency()
+                res.push("tr ${ctrl_flag(lr.get_translucent_target().is_some())}")
+                res.push("item ${ctrl_flag(lr.get_item_entity_target().is_some())}")
+                res.push("part ${ctrl_flag(lr.get_particles_target().is_some())}")
+                res.push("weather ${ctrl_flag(lr.get_weather_target().is_some())}")
+                res.push("clouds ${ctrl_flag(lr.get_clouds_target().is_some())}")
+            } else if mode == "deinit" {
+                lr.init_transparency()
+                lr.deinit_transparency()
+                res.push("tr ${ctrl_flag(lr.get_translucent_target().is_some())}")
+                res.push("clouds ${ctrl_flag(lr.get_clouds_target().is_some())}")
+            } else if mode == "graphics" {
+                lr.fabulous_graphics = true
+                lr.graphics_changed()
+                let on = lr.get_translucent_target().is_some()
+                lr.fabulous_graphics = false
+                lr.graphics_changed()
+                let off = lr.get_translucent_target().is_some()
+                res.push("on ${ctrl_flag(on)}")
+                res.push("off ${ctrl_flag(off)}")
+            } else if mode == "reload" {
+                lr.fabulous_graphics = true
+                lr.on_resource_manager_reload()
+                res.push("outline ${ctrl_flag(lr.entity_target().is_some())}")
+                res.push("tr ${ctrl_flag(lr.get_translucent_target().is_some())}")
+            } else if mode == "resize" {
+                lr.init_transparency()
+                lr.resize(1280u32, 720u32)
+                let (w, h) = match lr.get_translucent_target() {
+                    .Some(t) => (t.width, t.height),
+                    .None => (0u32, 0u32),
+                }
+                res.push("w ${w}")
+                res.push("h ${h}")
+            } else if mode == "close" {
+                lr.init_outline()
+                lr.init_transparency()
+                lr.close()
+                res.push("outline ${ctrl_flag(lr.entity_target().is_some())}")
+                res.push("tr ${ctrl_flag(lr.get_translucent_target().is_some())}")
+            }
+        } else if op == "lr_sections" {
+            let mode = a[0u64].clone()
+            let lr = LevelRendererState.new(854u32, 480u32)
+            lr.set_level(true, 1, 0, 2)
+            if mode == "level" {
+                res.push("total ${lr.get_total_sections().to_i64()}")
+                res.push("vd ${lr.get_last_view_distance().to_i64()}")
+            } else if mode == "render" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                res.push("rendered ${lr.count_rendered_sections()}")
+                res.push("all ${ctrl_flag(lr.has_rendered_all_sections())}")
+            } else if mode == "compiled" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                res.push("compiled ${ctrl_flag(lr.is_section_compiled(0, 0, 0))}")
+            } else if mode == "stats" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                res.push("sec ${lr.get_section_statistics()}")
+            } else if mode == "entity_stats" {
+                lr.rendered_entities = 3
+                lr.total_entities = 10
+                lr.culled_entities = 2
+                res.push("ent ${lr.get_entity_statistics()}")
+            } else if mode == "dispatcher" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                let d = lr.get_section_render_dispatcher()
+                res.push("bufs ${d.free_buffers}")
+                res.push("uploaded ${d.uploaded_batches}")
+            } else if mode == "dirty_block" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                lr.block_changed(0, 0, 0, 8)
+                res.push("all ${ctrl_flag(lr.has_rendered_all_sections())}")
+            } else if mode == "dirty_blocks" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                lr.set_blocks_dirty(0, 0, 0, 16, 16, 16)
+                res.push("all ${ctrl_flag(lr.has_rendered_all_sections())}")
+            } else if mode == "dirty_sec" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                lr.set_section_dirty(0, 0, 0, false)
+                res.push("all ${ctrl_flag(lr.has_rendered_all_sections())}")
+            } else if mode == "dirty_neighbors" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                lr.set_section_dirty_with_neighbors(0, 0, 0)
+                res.push("all ${ctrl_flag(lr.has_rendered_all_sections())}")
+            } else if mode == "needs_update" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                lr.needs_update()
+                res.push("dirty ${ctrl_flag(lr.occlusion_graph_dirty)}")
+            } else if mode == "chunk_loaded" {
+                lr.on_chunk_loaded(0, 0)
+                res.push("chunks ${lr.loaded_chunks.len()}")
+                res.push("dirty ${ctrl_flag(lr.occlusion_graph_dirty)}")
+            } else if mode == "recent" {
+                lr.add_recently_compiled_section(0u64)
+                res.push("recent ${lr.recently_compiled.len()}")
+                res.push("compiled ${ctrl_flag(lr.sections[0u64].compiled)}")
+            } else if mode == "global_be" {
+                lr.update_global_block_entities([], [1i64, 2i64])
+                lr.update_global_block_entities([1i64], [])
+                res.push("count ${lr.global_block_entities.len()}")
+            } else if mode == "clear" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                lr.update_global_block_entities([], [7i64])
+                lr.clear()
+                res.push("vis ${lr.visible_indices.len()}")
+                res.push("gbe ${lr.global_block_entities.len()}")
+            }
+        } else if op == "lr_frustum" {
+            let mode = a[0u64].clone()
+            let lr = LevelRendererState.new(854u32, 480u32)
+            lr.set_level(true, 1, 0, 2)
+            if mode == "offset" {
+                let f = CullFrustum.new(10.0, 64.0, 10.0, 0.0f32, 0.0f32, -1.0f32)
+                let off = level_renderer_offset_frustum(f)
+                res.push("shifted ${ctrl_flag(off.cam_z > f.cam_z)}")
+            } else if mode == "prepare" {
+                lr.request_capture_frustum()
+                lr.prepare_cull_frustum(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32)
+                res.push("valid ${ctrl_flag(lr.culling_frustum.valid)}")
+                res.push("captured ${ctrl_flag(lr.has_captured_frustum)}")
+            } else if mode == "kill" {
+                lr.request_capture_frustum()
+                lr.prepare_cull_frustum(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32)
+                lr.kill_frustum()
+                res.push("captured ${ctrl_flag(lr.has_captured_frustum)}")
+            } else if mode == "apply" {
+                lr.prepare_cull_frustum(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32)
+                lr.apply_frustum(lr.culling_frustum)
+                res.push("vis ${lr.visible_indices.len()}")
+            } else if mode == "setup" {
+                lr.prepare_cull_frustum(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32)
+                lr.setup_render(0.0, 16.0, 0.0, lr.culling_frustum, false)
+                res.push("vis ${lr.visible_indices.len()}")
+                res.push("dirty ${ctrl_flag(lr.occlusion_graph_dirty)}")
+            } else if mode == "compile" {
+                lr.prepare_cull_frustum(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32)
+                lr.setup_render(0.0, 16.0, 0.0, lr.culling_frustum, false)
+                let c = lr.compile_sections()
+                res.push("compiled ${c}")
+            } else if mode == "layer" {
+                let _s = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                let ord_s: Vec<u64> = []
+                let ord_t: Vec<u64> = []
+                let n_s = lr.render_section_layer(false, mut ord_s)
+                let n_t = lr.render_section_layer(true, mut ord_t)
+                let rev = ord_s.len() > 1u64 && ord_s[0u64] == ord_t[ord_t.len() - 1u64]
+                res.push("solid ${n_s}")
+                res.push("tr ${n_t}")
+                res.push("rev ${ctrl_flag(rev)}")
+            } else if mode == "pose" {
+                res.push("d1 ${ctrl_flag(LevelRendererState.check_pose_stack(1u32))}")
+                res.push("d2 ${ctrl_flag(LevelRendererState.check_pose_stack(2u32))}")
+            } else if mode == "vertex" {
+                let vs: Vec<ColoredVertex> = []
+                lr.add_frustum_vertex(0u64, mut vs)
+                res.push("verts ${vs.len()}")
+            } else if mode == "quad" {
+                let vs: Vec<ColoredVertex> = []
+                lr.add_frustum_quad(0u64, 1u64, 2u64, 3u64, 0, 1, 1, mut vs)
+                res.push("verts ${vs.len()}")
+            } else if mode == "debug" {
+                lr.request_capture_frustum()
+                lr.prepare_cull_frustum(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32)
+                let quads: Vec<ColoredVertex> = []
+                let lines: Vec<ColoredVertex> = []
+                lr.render_debug(mut quads, mut lines)
+                res.push("quads ${quads.len()}")
+                res.push("lines ${lines.len()}")
+            } else if mode == "frame" {
+                let solid = lr.render_level(0.0, 16.0, 0.0, 0.0f32, 0.0f32, -1.0f32, false)
+                res.push("solid ${solid}")
+                res.push("passes ${lr.last_frame_passes.len()}")
+            }
         }
         ctrl_write(mut out, res)
     }

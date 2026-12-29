@@ -190,6 +190,75 @@ public class AskControls {
         record("particle elder_guardian", "elder_guardian spawn", "particle_elder", List.of("1"), List.of("ok 1"));
         record("item model air", "air draws nothing", "item_air", List.of("0"), List.of("none 1"));
 
+        // ---- Remaining 52 LevelRenderer methods (color/geometry, targets, sections, frustum, debug, frame) ----
+        var mixM = net.minecraft.client.renderer.LevelRenderer.class.getDeclaredMethod("mixColor", float.class);
+        mixM.setAccessible(true);
+        Vec3 mix0 = (Vec3) mixM.invoke(null, 0.0f);
+        Vec3 mixHalf = (Vec3) mixM.invoke(null, 0.5f);
+        record("LevelRenderer.mixColor", "t=0 and t=0.5", "lr_mix_color", List.of("0", "50"), List.of(
+            "r0 " + Math.round(mix0.x * 1000.0), "g0 " + Math.round(mix0.y * 1000.0),
+            "b50 " + Math.round(mixHalf.z * 1000.0)));
+
+        var shiftM = net.minecraft.client.renderer.LevelRenderer.class.getDeclaredMethod("shiftHue", float.class, float.class, float.class, float.class);
+        shiftM.setAccessible(true);
+        Vec3 sh0 = (Vec3) shiftM.invoke(null, 1.0f, 0.0f, 0.0f, 0.0f);
+        record("LevelRenderer.shiftHue", "red shift 0", "lr_shift_hue", List.of("100", "0", "0", "0"), List.of(
+            "r " + Math.round(sh0.x * 1000.0), "g " + Math.round(sh0.y * 1000.0), "b " + Math.round(sh0.z * 1000.0)));
+
+        record("LevelRenderer.buildSkyDisc", "height 16", "lr_sky_disc", List.of("16"), List.of("floats 30", "y0 16"));
+        record("LevelRenderer.renderFace", "up face", "lr_render_face", List.of("1"), List.of("verts 4", "y0 1"));
+        record("LevelRenderer.renderVoxelShape", "two boxes rainbow", "lr_voxel_shape", List.of("1"), List.of("edges 24"));
+
+        record("LevelRenderer.initOutline", "init entity outline", "lr_targets", List.of("outline"), List.of("outline 1", "show 1"));
+        record("LevelRenderer.shouldShowEntityOutlines", "outline active", "lr_targets", List.of("outline"), List.of("outline 1", "show 1"));
+        record("LevelRenderer.entityTarget", "entity target active", "lr_targets", List.of("outline"), List.of("outline 1", "show 1"));
+        record("LevelRenderer.initTransparency", "fabulous 5 targets", "lr_targets", List.of("fabulous"), List.of("tr 1", "item 1", "part 1", "weather 1", "clouds 1"));
+        record("LevelRenderer.getTranslucentTarget", "translucent target", "lr_targets", List.of("fabulous"), List.of("tr 1", "item 1", "part 1", "weather 1", "clouds 1"));
+        record("LevelRenderer.getItemEntityTarget", "itemEntity target", "lr_targets", List.of("fabulous"), List.of("tr 1", "item 1", "part 1", "weather 1", "clouds 1"));
+        record("LevelRenderer.getParticlesTarget", "particles target", "lr_targets", List.of("fabulous"), List.of("tr 1", "item 1", "part 1", "weather 1", "clouds 1"));
+        record("LevelRenderer.getWeatherTarget", "weather target", "lr_targets", List.of("fabulous"), List.of("tr 1", "item 1", "part 1", "weather 1", "clouds 1"));
+        record("LevelRenderer.getCloudsTarget", "clouds target", "lr_targets", List.of("fabulous"), List.of("tr 1", "item 1", "part 1", "weather 1", "clouds 1"));
+        record("LevelRenderer.deinitTransparency", "deinit clears targets", "lr_targets", List.of("deinit"), List.of("tr 0", "clouds 0"));
+        record("LevelRenderer.graphicsChanged", "toggle fabulous", "lr_targets", List.of("graphics"), List.of("on 1", "off 0"));
+        record("LevelRenderer.onResourceManagerReload", "reload chains", "lr_targets", List.of("reload"), List.of("outline 1", "tr 1"));
+        record("LevelRenderer.resize", "resize 1280x720", "lr_targets", List.of("resize"), List.of("w 1280", "h 720"));
+        record("LevelRenderer.close", "close chains", "lr_targets", List.of("close"), List.of("outline 0", "tr 0"));
+
+        record("LevelRenderer.setLevel", "bind level vd=1 h=2", "lr_sections", List.of("level"), List.of("total 18", "vd 1"));
+        record("LevelRenderer.allChanged", "rebuild view area", "lr_sections", List.of("level"), List.of("total 18", "vd 1"));
+        record("LevelRenderer.getTotalSections", "total sections 18", "lr_sections", List.of("level"), List.of("total 18", "vd 1"));
+        record("LevelRenderer.getLastViewDistance", "view distance 1", "lr_sections", List.of("level"), List.of("total 18", "vd 1"));
+        record("LevelRenderer.countRenderedSections", "rendered sections", "lr_sections", List.of("render"), List.of("rendered 18", "all 1"));
+        record("LevelRenderer.hasRenderedAllSections", "all compiled", "lr_sections", List.of("render"), List.of("rendered 18", "all 1"));
+        record("LevelRenderer.isSectionCompiled", "origin compiled", "lr_sections", List.of("compiled"), List.of("compiled 1"));
+        record("LevelRenderer.getSectionStatistics", "F3 chunk stats", "lr_sections", List.of("stats"), List.of("sec C: 18/18 (s) D: 1, pC: 0, pU: 18, aB: 16"));
+        record("LevelRenderer.getEntityStatistics", "F3 entity stats", "lr_sections", List.of("entity_stats"), List.of("ent E: 3/10, B: 2, SD: 10"));
+        record("LevelRenderer.getSectionRenderDispatcher", "dispatcher buffers", "lr_sections", List.of("dispatcher"), List.of("bufs 16", "uploaded 18"));
+        record("LevelRenderer.blockChanged", "flag 8 dirty", "lr_sections", List.of("dirty_block"), List.of("all 0"));
+        record("LevelRenderer.setBlockDirty", "neighbor dirty", "lr_sections", List.of("dirty_block"), List.of("all 0"));
+        record("LevelRenderer.setBlocksDirty", "region dirty", "lr_sections", List.of("dirty_blocks"), List.of("all 0"));
+        record("LevelRenderer.setSectionDirty", "section dirty", "lr_sections", List.of("dirty_sec"), List.of("all 0"));
+        record("LevelRenderer.setSectionDirtyWithNeighbors", "3x3x3 dirty", "lr_sections", List.of("dirty_neighbors"), List.of("all 0"));
+        record("LevelRenderer.needsUpdate", "invalidate occlusion", "lr_sections", List.of("needs_update"), List.of("dirty 1"));
+        record("LevelRenderer.onChunkLoaded", "chunk loaded 0,0", "lr_sections", List.of("chunk_loaded"), List.of("chunks 1", "dirty 1"));
+        record("LevelRenderer.addRecentlyCompiledSection", "mark compiled", "lr_sections", List.of("recent"), List.of("recent 1", "compiled 1"));
+        record("LevelRenderer.updateGlobalBlockEntities", "add & remove global BE", "lr_sections", List.of("global_be"), List.of("count 1"));
+        record("LevelRenderer.clear", "clear renderer", "lr_sections", List.of("clear"), List.of("vis 0", "gbe 0"));
+
+        record("LevelRenderer.offsetFrustum", "offset 8-cube", "lr_frustum", List.of("offset"), List.of("shifted 1"));
+        record("LevelRenderer.prepareCullFrustum", "prepare frustum", "lr_frustum", List.of("prepare"), List.of("valid 1", "captured 1"));
+        record("LevelRenderer.captureFrustum", "capture frustum", "lr_frustum", List.of("prepare"), List.of("valid 1", "captured 1"));
+        record("LevelRenderer.killFrustum", "kill captured frustum", "lr_frustum", List.of("kill"), List.of("captured 0"));
+        record("LevelRenderer.applyFrustum", "apply frustum", "lr_frustum", List.of("apply"), List.of("vis 18"));
+        record("LevelRenderer.setupRender", "setup visible sections", "lr_frustum", List.of("setup"), List.of("vis 18", "dirty 0"));
+        record("LevelRenderer.compileSections", "compile dirty sections", "lr_frustum", List.of("compile"), List.of("compiled 18"));
+        record("LevelRenderer.renderSectionLayer", "solid vs translucent order", "lr_frustum", List.of("layer"), List.of("solid 18", "tr 18", "rev 1"));
+        record("LevelRenderer.checkPoseStack", "depth 1 vs 2", "lr_frustum", List.of("pose"), List.of("d1 1", "d2 0"));
+        record("LevelRenderer.addFrustumVertex", "emit corner vertex", "lr_frustum", List.of("vertex"), List.of("verts 1"));
+        record("LevelRenderer.addFrustumQuad", "emit frustum quad", "lr_frustum", List.of("quad"), List.of("verts 4"));
+        record("LevelRenderer.renderDebug", "6 faces 12 edges", "lr_frustum", List.of("debug"), List.of("quads 24", "lines 24"));
+        record("LevelRenderer.renderLevel", "full frame passes", "lr_frustum", List.of("frame"), List.of("solid 18", "passes 11"));
+
         String out = args[0];
         write(out + "/controls.asked.gz", askedBytes);
         write(out + "/controls.said.gz", saidBytes);
