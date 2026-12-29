@@ -72,9 +72,9 @@ export function familiesTouched(root: string, base: string, numberFamilies: stri
   const counts = files.filter((f) => !/_tests\.blood$|\.md$/.test(f));
   if (counts.some((f) => !f.endsWith(".blood") || /\/(package|workspace)\.blood$/.test(f) || f.startsWith("truth-pack/") || !fs.existsSync(path.join(root, f)))) return { families: all, changed: counts };
   const client = path.join(root, "blood-client", "client");
-  const items = fs.readdirSync(client).filter((f) => f.endsWith(".blood") && !f.endsWith("_tests.blood")).flatMap((f) => itemsOf(`blood-client/client/${f}`, fs.readFileSync(path.join(client, f), "utf8")));
+  const items = fs.readdirSync(client, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".blood") && !e.name.endsWith("_tests.blood")).flatMap((e) => itemsOf(`blood-client/client/${e.name}`, fs.readFileSync(path.join(client, e.name), "utf8")));
   const asking = path.join(import.meta.dir, "numbers", "answer");
-  const answers = fs.readdirSync(asking).filter((f) => f.endsWith(".blood")).flatMap((f) => itemsOf(f, fs.readFileSync(path.join(asking, f), "utf8")));
+  const answers = fs.readdirSync(asking, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".blood")).flatMap((e) => itemsOf(e.name, fs.readFileSync(path.join(asking, e.name), "utf8")));
   const changed = new Set<Item>();
   for (const file of counts) {
     const here = items.filter((i) => i.file === file);
