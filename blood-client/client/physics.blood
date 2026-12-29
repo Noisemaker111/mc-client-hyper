@@ -78,6 +78,51 @@ pub fn pick_seen(world: VoxelWorld, eye: [f64; 3], yaw_deg: f32, pitch_deg: f32,
     pick_block(world, eye, to)
 }
 
+/// Result of Vanilla 1.21.1 `GameRenderer.pick`: nearest hit (entity preferred when closer than block within entity reach).
+@derive(Copy)
+pub struct CrosshairPick {
+    pub hit_kind: u8 = 0u8 // 0 = miss, 1 = block, 2 = entity
+    pub entity_id: i32 = 0
+    pub block_x: i32 = 0
+    pub block_y: i32 = 0
+    pub block_z: i32 = 0
+    pub face: u8 = 0u8
+    pub distance: f64 = 0.0
+}
+
+/// Vanilla 1.21.1 `GameRenderer.pick`: picks the nearest block within `block_range` and nearest entity within `entity_range`.
+/// @derived net/minecraft/client/renderer/GameRenderer.pick
+pub fn game_renderer_pick(
+    world: VoxelWorld,
+    eye: [f64; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    block_range: f64,
+    entity_range: f64,
+    self_entity_id: i32 = -1,
+) -> CrosshairPick {
+    let reach = if block_range > entity_range { block_range } else { entity_range }
+    let blk = pick_seen(world, eye, yaw_deg, pitch_deg, reach)
+    let max_ent_dist = entity_range
+    if blk is .Some(h) {
+        if h.dist.to_f64() < max_ent_dist { max_ent_dist = h.dist.to_f64() }
+    }
+    let f = pitch_deg * 0.017453292f32
+    let g = -yaw_deg * 0.017453292f32
+    let flat = table_cos(f)
+    let dir = math.Vec3.new(table_sin(g) * flat, -table_sin(f), table_cos(g) * flat)
+    let eye_v = math.Vec3.new(eye[0u64].to_f32(), eye[1u64].to_f32(), eye[2u64].to_f32())
+    if raycast_entities(world, eye_v, dir, max_ent_dist.to_f32(), self_entity_id) is .Some(eh) {
+        return CrosshairPick { hit_kind: 2u8, entity_id: eh.entity_id, distance: eh.dist.to_f64() }
+    }
+    if blk is .Some(h) {
+        if h.dist.to_f64() <= block_range {
+            return CrosshairPick { hit_kind: 1u8, block_x: h.bx, block_y: h.by, block_z: h.bz, face: h.face_id.to_u8(), distance: h.dist.to_f64() }
+        }
+    }
+    CrosshairPick {}
+}
+
 /// Walks the cells between two points and meets each one's aimed shape, all in doubles so the place hit carries vanilla's bits.
 /// @derived net/minecraft/world/level/BlockGetter.traverseBlocks & net/minecraft/world/phys/AABB.clip
 pub fn pick_block(world: VoxelWorld, from: [f64; 3], to: [f64; 3]) -> Option<RaycastHit> {

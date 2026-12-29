@@ -90,6 +90,120 @@ pub fn build_outline_mesh(world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32,
     ChunkMesh { vertices, indices, raw_exposed_faces: quads, greedy_quads: quads }
 }
 
+/// A coloured 3D line segment emitted by `LevelRenderer.renderLineBox`.
+@derive(Copy)
+pub struct ColoredLineEdge {
+    pub x1: f32
+    pub y1: f32
+    pub z1: f32
+    pub x2: f32
+    pub y2: f32
+    pub z2: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+/// Emits the 12 wireframe edges of an axis-aligned box with vanilla's per-axis origin-corner tinting.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderLineBox
+pub fn render_line_box(
+    min_x: f64, min_y: f64, min_z: f64,
+    max_x: f64, max_y: f64, max_z: f64,
+    r: f32, g: f32, b: f32, a: f32,
+    r2: f32, g2: f32, b2: f32,
+    mut out: Vec<ColoredLineEdge>,
+) {
+    let (f0, f1, f2) = (min_x.to_f32(), min_y.to_f32(), min_z.to_f32())
+    let (f3, f4, f5) = (max_x.to_f32(), max_y.to_f32(), max_z.to_f32())
+    out.push(ColoredLineEdge { x1: f0, y1: f1, z1: f2, x2: f3, y2: f1, z2: f2, r, g: g2, b: b2, a })
+    out.push(ColoredLineEdge { x1: f0, y1: f1, z1: f2, x2: f0, y2: f4, z2: f2, r: r2, g, b: b2, a })
+    out.push(ColoredLineEdge { x1: f0, y1: f1, z1: f2, x2: f0, y2: f1, z2: f5, r: r2, g: g2, b, a })
+    out.push(ColoredLineEdge { x1: f3, y1: f1, z1: f2, x2: f3, y2: f4, z2: f2, r, g, b, a })
+    out.push(ColoredLineEdge { x1: f3, y1: f4, z1: f2, x2: f0, y2: f4, z2: f2, r, g, b, a })
+    out.push(ColoredLineEdge { x1: f0, y1: f4, z1: f2, x2: f0, y2: f4, z2: f5, r, g, b, a })
+    out.push(ColoredLineEdge { x1: f0, y1: f4, z1: f5, x2: f0, y2: f1, z2: f5, r, g, b, a })
+    out.push(ColoredLineEdge { x1: f0, y1: f1, z1: f5, x2: f3, y2: f1, z2: f5, r, g, b, a })
+    out.push(ColoredLineEdge { x1: f3, y1: f1, z1: f5, x2: f3, y2: f1, z2: f2, r, g, b, a })
+    out.push(ColoredLineEdge { x1: f0, y1: f4, z1: f5, x2: f3, y2: f4, z2: f5, r, g, b, a })
+    out.push(ColoredLineEdge { x1: f3, y1: f1, z1: f5, x2: f3, y2: f4, z2: f5, r, g, b, a })
+    out.push(ColoredLineEdge { x1: f3, y1: f4, z1: f2, x2: f3, y2: f4, z2: f5, r, g, b, a })
+}
+
+/// Emits vanilla's 28-vertex chained triangle-strip filled box `(x, y, z)` positions.
+/// @derived net/minecraft/client/renderer/LevelRenderer.addChainedFilledBoxVertices
+pub fn add_chained_filled_box_vertices(
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+    mut verts: Vec<f32>,
+) {
+    let pts: [(f32, f32, f32); 28] = [
+        (min_x, min_y, min_z), (min_x, min_y, min_z), (min_x, min_y, min_z),
+        (min_x, min_y, max_z), (min_x, max_y, min_z), (min_x, max_y, max_z),
+        (min_x, max_y, max_z), (min_x, min_y, max_z), (max_x, max_y, max_z),
+        (max_x, min_y, max_z), (max_x, min_y, max_z), (max_x, min_y, min_z),
+        (max_x, max_y, max_z), (max_x, max_y, min_z), (max_x, max_y, min_z),
+        (max_x, min_y, min_z), (min_x, max_y, min_z), (min_x, min_y, min_z),
+        (min_x, min_y, min_z), (max_x, min_y, min_z), (min_x, min_y, max_z),
+        (max_x, min_y, max_z), (max_x, min_y, max_z), (min_x, max_y, min_z),
+        (min_x, max_y, min_z), (min_x, max_y, max_z), (max_x, max_y, min_z),
+        (max_x, max_y, max_z),
+    ]
+    for i in 0u64..28u64 {
+        verts.push(pts[i].0)
+        verts.push(pts[i].1)
+        verts.push(pts[i].2)
+    }
+}
+
+/// Computes the exact Vanilla 1.21.1 `StructureBlockRenderer.render` bounding box wireframe edges
+/// for a structure block (`mode`: 0=SAVE, 1=LOAD; `mirror`: 0=NONE, 1=LEFT_RIGHT, 2=FRONT_BACK;
+/// `rotation`: 0=NONE, 1=CLOCKWISE_90, 2=CLOCKWISE_180, 3=COUNTERCLOCKWISE_90).
+/// @derived net/minecraft/client/renderer/blockentity/StructureBlockRenderer
+pub fn structure_block_outline_edges(
+    pos_x: i32, pos_y: i32, pos_z: i32,
+    size_x: i32, size_y: i32, size_z: i32,
+    mode: u8, mirror: u8, rotation: u8,
+    show_bounding_box: bool,
+    mut out: Vec<ColoredLineEdge>,
+) {
+    if size_x < 1 || size_y < 1 || size_z < 1 { return }
+    if mode != 0u8 && mode != 1u8 { return }
+    if mode != 0u8 && !show_bounding_box { return }
+    let ox = pos_x.to_f64()
+    let oz = pos_z.to_f64()
+    let y0 = pos_y.to_f64()
+    let y1 = y0 + size_y.to_f64()
+    let (dx, dz) = match mirror {
+        1u8 => (size_x.to_f64(), -size_z.to_f64()),
+        2u8 => (-size_x.to_f64(), size_z.to_f64()),
+        _ => (size_x.to_f64(), size_z.to_f64()),
+    }
+    let (x0, z0, x1, z1) = match rotation {
+        1u8 => {
+            let sx = if dz < 0.0 { ox } else { ox + 1.0 }
+            let sz = if dx < 0.0 { oz + 1.0 } else { oz }
+            (sx, sz, sx - dz, sz + dx)
+        }
+        2u8 => {
+            let sx = if dx < 0.0 { ox } else { ox + 1.0 }
+            let sz = if dz < 0.0 { oz } else { oz + 1.0 }
+            (sx, sz, sx - dx, sz - dz)
+        }
+        3u8 => {
+            let sx = if dz < 0.0 { ox + 1.0 } else { ox }
+            let sz = if dx < 0.0 { oz } else { oz + 1.0 }
+            (sx, sz, sx + dz, sz - dx)
+        }
+        _ => {
+            let sx = if dx < 0.0 { ox + 1.0 } else { ox }
+            let sz = if dz < 0.0 { oz + 1.0 } else { oz }
+            (sx, sz, sx + dx, sz + dz)
+        }
+    }
+    render_line_box(x0, y0, z0, x1, y1, z1, 0.9f32, 0.9f32, 0.9f32, 1.0f32, 0.5f32, 0.5f32, 0.5f32, mut out)
+}
+
 // ---- the cracks in a block ----
 
 /// Where a corner `p` of a side looking `facing` is in the picture of the cracks: a picture a block, whatever the model's own.
