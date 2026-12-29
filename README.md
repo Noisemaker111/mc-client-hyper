@@ -1,6 +1,6 @@
-# Hyper MC client: 114970 of 115131 recorded features match
+# Hyper MC client: 115177 of 115338 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`984b69f10`](https://github.com/Noisemaker111/mc-client-hyper/commit/984b69f1029368a9defc218be8625b0a270187c0), 2026-12-29 06:36 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`feea08484`](https://github.com/Noisemaker111/mc-client-hyper/commit/feea0848497bbfe4c00e7b5f47c818a92b5e2e1f), 2026-12-29 07:01 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -11,9 +11,10 @@ Written by the merge queue from the locked scorer's own output at [`984b69f10`](
 | blocks | 12018 of 12018 |
 | camera | 275 of 275 |
 | clouds | 180 of 180 |
+| controls | 187 of 187 |
 | entities | 6963 of 6963 |
 | figures | 428 of 428 |
-| handles | 188 of 188 |
+| handles | 206 of 206 |
 | hands | 4404 of 4404 |
 | level-events | 452 of 452 |
 | light | 8490 of 8490 |
@@ -29,12 +30,12 @@ Written by the merge queue from the locked scorer's own output at [`984b69f10`](
 | rainfall | 144 of 144 |
 | registries | 659 of 659 |
 | riding | 188 of 188 |
-| sends | 67 of 67 |
+| sends | 68 of 68 |
 | sign_in | 180 of 180 |
 | sky | 3542 of 3542 |
 | slots | 2720 of 2720 |
 | soundevents | 8011 of 8011 |
-| sounds | 461 of 461 |
+| sounds | 462 of 462 |
 | textures | 1950 of 1950 |
 | ui | 6720 of 6876 |
 | uses | 12106 of 12106 |
