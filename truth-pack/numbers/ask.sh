@@ -13,14 +13,29 @@ game=${MC_GAME:-$HOME/.mmt/game/1.21.1}
 cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/truth-pack-build
 mkdir -p "$cache_root/ask-classes" "$cache_root/ask-stock"
 
-jar_sig=$(stat -c '%s:%Y' "$game/client-named.jar" 2>/dev/null || stat -f '%z:%m' "$game/client-named.jar")
-javac_ver=$(javac -version 2>&1 | head -1)
-compile_hash=$({ printf '%s\n%s\n' "$javac_ver" "$jar_sig"; sha256sum "$here/ask.sh" "$here"/ask/*.java; } | sha256sum | cut -c1-20)
+# All askers compile together and call one another. Include the actual classpath,
+# shared helpers and toolchain even when a replacement preserves size and mtime.
+compile_hash=$({
+  javac -version 2>&1
+  java -version 2>&1
+  sha256sum "$here/ask.sh" "$here"/ask/*.java "$game/client-named.jar" "$game"/libs/*.jar
+} | sha256sum | cut -d' ' -f1)
 classes_cache="$cache_root/ask-classes/$compile_hash"
+work=$(mktemp -d /var/tmp/ask.XXXXXX)
+run_dir=
+part=
+cleanup() {
+  rm -rf -- "$work"
+  if [ -n "$part" ]; then rm -rf -- "$part"; fi
+  if [ -n "$run_dir" ]; then rm -rf -- "$run_dir"; fi
+}
+trap cleanup EXIT
+# Keep only complete class trees in the cache. Never let another run prune one in use.
+exec 9>"$cache_root/ask-classes.lock"
+flock 9
 if [ ! -f "$classes_cache/.compiled" ]; then
-  classes="$classes_cache.$$"
-  trap 'rm -rf "$classes"' EXIT
-  # There is no screen: the few calls to one that stand in the middle of what is asked do nothing, and what would be drawn is kept.
+  part=$(mktemp -d "$cache_root/ask-classes/.build.XXXXXX")
+  classes=$part
 mkdir -p "$classes/src"
 cat > "$classes/src/GL11.java" <<'JAVA'
 package org.lwjgl.opengl;
@@ -124,12 +139,14 @@ JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
   javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
   touch "$classes/.compiled"
-  mv "$classes" "$classes_cache" 2>/dev/null || rm -rf "$classes"
-  trap - EXIT
-  # Keep only the 4 most recent compiled class sets.
-  ls -dt "$cache_root/ask-classes"/* 2>/dev/null | tail -n +5 | xargs -r rm -rf
+  mv -T "$part" "$classes_cache"
+  part=
+  find "$cache_root/ask-classes" -mindepth 1 -maxdepth 1 -type d ! -name "$compile_hash" -mtime +2 -exec rm -rf -- {} +
 fi
-classes="$classes_cache"
+# Java writes game data and logs. Only the compiled classes can be shared.
+cp -al "$classes_cache/." "$work/" 2>/dev/null || cp -a "$classes_cache/." "$work/"
+classes=$work
+flock -u 9
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
 # Each Ask file has one entry point. Some also define helpers in the same source.
 declare -A by=()
@@ -141,33 +158,35 @@ for source in "$here"/ask/Ask*.java; do
   by[${ask%.java}]=$main
 done
 if [ "$#" = 0 ]; then set -- "${!by[@]}"; fi
-shared_helpers=()
-for f in "$here"/ask/*.java; do
-  case "${f##*/}" in Ask*.java) ;; *) shared_helpers+=("$f") ;; esac
-done
+# A hit certifies the files already in this checkout. Never overwrite a recorder's
+# changes from another run or trust a missing, partial or damaged set of answers.
+inputs=$({
+  echo "$compile_hash"
+  sha256sum "$game/client.jar" "$game"/*.json
+} | sha256sum | cut -d' ' -f1)
 for ask in "$@"; do
   main=${by[$ask]:?unknown question family}
-  stock_inputs=("$here/ask.sh" "$here/ask/Ask$ask.java" "${shared_helpers[@]}")
-  [ -f "$here/ask/Ask$ask.sh" ] && stock_inputs+=("$here/ask/Ask$ask.sh")
-  stock_hash=$({ printf '%s\n%s\n' "$javac_ver" "$jar_sig"; sha256sum "${stock_inputs[@]}"; } | sha256sum | cut -c1-20)
-  stamp_dir="$cache_root/ask-stock/${ask}-${stock_hash}"
-  if [ "$force" = "false" ] && [ -f "$stamp_dir/.ok" ]; then
-    cp -f "$stamp_dir"/*.gz "$out/" 2>/dev/null || true
+  stock_hash=$({
+    echo "$inputs"
+    case "$ask" in
+      Items) sha256sum "$out"/../stock_* ;;
+      Movement) sha256sum "$here"/../../tools/dump-movement/*.{java,sh} "$here/../../tools/client-list/list.tsv.gz" ;;
+    esac
+    if [ -f "$here/ask/Ask$ask.sh" ]; then sha256sum "$here/ask/Ask$ask.sh"; fi
+  } | sha256sum | cut -d' ' -f1)
+  stamp="$cache_root/ask-stock/$ask-$stock_hash.sha256"
+  if [ "$force" = false ] && [ -s "$stamp" ] && (cd "$out" && sha256sum --check --strict --status "$stamp"); then
     echo "$ask: cached ($stock_hash)"
     continue
   fi
   if [ -f "$here/ask/Ask$ask.sh" ]; then source "$here/ask/Ask$ask.sh"; fi
-  run_dir=$(mktemp -d /var/tmp/ask-run.XXXXXX)
-  # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
-  (cd "$run_dir" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$run_dir" "$game" "$classes" 2>&1) | grep -v '^WARNING\|^$'
-  if compgen -G "$run_dir/*.gz" >/dev/null; then
-    cp -f "$run_dir"/*.gz "$out/"
-    part_stamp="$stamp_dir.$$"
-    mkdir -p "$part_stamp"
-    cp -f "$run_dir"/*.gz "$part_stamp/"
-    touch "$part_stamp/.ok"
-    mv "$part_stamp" "$stamp_dir" 2>/dev/null || rm -rf "$part_stamp"
-    ls -dt "$cache_root/ask-stock/${ask}-"* 2>/dev/null | tail -n +3 | xargs -r rm -rf
-  fi
-  rm -rf "$run_dir"
+  # AskItems reads the stock scenes from the output directory's parent.
+  run_dir=$(mktemp -d "$out/../.ask.XXXXXX")
+  (cd "$work" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$run_dir" "$game" "$classes" 2>&1) | grep -v '^WARNING\|^$'
+  (cd "$run_dir" && sha256sum -- *.gz) > "$run_dir/outputs"
+  mv -f "$run_dir"/*.gz "$out/"
+  cp "$run_dir/outputs" "$stamp.$$"
+  mv -f "$stamp.$$" "$stamp"
+  rm -rf -- "$run_dir"
+  run_dir=
 done

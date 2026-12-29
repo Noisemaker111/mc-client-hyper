@@ -5,7 +5,6 @@
  * depend on needs the pictures; what neither reaches (the window, the sound) no family can see.
  */
 import { spawnSync } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -94,55 +93,4 @@ export function familiesTouched(root: string, base: string, numberFamilies: stri
   const screens = depends(items.filter((i) => SCREENS.test(i.file)).map((i) => i.name));
   if ([...changed].some((c) => screens.has(c) && ![...by.values()].some((s) => s.has(c)))) families.push(...drawn);
   return { families, changed: [...changed].map((c) => c.name) };
-}
-
-/** Deterministic per-family source hash covering every Blood item reachable from that family's answerer plus shared setup/manifests. */
-export function familySourceHashes(root: string, numberFamilies: string[]): Map<string, string> {
-  const clientDir = path.join(root, "blood-client", "client");
-  const askingDir = path.join(import.meta.dir, "numbers", "answer");
-  const fileLines = new Map<string, string[]>();
-  const readLines = (rel: string, abs: string) => {
-    const text = fs.readFileSync(abs, "utf8");
-    fileLines.set(rel, text.split("\n"));
-    return text;
-  };
-  const items = fs.readdirSync(clientDir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".blood") && !e.name.endsWith("_tests.blood")).map((e) => e.name).sort()
-    .flatMap((f) => itemsOf(`blood-client/client/${f}`, readLines(`blood-client/client/${f}`, path.join(clientDir, f))));
-  const answers = fs.readdirSync(askingDir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".blood")).map((e) => e.name).sort()
-    .flatMap((f) => itemsOf(f, readLines(f, path.join(askingDir, f))));
-  const allItems = [...items, ...answers];
-  const shared = crypto.createHash("sha256");
-  for (const extra of [
-    path.join(root, "blood-client", "workspace.blood"),
-    path.join(clientDir, "package.blood"),
-    path.join(clientDir, "package.lock"),
-    path.join(import.meta.dir, "numbers", "index.ts"),
-  ]) {
-    if (fs.existsSync(extra)) shared.update(path.basename(extra)).update("\0").update(fs.readFileSync(extra)).update("\0");
-  }
-  const cDir = path.join(clientDir, "c");
-  if (fs.existsSync(cDir)) {
-    const walk = (d: string) => {
-      for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-        const p = path.join(d, e.name);
-        if (e.isDirectory()) walk(p);
-        else shared.update(path.relative(cDir, p)).update("\0").update(fs.readFileSync(p)).update("\0");
-      }
-    };
-    walk(cDir);
-  }
-  const loaded = loading(items, answers, numberFamilies);
-  const sharedDigest = shared.digest("hex");
-  const itemText = (it: Item) => (fileLines.get(it.file) ?? []).slice(it.from - 1, it.to).join("\n");
-  const out = new Map<string, string>();
-  for (const f of numberFamilies) {
-    const deps = reached(allItems, [answerOf(f), routeOf(f)]);
-    const combined = [...new Set([...loaded, ...deps])].sort((a, b) =>
-      a.file.localeCompare(b.file) || a.from - b.from || a.name.localeCompare(b.name),
-    );
-    const h = crypto.createHash("sha256").update(sharedDigest).update("\0").update(f).update("\0");
-    for (const it of combined) h.update(it.file).update(":").update(it.name).update("\0").update(itemText(it)).update("\0");
-    out.set(f, h.digest("hex").slice(0, 24));
-  }
-  return out;
 }

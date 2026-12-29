@@ -29,56 +29,11 @@ export const NUMBER_FAMILIES = Object.keys(COMPARE).sort();
 
 const CACHE_ROOT = path.join(os.homedir(), ".cache", "truth-pack-build");
 const FAMILY_SCORES_DIR = path.join(CACHE_ROOT, "family-scores");
-const STOCK_HASH_CACHE = path.join(CACHE_ROOT, "stock-hashes.json");
-
-type StockHashEntry = { size: number; mtimeMs: number; sha256: string };
-let stockHashesLoaded: Record<string, StockHashEntry> | null = null;
-let stockHashesDirty = false;
-
-function loadStockHashes(): Record<string, StockHashEntry> {
-  if (stockHashesLoaded) return stockHashesLoaded;
-  try {
-    if (fs.existsSync(STOCK_HASH_CACHE)) {
-      const parsed = JSON.parse(fs.readFileSync(STOCK_HASH_CACHE, "utf8"));
-      if (parsed && typeof parsed === "object") {
-        stockHashesLoaded = parsed as Record<string, StockHashEntry>;
-        return stockHashesLoaded;
-      }
-    }
-  } catch {}
-  stockHashesLoaded = Object.create(null);
-  return stockHashesLoaded!;
-}
-
-function flushStockHashes() {
-  if (!stockHashesDirty || !stockHashesLoaded) return;
-  stockHashesDirty = false;
-  try {
-    fs.mkdirSync(CACHE_ROOT, { recursive: true });
-    const tmp = `${STOCK_HASH_CACHE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(stockHashesLoaded));
-    fs.renameSync(tmp, STOCK_HASH_CACHE);
-  } catch {}
-}
-
-function fileSha256Cached(file: string): string {
-  const st = fs.statSync(file);
-  const mtimeMs = Math.trunc(st.mtimeMs);
-  const cache = loadStockHashes();
-  const prev = cache[file];
-  if (prev && prev.size === st.size && prev.mtimeMs === mtimeMs) return prev.sha256;
-  const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-  cache[file] = { size: st.size, mtimeMs, sha256 };
-  stockHashesDirty = true;
-  return sha256;
-}
-
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
   .flatMap((e) => (e.isDirectory() ? filesUnder(path.join(dir, e.name)) : [path.join(dir, e.name)]));
 const hashOf = (files: string[]) => {
   const h = crypto.createHash("sha256");
-  for (const f of files) h.update(path.basename(f)).update("\0").update(fileSha256Cached(f)).update("\0");
-  flushStockHashes();
+  for (const f of files) h.update(path.basename(f)).update("\0").update(fs.readFileSync(f)).update("\0");
   return h.digest("hex");
 };
 /** Changes when a question, an answer or a comparison does. */
@@ -99,8 +54,7 @@ export function familyStockHash(family: string): string {
     .map((k) => path.join(RECORDED, `${family}.${k}.gz`))
     .filter((p) => fs.existsSync(p));
   const h = crypto.createHash("sha256").update(comparersHash()).update("\0").update(family).update("\0");
-  for (const f of files) h.update(path.basename(f)).update("\0").update(fileSha256Cached(f)).update("\0");
-  flushStockHashes();
+  for (const f of files) h.update(path.basename(f)).update("\0").update(fs.readFileSync(f)).update("\0");
   return h.digest("hex").slice(0, 24);
 }
 
@@ -197,20 +151,21 @@ function pruneFamilyScores(family: string, keep = 4) {
 }
 
 /** `scoreNumbers` for several families at once: comparing is all processor, so each has a thread. In the order asked. */
-export async function scoreAllNumbers(exe: string, jar: string, families: string[], familyKeys?: Map<string, string>): Promise<Report[]> {
+export async function scoreAllNumbers(exe: string, jar: string, families: string[], useCache = false): Promise<Report[]> {
   const reports = new Map<string, Report>(), todo: string[] = [];
-  const cacheFiles = new Map<string, string>();
-  const jarSt = fs.existsSync(jar) ? fs.statSync(jar) : null;
-  const jarSig = jarSt ? `${jarSt.size}:${Math.trunc(jarSt.mtimeMs)}` : "";
+  const cacheFiles = new Map<string, { cacheFile: string; fullKey: string }>();
+  // Hash the actual program once. A source-level name walk misses generated code,
+  // implicit calls, dependencies and compiler changes. Explicit executables bypass reuse.
+  const program = useCache && families.length ? hashOf([exe, jar]) : null;
   for (const family of families) {
-    const srcKey = familyKeys?.get(family);
-    if (srcKey) {
-      const fullKey = crypto.createHash("sha256").update(srcKey).update("\0").update(familyStockHash(family)).update("\0").update(jarSig).digest("hex").slice(0, 24);
+    if (program) {
+      const fullKey = crypto.createHash("sha256").update(program).update(familyStockHash(family)).digest("hex");
       const cacheFile = path.join(FAMILY_SCORES_DIR, `${family}-${fullKey}.json`);
-      cacheFiles.set(family, cacheFile);
+      cacheFiles.set(family, { cacheFile, fullKey });
       if (fs.existsSync(cacheFile)) {
         try {
-          const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as SerializedReport;
+          const { digest, report: parsed } = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+          if (crypto.createHash("sha256").update(fullKey).update(JSON.stringify(parsed)).digest("hex") !== digest) throw new Error("damaged family cache");
           if (parsed?.schema === "mc-tp-family-v1" && parsed.family === family && Array.isArray(parsed.checks) && parsed.checks.length > 0) {
             reports.set(family, deserializeReport(parsed));
             continue;
@@ -232,12 +187,15 @@ export async function scoreAllNumbers(exe: string, jar: string, families: string
           });
           const rep = Object.assign(new Report(family), said);
           reports.set(family, rep);
-          const cacheFile = cacheFiles.get(family);
-          if (cacheFile && rep.checks.size > 0 && !rep.causes.has("no answer")) {
+          const entry = cacheFiles.get(family);
+          if (entry && rep.checks.size > 0 && !rep.checks.has("no answer")) {
             try {
+              const { cacheFile, fullKey } = entry;
               fs.mkdirSync(FAMILY_SCORES_DIR, { recursive: true });
               const tmp = `${cacheFile}.${process.pid}.tmp`;
-              fs.writeFileSync(tmp, JSON.stringify(serializeReport(rep)));
+              const report = serializeReport(rep);
+              const digest = crypto.createHash("sha256").update(fullKey).update(JSON.stringify(report)).digest("hex");
+              fs.writeFileSync(tmp, JSON.stringify({ digest, report }));
               fs.renameSync(tmp, cacheFile);
               pruneFamilyScores(family, 4);
             } catch {}

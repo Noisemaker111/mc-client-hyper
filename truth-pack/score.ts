@@ -36,7 +36,7 @@ import { spawn, spawnSync } from "node:child_process";
 
 import { addAnswerer, answererHash, NUMBER_FAMILIES, numbersHash, scoreAllNumbers } from "./numbers";
 import type { Report } from "./numbers/report";
-import { familiesTouched, familySourceHashes } from "./touched";
+import { familiesTouched } from "./touched";
 
 interface FeatureResult {
   id: string;
@@ -1621,7 +1621,7 @@ async function scoreAgainstTruth(
   jarPath: string,
   filter?: ScoreFilter,
   health = new ClientHealth(),
-  familyKeys?: Map<string, string>,
+  useFamilyCache = false,
 ) {
   const wantScenes = filter?.scenes ?? new Set<string>();
   const wantFamilies = filter?.families ?? new Set<string>();
@@ -1630,13 +1630,6 @@ async function scoreAgainstTruth(
   const isFiltered = hasSceneFilter || hasFamilyFilter;
   const wantFamily = (fam: string) => !hasFamilyFilter || wantFamilies.has(fam);
 
-  const configFrames = loadLengthPrefixedFrames(path.join(wireDir, truth.config_wire.file));
-  const chunkPack = truth.chunk_pack?.file ? loadChunkPack(path.join(wireDir, truth.chunk_pack.file)) : null;
-  if (!truth.grid_pack?.file || !truth.fine_pack?.file) {
-    throw new Error("truth pack missing grid_pack or fine_pack. Re-run truth-pack/extract.ts.");
-  }
-  const gridPack = loadGridPack(path.join(wireDir, truth.grid_pack.file));
-  const finePack = loadFinePackToTemp(path.join(wireDir, truth.fine_pack.file));
   const allWorldScenes = Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire);
   const allMenuScenes = Object.entries<any>(truth.scenes).filter(([, s]) => !s.is_world);
 
@@ -1687,6 +1680,14 @@ async function scoreAgainstTruth(
     ...menuScenes.map(([name, sc]) => ({ kind: "menu" as const, name, sc })),
     ...gpRounds.map((round) => ({ kind: "gameplay" as const, name: round.name, round })),
   ];
+  // Number-only requests have no scene jobs. Nothing consumes a grid or a packet then.
+  const configFrames = jobs.length ? loadLengthPrefixedFrames(path.join(wireDir, truth.config_wire.file)) : [];
+  const chunkPack = jobs.length && truth.chunk_pack?.file ? loadChunkPack(path.join(wireDir, truth.chunk_pack.file)) : null;
+  if (!truth.grid_pack?.file || !truth.fine_pack?.file) {
+    throw new Error("truth pack missing grid_pack or fine_pack. Re-run truth-pack/extract.ts.");
+  }
+  const gridPack = jobs.length ? loadGridPack(path.join(wireDir, truth.grid_pack.file)) : new Map<string, StockGrid80x45>();
+  const finePack = jobs.length ? loadFinePackToTemp(path.join(wireDir, truth.fine_pack.file)) : null;
   // Schedule heaviest scenes first (overworld_day bench + high-chunk/packet scenes) so no straggler sits alone at the tail
   jobs.sort((a, b) => {
     const wa = a.name === "overworld_day" ? 1e9 : a.kind === "world" ? (a.sc.wire?.chunks ?? 0) * 1000 + (a.sc.wire?.packets ?? 0) : a.kind === "gameplay" ? 200000 : 0;
@@ -1703,7 +1704,7 @@ async function scoreAgainstTruth(
     if (jobs.length > 0) {
       let nextIdx = 0;
       const runJob = async (job: Job, wDir: string) => {
-        const fSlice = finePack.slices.get(job.name) ?? null;
+        const fSlice = finePack!.slices.get(job.name) ?? null;
         if (job.kind === "world") {
           const baseFrames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
           const frames = job.name === "overworld_day" ? [...baseFrames, keepAliveFrame] : baseFrames;
@@ -1772,7 +1773,7 @@ async function scoreAgainstTruth(
       await cannedCheckPromise;
     }
   } finally {
-    finePack.cleanup();
+    finePack?.cleanup();
   }
 
   const features: FeatureResult[] = [];
@@ -1993,8 +1994,9 @@ async function scoreAgainstTruth(
   // Vanilla's own numbers: what the client's code returns for the same questions.
   const numbers: Report[] = [];
   const asking = hasSceneFilter ? [] : NUMBER_FAMILIES.filter(wantFamily);
-  for (const report of await scoreAllNumbers(exe, jarPath, asking, familyKeys)) {
+  for (const report of await scoreAllNumbers(exe, jarPath, asking, useFamilyCache)) {
     const family = report.family;
+    if (report.checks.has("no answer")) stoppedLate = true;
     numbers.push(report);
     for (const [check, wrong] of report.checks) add(family, check, wrong === 0, report.why.get(check) ?? "");
   }
@@ -2123,10 +2125,10 @@ async function main() {
 
   // The same question about the same client is answered once: asked again, or by a second run beside the first, it is read back.
   if (!baseRef && !explicitExe && !explicitHeldout && !args.some((a) => a.startsWith("--verify"))) {
-    const jar = fs.statSync(jarPath);
+    const jar = fs.readFileSync(jarPath);
     const scorer = ["score.ts", "touched.ts", "recordings/stock_1_21_1_truth.json"].map((f) => fs.readFileSync(path.join(ROOT, "truth-pack", f)));
     const asked = crypto.createHash("sha256");
-    for (const part of [hashPackageSources(CLIENT_PKG_DIR), numbersHash(), ...scorer, jarPath, `${jar.size}:${jar.mtimeMs}`, JSON.stringify([args, [...filterFamilies], trunk?.commit])]) asked.update(part).update("\0");
+    for (const part of [hashPackageSources(CLIENT_PKG_DIR), numbersHash(), ...scorer, jarPath, jar, JSON.stringify([args, [...filterFamilies], trunk?.commit])]) asked.update(part).update("\0");
     const dir = path.join(os.homedir(), ".cache", "truth-pack-build", "looks");
     fs.mkdirSync(dir, { recursive: true });
     const kept = path.join(dir, `${asked.digest("hex").slice(0, 24)}.txt`);
@@ -2392,8 +2394,7 @@ async function main() {
 
   const evalExe = async (exe: string, useFamilyCache = false) => {
     phase = "running the client under test";
-    const fKeys = useFamilyCache ? familySourceHashes(ROOT, NUMBER_FAMILIES) : undefined;
-    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath, filter, health, fKeys);
+    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath, filter, health, useFamilyCache);
     let ho: { matched: number; total: number } | null = null;
     if (!pub.health.dead && heldoutPath && fs.existsSync(heldoutPath)) {
       const hoTruth = JSON.parse(fs.readFileSync(heldoutPath, "utf8"));

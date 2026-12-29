@@ -5,14 +5,12 @@ set -uo pipefail
 : "${RUNNER_TEMP:=/var/tmp}"
 script_dir=$(cd "$(dirname "$0")" && pwd)
 
-# Scope: checks.yml sets BLOOD_CLIENT / BLOOD_RUNTIME explicitly; otherwise run client always and runtime only on main or when touched.
+# The workflow marks affected packages. A direct run and the warm job cover both.
 run_client=${BLOOD_CLIENT:-}
 run_runtime=${BLOOD_RUNTIME:-}
-if [ -z "$run_client" ] && [ -z "$run_runtime" ]; then
+if [ -z "$run_client$run_runtime" ]; then
   run_client=true
-  if [ "${BLOOD_ALL:-}" = "true" ] || ! git rev-parse --verify origin/main >/dev/null 2>&1 || [ "$(git rev-parse HEAD 2>/dev/null)" = "$(git rev-parse origin/main 2>/dev/null)" ] || ! git diff --quiet origin/main...HEAD -- blood-client-runtime; then
-    run_runtime=true
-  fi
+  run_runtime=true
 fi
 
 gpu=
@@ -26,22 +24,13 @@ if [ ! -x ~/.blood/bin/blood ]; then
 fi
 export PATH="$HOME/.blood/bin:$PATH"
 
-fetch_if_needed() {
-  local stamp=".blood/.pkg-lock.sha256"
-  local cur
-  cur=$(sha256sum package.lock 2>/dev/null | awk '{print $1}')
-  if { [ -d ../.blood/pkgs ] || [ -d .blood/pkgs ]; } && [ -n "$cur" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$cur" ]; then
-    return 0
-  fi
-  blood pkg fetch && mkdir -p .blood && [ -n "$cur" ] && printf '%s\n' "$cur" > "$stamp"
-}
-
+# Blood resolves the workspace lockfile and verifies its packages in 0.04s warm.
 run_pkg() {
   local dir=$1
   local do_check=$2
   (
     cd "$dir" &&
-    fetch_if_needed &&
+    blood pkg fetch &&
     if [ "$do_check" = "true" ]; then blood check; fi &&
     BLOOD_TEST_TIMEOUT_MS=120000 blood test
   )
@@ -51,7 +40,7 @@ status=0
 if [ "$run_client" = "true" ]; then
   wait $gpu && run_pkg blood-client/client true || status=1
 fi
-if [ "$status" -eq 0 ] && [ "$run_runtime" = "true" ]; then
+if [ "$run_runtime" = "true" ]; then
   run_pkg blood-client-runtime false || status=1
 fi
 exit $status
