@@ -278,6 +278,7 @@ pub linear struct McClientConn {
     pub player_status_by_uuid: Map<str, PlayerStatus> = Map.new()
     pub tab_header: str = ""
     pub tab_footer: str = ""
+    pub proto: ProtocolExtState = ProtocolExtState {}
     pub last_error: Option<NetError>
 }
 
@@ -4564,6 +4565,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.disconnect_reason = component_said(raw)
         conn.last_error = .Some(.UnexpectedDisconnect)
         return
+    } else {
+        let _ = conn.apply_play_ext_packet(packet_id, raw)
     }
 }
 
@@ -4612,7 +4615,7 @@ pub fn McClientConn.apply_config_packet(mut conn: McClientConn, mut world: Voxel
     if packet_id == 0x0e {
         let skp = known_packs(raw)
         queue_packet(mut conn.tx, 0x07, skp.view_of(), conn.threshold, mut conn.packets_out)
-    } else if packet_id == 0x07 {
+    } else if packet_id == S2C_CONFIG_REGISTRY_DATA {
         conn.registries_received += 1u64
         take_registry(raw, mut world.registries)
         conn.container.enchantment_keys = enchantment_keys(world.registries)
@@ -4621,14 +4624,14 @@ pub fn McClientConn.apply_config_packet(mut conn: McClientConn, mut world: Voxel
         let _ = parse_registry_names_packet(raw, "minecraft:jukebox_song", mut world.jukebox_songs)
     } else if packet_id == 0x04 || packet_id == 0x05 {
         queue_packet(mut conn.tx, packet_id, raw, conn.threshold, mut conn.packets_out)
-    } else if packet_id == 0x03 {
+    } else if packet_id == S2C_CONFIG_FINISH_CONFIGURATION {
         let empty: [u8] = []
-        queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
+        queue_packet(mut conn.tx, C2S_CONFIG_FINISH_CONFIGURATION, empty, conn.threshold, mut conn.packets_out)
         conn.phase = ClientPhase.Play
     } else if packet_id == 0x02 {
         conn.disconnect_reason = component_said(raw)
         conn.last_error = .Some(.UnexpectedDisconnect)
-    } else {
+    } else if !conn.apply_config_ext_packet(packet_id, raw) {
         conn.cookie_packet(false, packet_id, raw)
     }
 }

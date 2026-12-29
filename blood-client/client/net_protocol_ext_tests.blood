@@ -1,0 +1,64 @@
+/// Tests for extended Protocol 767 configuration & play packet decoding and encoding.
+namespace voxel_client
+
+test "protocol ext tags and play packets" {
+    provide { std.sys.Host } {
+    let conn = McClientConn.offline()
+    let world = VoxelWorld.new()
+
+    // S2C_CONFIG_UPDATE_TAGS: 1 registry ("minecraft:block"), 1 tag ("minecraft:logs"), 2 ids (10, 11)
+    let tags_b = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_varint(mut tags_b, 1)
+    mc_write_string(mut tags_b, "minecraft:block")
+    mc_write_varint(mut tags_b, 1)
+    mc_write_string(mut tags_b, "minecraft:logs")
+    mc_write_varint(mut tags_b, 2)
+    mc_write_varint(mut tags_b, 10)
+    mc_write_varint(mut tags_b, 11)
+    conn.apply_config_packet(mut world, S2C_CONFIG_UPDATE_TAGS, tags_b.view_of())
+    let .Some(block_tags) = conn.proto.tags.lookup("minecraft:block") else { assert(false); return }
+    let .Some(logs) = block_tags.lookup("minecraft:logs") else { assert(false); return }
+    assert(logs.len() == 2u64 && logs[0u64] == 10 && logs[1u64] == 11)
+
+    // S2C_TICKING_STATE: 25.0f32, frozen=true
+    let tick_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_f32_be(mut tick_b, 25.0f32)
+    tick_b.push_byte(1u8)
+    conn.apply_play_packet(mut world, S2C_TICKING_STATE, tick_b.view_of())
+    assert(conn.proto.tick_rate == 25.0f32 && conn.proto.tick_frozen)
+
+    // S2C_SET_BORDER_WARNING_DELAY & DISTANCE
+    let delay_b = std.bytes.Bytes.with_capacity(4u64)
+    mc_write_varint(mut delay_b, 30)
+    conn.apply_play_packet(mut world, S2C_SET_BORDER_WARNING_DELAY, delay_b.view_of())
+    assert(conn.proto.border_warning_delay == 30)
+
+    let dist_b = std.bytes.Bytes.with_capacity(4u64)
+    mc_write_varint(mut dist_b, 12)
+    conn.apply_play_packet(mut world, S2C_SET_BORDER_WARNING_DISTANCE, dist_b.view_of())
+    assert(conn.proto.border_warning_distance == 12)
+
+    // S2C_PLAYER_COMBAT_ENTER & END
+    let empty: [u8] = []
+    conn.apply_play_packet(mut world, S2C_PLAYER_COMBAT_ENTER, empty)
+    assert(conn.proto.in_combat)
+    let dur_b = std.bytes.Bytes.with_capacity(4u64)
+    mc_write_varint(mut dur_b, 42)
+    conn.apply_play_packet(mut world, S2C_PLAYER_COMBAT_END, dur_b.view_of())
+    assert(!conn.proto.in_combat && conn.proto.last_combat_duration == 42)
+
+    // S2C_CUSTOM_PAYLOAD minecraft:brand
+    let brand_b = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_string(mut brand_b, "minecraft:brand")
+    mc_write_string(mut brand_b, "vanilla")
+    conn.apply_play_packet(mut world, S2C_CUSTOM_PAYLOAD, brand_b.view_of())
+    assert(conn.proto.server_brand == "vanilla")
+
+    // Data pack paths
+    assert(data_pack_resource_path("tags", "block/logs") == "data/minecraft/tags/block/logs.json")
+    assert(data_pack_resource_path("recipe", "minecraft:oak_planks") == "data/minecraft/recipe/oak_planks.json")
+    assert(data_pack_resource_path("advancement", "story/root") == "data/minecraft/advancement/story/root.json")
+
+    conn.close()
+    }
+}
