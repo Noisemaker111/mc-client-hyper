@@ -206,6 +206,8 @@ public class AskSends {
         for (String brand : new String[] { "vanilla", "hyper-mc" })
             say("play/custom_payload", new net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket(new net.minecraft.network.protocol.common.custom.BrandPayload(brand)), brand);
         say("play/debug_sample_subscription", new ServerboundDebugSampleSubscriptionPacket(net.minecraft.util.debugchart.RemoteDebugSampleType.TICK_TIME), 0);
+        for (int tx : new int[] { 0, 7, 1024 }) for (int[] c : CELLS)
+            say("play/block_entity_tag_query", new ServerboundBlockEntityTagQueryPacket(tx, new BlockPos(c[0], c[1], c[2])), tx, c[0], c[1], c[2]);
         for (int tx : new int[] { 0, 7, 1024 }) for (int eid : new int[] { 1, 99 })
             say("play/entity_tag_query", new ServerboundEntityTagQueryPacket(tx, eid), tx, eid);
         for (boolean locked : new boolean[] { false, true })

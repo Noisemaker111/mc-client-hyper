@@ -41,7 +41,13 @@ public class AskHandles {
     static final class Quiet extends net.minecraft.client.GameNarrator {
         Quiet() { super(null); }
         @Override public void sayNow(Component what) {}
+        @Override public void sayChat(Component what) {}
         @Override public boolean isActive() { return false; }
+    }
+    static final class QuietChat extends net.minecraft.client.gui.components.ChatComponent {
+        QuietChat() { super(null); }
+        @Override public void addMessage(Component msg) {}
+        @Override public void addMessage(Component msg, net.minecraft.network.chat.MessageSignature sig, net.minecraft.client.GuiMessageTag tag) {}
     }
     static final ByteArrayOutputStream askedBytes = new ByteArrayOutputStream(), saidBytes = new ByteArrayOutputStream();
     static final DataOutputStream asked = new DataOutputStream(askedBytes), said = new DataOutputStream(saidBytes);
@@ -483,7 +489,7 @@ public class AskHandles {
         // what the last ones took whatever the clock says, so the answer is the same every time it is asked.
         Vanilla.set(Stage.connection, ClientPacketListener.class, "chunkBatchSizeCalculator", new net.minecraft.client.multiplayer.ChunkBatchSizeCalculator());
         for (int n : new int[] { 0, 1_000_000_000, 1_000_000_000, 1_000_000_000, 0 }) {
-            say("chunk_batch_start", ClientboundChunkBatchStartPacket.INSTANCE, List::of);
+            say("chunk_batch_start", ClientboundChunkBatchStartPacket.INSTANCE, () -> List.of("started 1"));
             say("chunk_batch_finished", new ClientboundChunkBatchFinishedPacket(n), List::of);
         }
         // A fight beginning and ending changes nothing the player holds.
@@ -814,6 +820,68 @@ public class AskHandles {
         say("container_close", new ClientboundContainerClosePacket(0), () -> List.of("open 0"));
         for (var hand : net.minecraft.world.InteractionHand.values())
             say("open_book", new ClientboundOpenBookPacket(hand), () -> List.of("hand " + hand.ordinal()));
+
+        // Remaining play & configuration packets handled by the client.
+        say("block_changed_ack", new ClientboundBlockChangedAckPacket(42), () -> List.of("ack 1"));
+        say("chunks_biomes", new ClientboundChunksBiomesPacket(List.of()), () -> List.of("biomes 1"));
+        {
+            Vanilla.set(gui, Gui.class, "chat", Vanilla.blank(QuietChat.class));
+            Vanilla.set(mc, net.minecraft.client.Minecraft.class, "options", new net.minecraft.client.Options(mc, new File("/nonexistent")));
+            Vanilla.set(mc, net.minecraft.client.Minecraft.class, "reportingContext", net.minecraft.client.multiplayer.chat.report.ReportingContext.create(net.minecraft.client.multiplayer.chat.report.ReportEnvironment.local(), com.mojang.authlib.minecraft.UserApiService.OFFLINE));
+            var bound = new net.minecraft.network.chat.ChatType.Bound(
+                access.registryOrThrow(net.minecraft.core.registries.Registries.CHAT_TYPE).getHolderOrThrow(net.minecraft.network.chat.ChatType.CHAT),
+                Component.literal("Alex"), Optional.empty());
+            say("disguised_chat", new ClientboundDisguisedChatPacket(Component.literal("Hello disguised"), bound), () -> List.of("chat 1"));
+            var pchat = new ClientboundPlayerChatPacket(
+                new UUID(1, 2), 0, null,
+                new net.minecraft.network.chat.SignedMessageBody.Packed("Hello player", java.time.Instant.EPOCH, 0L, new net.minecraft.network.chat.LastSeenMessages.Packed(List.of())),
+                Component.literal("Hello player"), net.minecraft.network.chat.FilterMask.PASS_THROUGH, bound);
+            say("player_chat", pchat, () -> List.of("chat 1"));
+        }
+        {
+            var boat = new net.minecraft.world.entity.vehicle.Boat(stage, 12.5, 64.0, -7.5);
+            boat.setYRot(90f); boat.setXRot(15f);
+            say("move_vehicle", new ClientboundMoveVehiclePacket(boat), () -> List.of("at 1250 6400 -750", "yaw 9000", "pitch 1500"));
+        }
+        {
+            var light = new ClientboundLightUpdatePacket(new net.minecraft.world.level.ChunkPos(0, 0), stage.getLightEngine(), new BitSet(), new BitSet());
+            say("light_update", light, () -> List.of("light 1"));
+        }
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "recipeManager", new net.minecraft.world.item.crafting.RecipeManager(access));
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "advancements", new net.minecraft.client.multiplayer.ClientAdvancements(mc, telemetry));
+        say("update_recipes", new ClientboundUpdateRecipesPacket(List.of()), () -> List.of("recipes 0"));
+        say("recipe", new ClientboundRecipePacket(ClientboundRecipePacket.State.INIT, List.of(), List.of(), new net.minecraft.stats.RecipeBookSettings()), () -> List.of("recipe_book 1"));
+        say("place_ghost_recipe", new ClientboundPlaceGhostRecipePacket(0, new net.minecraft.world.item.crafting.RecipeHolder<>(net.minecraft.resources.ResourceLocation.withDefaultNamespace("oak_planks"), null)), () -> List.of("ghost 1"));
+        say("update_advancements", new ClientboundUpdateAdvancementsPacket(true, List.of(), Set.of(), Map.of()), () -> List.of("advancements 1"));
+        {
+            var mobA = new net.minecraft.world.entity.animal.Pig(net.minecraft.world.entity.EntityType.PIG, stage);
+            mobA.setId(901);
+            say("set_entity_link", new ClientboundSetEntityLinkPacket(mobA, null), () -> List.of("link 1"));
+        }
+        {
+            var dimType = access.registryOrThrow(net.minecraft.core.registries.Registries.DIMENSION_TYPE).getHolderOrThrow(net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD);
+            var info = new CommonPlayerSpawnInfo(dimType, net.minecraft.world.level.Level.OVERWORLD, 12345L, net.minecraft.world.level.GameType.CREATIVE, net.minecraft.world.level.GameType.SURVIVAL, false, false, Optional.empty(), 0);
+            var pkt = new ClientboundRespawnPacket(info, (byte) 0);
+            var buf = Unpooled.buffer();
+            play.codec().encode(buf, pkt);
+            var bytes = new byte[buf.readableBytes()];
+            buf.readBytes(bytes);
+            asked.writeUTF("respawn"); asked.writeShort(bytes.length); asked.write(bytes); asked.writeByte(0);
+            said.writeUTF("handles play/respawn"); said.writeByte(2); said.writeUTF("respawn 1"); said.writeUTF("mode 1");
+            cases++;
+        }
+        {
+            var xfer = new net.minecraft.network.protocol.common.ClientboundTransferPacket("play.example.com", 25565);
+            keeps = () -> List.of("transfer play.example.com 25565");
+            configuring("transfer", xfer, p -> {});
+            var buf = Unpooled.buffer();
+            play.codec().encode(buf, xfer);
+            var bytes = new byte[buf.readableBytes()];
+            buf.readBytes(bytes);
+            asked.writeUTF("transfer"); asked.writeShort(bytes.length); asked.write(bytes); asked.writeByte(0);
+            said.writeUTF("handles play/transfer"); said.writeByte(1); said.writeUTF("transfer play.example.com 25565");
+            cases++;
+        }
 
         // What a server says of itself to the list, and its ping coming back.
         for (var one : new Object[][] { { "A Server", 3, 20 }, { "", 0, 0 }, { "日本語 ✓ two\nlines", 127, 100000 } }) {
