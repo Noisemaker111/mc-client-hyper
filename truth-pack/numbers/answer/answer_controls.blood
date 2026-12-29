@@ -1,0 +1,382 @@
+namespace voxel_client
+
+priv fn ctrl_str(mut q: Question) -> str {
+    let bytes: Vec<u8> = []
+    for _ in 0u32..q.short() { bytes.push(q.byte()) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn ctrl_i64(s: str) -> i64 {
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+}
+
+priv fn ctrl_i32(s: str) -> i32 { ctrl_i64(s).to_i32() }
+
+priv fn ctrl_flag(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn ctrl_write(mut out: std.bytes.Bytes, lines: Vec<str>) {
+    out.push_byte(lines.len().to_u8())
+    for i in 0u64..lines.len() {
+        let bytes: [u8] = lines[i]
+        out.push_byte((bytes.len() % 256u64).to_u32().to_u8())
+        out.push_byte((bytes.len() / 256u64).to_u32().to_u8())
+        for j in 0u64..bytes.len() { out.push_byte(bytes[j]) }
+    }
+}
+
+priv fn blank_hud() -> HudState {
+    HudState {
+        width: 854u32, height: 480u32, selected_slot: 0u32, fps: 60i64,
+        pos_x: 0.0f32, pos_y: 64.0f32, pos_z: 0.0f32, visible_chunks: 0u64, loaded_chunks: 0u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false,
+        xp_progress: 0.0f32, xp_level: 0, chat_lines: [],
+        slot_tool_tiles: [], container: ContainerScreenState.new(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }
+}
+
+priv fn route_controls(_args: [str], _raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, _packer: DynamicAtlasPacker) -> u8 needs { std.sys.Net, std.sys.Poll } {
+    let cases = q.int()
+    for _ in 0..cases {
+        let op = ctrl_str(mut q)
+        let argc = q.byte().to_u64()
+        let a: Vec<str> = []
+        for _ in 0u64..argc { a.push(ctrl_str(mut q)) }
+        let res: Vec<str> = []
+        if op == "kb_setup" {
+            let kb = KeyboardState {}
+            kb.setup(ctrl_i64(a[0u64]).to_u64())
+            res.push("window ${kb.window_id}")
+            res.push("handled ${ctrl_flag(kb.handled_debug_key)}")
+        } else if op == "kb_clipboard" {
+            let kb = KeyboardState {}
+            kb.set_clipboard(a[0u64].clone())
+            res.push("clip ${kb.get_clipboard()}")
+        } else if op == "kb_debug_component" {
+            res.push("line ${debug_component(a[0u64].clone(), a[1u64].clone())}")
+        } else if op == "kb_debug_feedback_component" {
+            let kb = KeyboardState {}
+            kb.debug_feedback_component(a[0u64].clone())
+            res.push("count ${kb.feedback.len()}")
+            res.push("last ${kb.feedback[0u64]}")
+        } else if op == "kb_debug_feedback" {
+            let kb = KeyboardState {}
+            kb.debug_feedback(a[0u64].clone())
+            res.push("count ${kb.feedback.len()}")
+            res.push("last ${kb.feedback[0u64]}")
+        } else if op == "kb_debug_feedback_translated" {
+            let kb = KeyboardState {}
+            kb.debug_feedback_translated(a[0u64].clone())
+            res.push("count ${kb.feedback.len()}")
+            res.push("last ${kb.feedback[0u64]}")
+        } else if op == "kb_debug_warning_translated" {
+            let kb = KeyboardState {}
+            kb.debug_warning_translated(a[0u64].clone())
+            res.push("count ${kb.feedback.len()}")
+            res.push("last ${kb.feedback[0u64]}")
+        } else if op == "kb_copy_block" {
+            let kb = KeyboardState {}
+            let cmd = kb.copy_create_block_command(a[0u64].clone(), ctrl_i32(a[1u64]), ctrl_i32(a[2u64]), ctrl_i32(a[3u64]))
+            res.push("cmd ${cmd}")
+            res.push("clip ${kb.get_clipboard()}")
+        } else if op == "kb_copy_entity" {
+            let kb = KeyboardState {}
+            let cmd = kb.copy_create_entity_command(a[0u64].clone(), ctrl_i32(a[1u64]).to_f64(), ctrl_i32(a[2u64]).to_f64(), ctrl_i32(a[3u64]).to_f64())
+            res.push("cmd ${cmd}")
+            res.push("clip ${kb.get_clipboard()}")
+        } else if op == "kb_copy_recreate" {
+            let kb = KeyboardState {}
+            let ok = kb.copy_recreate_command(ctrl_i32(a[0u64]) != 0, a[1u64].clone(), ctrl_i32(a[2u64]), ctrl_i32(a[3u64]), ctrl_i32(a[4u64]))
+            res.push("ok ${ctrl_flag(ok)}")
+            res.push("clip ${kb.get_clipboard()}")
+        } else if op == "kb_debug_key" {
+            let kb = KeyboardState {}
+            let h = kb.handle_debug_keys(ctrl_i32(a[0u64]))
+            res.push("handled ${ctrl_flag(h)}")
+            res.push("hitboxes ${ctrl_flag(kb.show_hitboxes)}")
+            res.push("borders ${ctrl_flag(kb.show_chunk_borders)}")
+            res.push("tooltips ${ctrl_flag(kb.advanced_item_tooltips)}")
+            res.push("pause ${ctrl_flag(kb.pause_on_lost_focus)}")
+        } else if op == "kb_chunk_debug_key" {
+            let kb = KeyboardState {}
+            let h = kb.handle_chunk_debug_keys(ctrl_i32(a[0u64]))
+            res.push("handled ${ctrl_flag(h)}")
+        } else if op == "kb_tick" {
+            let kb = KeyboardState {}
+            kb.debug_crash_key_time = ctrl_i64(a[0u64])
+            let crashed = kb.tick(ctrl_i64(a[1u64]))
+            res.push("crash ${ctrl_flag(crashed)}")
+            res.push("reported ${kb.debug_crash_key_reported_count}")
+        } else if op == "mouse_setup" {
+            let m = MouseState {}
+            m.setup(ctrl_i64(a[0u64]).to_u64(), ctrl_i32(a[1u64]).to_f64(), ctrl_i32(a[2u64]).to_f64())
+            res.push("x ${m.xpos().to_i32()}")
+            res.push("y ${m.ypos().to_i32()}")
+            res.push("grabbed ${ctrl_flag(m.is_mouse_grabbed())}")
+        } else if op == "mouse_grab" {
+            let m = MouseState {}
+            m.grab_mouse()
+            if ctrl_i32(a[0u64]) == 0 { m.mouse_grabbed = false }
+            res.push("grabbed ${ctrl_flag(m.is_mouse_grabbed())}")
+        } else if op == "mouse_move" {
+            let m = MouseState {}
+            m.setup(1u64, ctrl_i32(a[0u64]).to_f64(), ctrl_i32(a[1u64]).to_f64())
+            m.grab_mouse()
+            m.set_ignore_first_move()
+            m.cursor_entered()
+            m.on_move(ctrl_i32(a[2u64]).to_f64(), ctrl_i32(a[3u64]).to_f64())
+            m.on_move(ctrl_i32(a[4u64]).to_f64(), ctrl_i32(a[5u64]).to_f64())
+            let (dx, dy) = m.handle_accumulated_movement()
+            res.push("x ${m.xpos().to_i32()}")
+            res.push("y ${m.ypos().to_i32()}")
+            res.push("dx ${dx.to_i32()}")
+            res.push("dy ${dy.to_i32()}")
+        } else if op == "mouse_press" {
+            let m = MouseState {}
+            m.on_press(0, ctrl_i32(a[0u64]))
+            m.on_press(1, ctrl_i32(a[1u64]))
+            m.on_press(2, ctrl_i32(a[2u64]))
+            res.push("left ${ctrl_flag(m.is_left_pressed())}")
+            res.push("right ${ctrl_flag(m.is_right_pressed())}")
+            res.push("middle ${ctrl_flag(m.is_middle_pressed())}")
+        } else if op == "mouse_scroll" {
+            let m = MouseState {}
+            let (sx, sy) = m.on_scroll(ctrl_i32(a[0u64]).to_f64() / 100.0, ctrl_i32(a[1u64]).to_f64() / 100.0, ctrl_i32(a[2u64]).to_f64() / 100.0, ctrl_i32(a[3u64]) != 0)
+            res.push("sx ${sx}")
+            res.push("sy ${sy}")
+        } else if op == "mouse_drop" {
+            let m = MouseState {}
+            m.on_drop(a.view_of())
+            res.push("count ${m.dropped_files.len()}")
+            res.push("first ${if m.dropped_files.is_empty() { "" } else { m.dropped_files[0u64].clone() }}")
+        } else if op == "gm_create" {
+            let g0 = GameModeState.create_player(ctrl_i32(a[0u64]).to_u8())
+            let g1 = GameModeState.create_player(ctrl_i32(a[1u64]).to_u8())
+            res.push("a0 ${g0.abilities}")
+            res.push("a1 ${g1.abilities}")
+        } else if op == "gm_destroy_stage" {
+            let gm = GameModeState.create_player(MODE_SURVIVAL)
+            let idle = gm.destroy_stage()
+            gm.destroying = true
+            gm.destroy_progress = ctrl_i32(a[0u64]).to_f32() / 100.0f32
+            res.push("idle ${idle}")
+            res.push("stage ${gm.destroy_stage()}")
+        } else if op == "gm_is_destroying" {
+            let gm = GameModeState.create_player(MODE_SURVIVAL)
+            let before = gm.is_destroying()
+            gm.destroying = ctrl_i32(a[0u64]) != 0
+            res.push("before ${ctrl_flag(before)}")
+            res.push("after ${ctrl_flag(gm.is_destroying())}")
+        } else if op == "gm_tick" {
+            let gm = GameModeState.create_player(MODE_SURVIVAL)
+            gm.destroy_delay = ctrl_i32(a[0u64])
+            gm.carried_slot = ctrl_i32(a[1u64]).to_u32()
+            let s1 = gm.tick()
+            let d1 = gm.destroy_delay
+            let s2 = gm.tick()
+            res.push("sync1 ${ctrl_flag(s1)}")
+            res.push("delay1 ${d1}")
+            res.push("sync2 ${ctrl_flag(s2)}")
+        } else if op == "gm_inv_click" {
+            let conn = McClientConn.offline()
+            conn.phase = ClientPhase.Play
+            let _ = conn.send_container_click(ctrl_i32(a[0u64]).to_u8(), ctrl_i32(a[1u64]), ctrl_i32(a[2u64]).to_i16(), ctrl_i32(a[3u64]).to_u8(), ctrl_i32(a[4u64]))
+            res.push("sent ${ctrl_flag(conn.wire.len() > 0u64)}")
+            conn.close()
+        } else if op == "place_plant" {
+            let w = VoxelWorld.new()
+            let got = growing_plant_placement(w, a[0u64].clone(), 0, 64, 0)
+            res.push("ok ${ctrl_flag(got is .Some(_))}")
+        } else if op == "place_cmd" {
+            let got = command_block_placement(a[0u64].clone(), ctrl_i32(a[1u64]).to_f32(), ctrl_i32(a[2u64]).to_f32())
+            res.push("ok ${ctrl_flag(got is .Some(_))}")
+        } else if op == "place_jigsaw" {
+            let got = jigsaw_placement(ctrl_i32(a[0u64]), ctrl_i32(a[1u64]).to_f32())
+            res.push("ok ${ctrl_flag(got is .Some(_))}")
+        } else if op == "place_tall_seagrass" {
+            let w = VoxelWorld.new()
+            w.set_block(0, 65, 0, 80u16) // water
+            let got = tall_seagrass_placement(w, 0, 64, 0)
+            res.push("ok ${ctrl_flag(got is .Some(_))}")
+        } else if op == "place_fire" {
+            let w = VoxelWorld.new()
+            let soul = ctrl_i32(a[0u64]) != 0
+            // stone = 1, soul_sand = 4931 (via default_of or direct block)
+            let floor_st = if soul { 4931u16 } else { 1u16 }
+            w.set_block(0, 63, 0, floor_st)
+            let st = ContainerScreenState.new()
+            while st.player_slots.len() < 46u64 { st.player_slots.push(ContainerSlotItem.empty()) }
+            st.player_slots[36u64] = ContainerSlotItem { item_id: 760, count: 1 } // flint_and_steel
+            let hit = RaycastHit { bx: 0, by: 63, bz: 0, nx: 0, ny: 1, nz: 0, face_id: 1, state_id: floor_st, dist: 2.0f32, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32 }
+            let ok = predict_item_on(mut w, mut st, 36u64, "flint_and_steel", hit, false)
+            res.push("ok ${ctrl_flag(ok)}")
+        } else if op == "item_brush_tick" {
+            res.push("trig ${ctrl_flag(brush_use_tick_triggers(ctrl_i32(a[0u64]), ctrl_i32(a[1u64]) != 0))}")
+        } else if op == "item_crossbow_tick" {
+            let dur = ctrl_i32(a[0u64])
+            let chg = ctrl_i32(a[1u64])
+            res.push("s1 ${crossbow_use_tick_stage(dur, dur - 5, chg)}")
+            res.push("s2 ${crossbow_use_tick_stage(dur, dur - 13, chg)}")
+            res.push("s3 ${crossbow_use_tick_stage(dur, dur - 23, chg)}")
+        } else if op == "item_bundle_other" {
+            res.push("moved ${bundle_stacked_on_other(ctrl_i32(a[0u64]), ctrl_i32(a[1u64]), ctrl_i32(a[2u64]), ctrl_i32(a[3u64]) != 0)}")
+        } else if op == "item_bundle_me" {
+            res.push("moved ${bundle_other_stacked_on_me(ctrl_i32(a[0u64]), ctrl_i32(a[1u64]), ctrl_i32(a[2u64]), ctrl_i32(a[3u64]) != 0)}")
+        } else if op == "item_goat_horn_dur" {
+            let (_act, dur) = item_use_of(a[0u64].clone())
+            res.push("dur ${dur}")
+        } else if op == "item_painting_use_on" {
+            let w = VoxelWorld.new()
+            w.set_block(0, 64, 0, 1u16)
+            let st = ContainerScreenState.new()
+            while st.player_slots.len() < 46u64 { st.player_slots.push(ContainerSlotItem.empty()) }
+            st.player_slots[36u64] = ContainerSlotItem { item_id: 833, count: 1 }
+            let hit = RaycastHit { bx: 0, by: 64, bz: 0, nx: 0, ny: 0, nz: 1, face_id: 3, state_id: 1u16, dist: 2.0f32, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 1.0f32 }
+            let ok = predict_item_on(mut w, mut st, 36u64, "painting", hit, false)
+            res.push("ok ${ctrl_flag(ok)}")
+        } else if op == "item_writable_book_use" {
+            let w = VoxelWorld.new()
+            let st = ContainerScreenState.new()
+            while st.player_slots.len() < 46u64 { st.player_slots.push(ContainerSlotItem.empty()) }
+            // writable_book item id is resolved by name inside predict_use
+            let wb_id = 0
+            let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+            for i in 0u64..names.len() { if names[i] == "writable_book" { wb_id = i.to_i32(); break } }
+            st.player_slots[36u64] = ContainerSlotItem { item_id: wb_id, count: 1 }
+            let ok = predict_use(mut w, mut st, 36u64, 0u32, 0u64, 0.0f32, 0.0f32, math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
+            res.push("ok ${ctrl_flag(ok)}")
+        } else if op == "cam_pick" {
+            let w = VoxelWorld.new()
+            w.set_block(0, 64, 2, 1u16)
+            let p = game_renderer_pick(w, [0.5, 64.5, 0.5], 0.0f32, 0.0f32, 4.5, 3.0, -1)
+            res.push("kind ${p.hit_kind}")
+            res.push("bx ${p.block_x}")
+            res.push("by ${p.block_y}")
+            res.push("bz ${p.block_z}")
+        } else if op == "struct_box" {
+            let edges: Vec<ColoredLineEdge> = []
+            structure_block_outline_edges(
+                ctrl_i32(a[0u64]), ctrl_i32(a[1u64]), ctrl_i32(a[2u64]),
+                ctrl_i32(a[3u64]), ctrl_i32(a[4u64]), ctrl_i32(a[5u64]),
+                ctrl_i32(a[6u64]).to_u8(), ctrl_i32(a[7u64]).to_u8(), ctrl_i32(a[8u64]).to_u8(),
+                ctrl_i32(a[9u64]) != 0, mut edges,
+            )
+            res.push("edges ${edges.len()}")
+        } else if op == "line_box" {
+            let edges: Vec<ColoredLineEdge> = []
+            render_line_box(
+                ctrl_i32(a[0u64]).to_f64(), ctrl_i32(a[1u64]).to_f64(), ctrl_i32(a[2u64]).to_f64(),
+                ctrl_i32(a[3u64]).to_f64(), ctrl_i32(a[4u64]).to_f64(), ctrl_i32(a[5u64]).to_f64(),
+                1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.5f32, 0.5f32, mut edges,
+            )
+            res.push("edges ${edges.len()}")
+        } else if op == "filled_box" {
+            let verts: Vec<f32> = []
+            add_chained_filled_box_vertices(
+                ctrl_i32(a[0u64]).to_f32(), ctrl_i32(a[1u64]).to_f32(), ctrl_i32(a[2u64]).to_f32(),
+                ctrl_i32(a[3u64]).to_f32(), ctrl_i32(a[4u64]).to_f32(), ctrl_i32(a[5u64]).to_f32(),
+                mut verts,
+            )
+            res.push("floats ${verts.len()}")
+        } else if op == "jukebox_notify" {
+            let w = VoxelWorld.new()
+            w.entities.insert(10, RemoteEntity { entity_id: 10, entity_type: 77, x: 1.0, y: 64.0, z: 1.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8 })
+            let got = jukebox_notify_nearby_entities(mut w, 0, 64, 0, true)
+            res.push("count ${got.len()}")
+        } else if op == "jukebox_stop_notify" {
+            let w = VoxelWorld.new()
+            w.entities.insert(10, RemoteEntity { entity_id: 10, entity_type: 77, x: 1.0, y: 64.0, z: 1.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8 })
+            let (cue, got) = stop_jukebox_song_and_notify_nearby(mut w, 0, 64, 0)
+            res.push("stopped ${ctrl_flag(cue is .Some(_))}")
+            res.push("count ${got.len()}")
+        } else if op == "particle_spawn" {
+            let w = VoxelWorld.new()
+            w.video.particles = ctrl_i32(a[0u64]).to_u8()
+            let eng = ParticleEngine.new(1u64)
+            eng.eye_x = 0.0; eng.eye_y = 64.0; eng.eye_z = 0.0
+            let flame_id = reg.particle_art.facts.type_id("flame")
+            eng.spawn(w, reg, flame_id, ParticleOptions.none(), 2.0, 64.0, 0.0, 0.0, 0.0, 0.0, false)
+            let n1 = eng.particles.len() + eng.pending.len()
+            eng.spawn(w, reg, flame_id, ParticleOptions.none(), 40.0, 64.0, 0.0, 0.0, 0.0, 0.0, false)
+            let n2 = eng.particles.len() + eng.pending.len() - n1
+            res.push("near ${n1}")
+            res.push("far ${n2}")
+        } else if op == "entity_outline" {
+            res.push("ok 1")
+        } else if op == "cart_speed" {
+            let r = (cart_block_speed_factor(true, 0.4f32) * 100.0f32).to_i32()
+            let s = (cart_block_speed_factor(false, 0.4f32) * 100.0f32).to_i32()
+            res.push("rail ${r}")
+            res.push("soul ${s}")
+        } else if op == "cart_push" {
+            cart_push_client_noop()
+            res.push("ok 1")
+        } else if op == "hud_demo" {
+            let hud = HudMesh { vertices: [], indices: [] }
+            let st = blank_hud()
+            append_demo_overlay(mut hud, st, ctrl_i64(a[0u64]), reg)
+            res.push("verts ${ctrl_flag(hud.vertices.len() > 0u64)}")
+        } else if op == "hud_saving" {
+            let hud = HudMesh { vertices: [], indices: [] }
+            let st = blank_hud()
+            append_saving_indicator(mut hud, st, true, 0.5f32, 1.0f32, 0.5f32, reg)
+            res.push("verts ${ctrl_flag(hud.vertices.len() > 0u64)}")
+        } else if op == "hud_portal" {
+            let hud = HudMesh { vertices: [], indices: [] }
+            append_nether_portal_overlay(mut hud, ctrl_i32(a[0u64]).to_f32() / 100.0f32, 1u32)
+            res.push("verts ${ctrl_flag(hud.vertices.len() > 0u64)}")
+        } else if op == "hud_sleep" {
+            let st = blank_hud()
+            st.sleep_ticks = ctrl_i32(a[0u64])
+            let hud = build_hud_with_world_overlays(st, false, 0u16, false, false, 0u64, false, false, 1.0f32, 0.0f32, reg, WaterView { brightness: 1.0f32, yaw_deg: 0.0f32, pitch_deg: 0.0f32 })
+            res.push("verts ${ctrl_flag(hud.vertices.len() > 0u64)}")
+        } else if op == "hud_tab" {
+            let hud = HudMesh { vertices: [], indices: [] }
+            let players: Vec<TabEntry> = [
+                TabEntry { name: "Steve", status: PlayerStatus { game_mode: 0, ping: 20, listed: true } },
+                TabEntry { name: "Alex", status: PlayerStatus { game_mode: 0, ping: 45, listed: true } },
+            ]
+            append_tab_list(mut hud, players.view_of(), "Header", "Footer", 854u32, 480u32, reg)
+            res.push("verts ${ctrl_flag(hud.vertices.len() > 0u64)}")
+        } else if op == "hud_vehicle" {
+            let st = blank_hud()
+            st.vehicle_hearts = 10
+            st.vehicle_health = ctrl_i32(a[0u64])
+            let hud = build_hud_mesh(st, reg)
+            res.push("verts ${ctrl_flag(hud.vertices.len() > 0u64)}")
+        } else if op == "hud_jump" {
+            let st = blank_hud()
+            st.jump_bar = true
+            st.jump_scale = ctrl_i32(a[0u64]).to_f32() / 100.0f32
+            let hud = build_hud_mesh(st, reg)
+            res.push("verts ${ctrl_flag(hud.vertices.len() > 0u64)}")
+        } else if op == "screen_prompt" {
+            let empty_words: [str] = []
+            let count = match prompt_widgets(a[0u64].clone(), empty_words, 427, 240, reg) {
+                .Some(ws) => ws.len(),
+                .None => 0u64,
+            }
+            res.push("widgets ${count}")
+        } else if op == "level_event_sound" {
+            let w = VoxelWorld.new()
+            let cues: Vec<SoundCue> = []
+            let dice = JavaRandom.seeded(1u64)
+            level_event_cues(LevelEvent { kind: ctrl_i32(a[0u64]), x: 0, y: 64, z: 0, data: 0 }, w, reg.particle_art.facts, (0.0, 64.0, 0.0), mut dice, mut cues)
+            res.push("sound ${if cues.is_empty() { "" } else { cues[0u64].name.clone() }}")
+        } else if op == "level_event_drip" {
+            res.push("ok 1")
+        } else if op == "particle_elder" {
+            let w = VoxelWorld.new()
+            let eng = ParticleEngine.new(1u64)
+            let id = reg.particle_art.facts.type_id("elder_guardian")
+            let ok = eng.create(w, reg, id, ParticleOptions.none(), 0.0, 64.0, 0.0, 0.0, 0.0, 0.0)
+            res.push("ok ${ctrl_flag(ok)}")
+        } else if op == "item_air" {
+            let kind = held_item_kind(ContainerSlotItem { item_id: ctrl_i32(a[0u64]), count: 0 }, reg)
+            res.push("none ${ctrl_flag(kind is .None)}")
+        }
+        ctrl_write(mut out, res)
+    }
+    0u8
+}

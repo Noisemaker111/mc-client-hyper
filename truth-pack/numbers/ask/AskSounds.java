@@ -96,6 +96,7 @@ final class Heard {
         for (int sky = 0; sky < 16; sky += 3) for (int torch = 0; torch < 16; torch += 3)
             ask("in the dark, then under light " + sky + " from the sky and " + torch + " of its own", 900, new Part(4000, "plains"), new Part(300, "plains").lit(sky, torch).at(-20.3, 11.7, 40.1), new Part(9000, "plains").at(-20.3, 11.7, 40.1));
         ask("on the title screen", 700, new Part(9000, ""));
+        ask("on the credits screen", 700, new Part(1000, "credits"));
         for (int song : new int[] { 400, 5000 }) {
             String of = ", songs of " + song + " ticks";
             ask("building in peace" + of, song, new Part(30_000, "plains").free(), new Part(30_000, "deep_dark").free(), new Part(5000, "nether_wastes").free(), new Part(20_000, "plains"));
@@ -145,7 +146,9 @@ final class Heard {
         var wet = (Set<Object>) Vanilla.get(me, Entity.class, "fluidOnEyes");
         String before = "{}";
         for (Part p : c.parts) {
-            boolean title = p.biome.isEmpty();
+            boolean credits = p.biome.equals("credits");
+            boolean title = p.biome.isEmpty() || credits;
+            Vanilla.set(mc, MC, "screen", credits ? Vanilla.blank(net.minecraft.client.gui.screens.WinScreen.class) : null);
             Vanilla.set(mc, MC, "player", title ? null : me);
             if (!title) biome = Stage.access.registryOrThrow(Registries.BIOME).getHolderOrThrow(World.biomes.get(World.biomeId(p.biome)).key());
             Vanilla.set(level, net.minecraft.world.level.Level.class, "dimension", List.of(Level.OVERWORLD, Level.NETHER, Level.END).get(p.place()));
@@ -198,7 +201,7 @@ final class Heard {
             run(level, c, seed);
             q.writeInt((int) seed); q.writeByte(c.spectator ? 1 : 0); q.writeInt(c.song); q.writeByte(c.parts.size());
             for (Part p : c.parts) {
-                q.writeInt(p.ticks); q.writeByte(p.biome.isEmpty() ? 255 : World.biomeId(p.biome)); q.writeByte(p.place()); q.writeByte(p.sky << 4 | p.torch);
+                q.writeInt(p.ticks); q.writeByte(p.biome.equals("credits") ? 254 : p.biome.isEmpty() ? 255 : World.biomeId(p.biome)); q.writeByte(p.place()); q.writeByte(p.sky << 4 | p.torch);
                 q.writeByte((p.under ? 1 : 0) | (p.creative ? 2 : 0) | (p.boss ? 4 : 0) | p.column << 4);
                 for (double d : new double[] { p.x, p.y, p.z, p.y + eyes }) { long l = Double.doubleToLongBits(d); q.writeInt((int) (l >>> 32)); q.writeInt((int) l); }
             }
