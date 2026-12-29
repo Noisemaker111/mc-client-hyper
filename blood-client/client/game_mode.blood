@@ -30,6 +30,54 @@ pub fn mode_abilities(mode: u8, held: u8) -> u8 {
     else { held & 0xf0u8 }
 }
 
+/// Client-side digging and carried-slot synchronization state for `MultiPlayerGameMode`.
+pub struct GameModeState {
+    pub mode: u8 = MODE_SURVIVAL
+    pub destroying: bool = false
+    pub destroy_progress: f32 = 0.0f32
+    pub destroy_delay: i32 = 0
+    pub carried_slot: u32 = 0u32
+    pub sent_carried_slot: u32 = 0u32
+    pub abilities: u8 = 0u8
+}
+
+/// Initializes a local player's mode and ability flags for a world join.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.createPlayer
+pub fn GameModeState.create_player(mode: u8) -> GameModeState {
+    GameModeState { mode, abilities: mode_abilities(mode, 0u8) }
+}
+
+/// Current block-cracking stage (`0..9`), or `-1` when not destroying.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.getDestroyStage
+pub fn GameModeState.destroy_stage(st: GameModeState) -> i32 {
+    if !st.destroying || st.destroy_progress <= 0.0f32 { return -1 }
+    let stage = (st.destroy_progress * 10.0f32).to_i32()
+    if stage > 9 { 9 } else { stage }
+}
+
+/// Whether the local player is actively breaking a block.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.isDestroying
+pub fn GameModeState.is_destroying(st: GameModeState) -> bool { st.destroying }
+
+/// Advances per-tick destroy cooldown and reports whether the carried hotbar slot needs syncing.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.tick
+pub fn GameModeState.tick(mut st: GameModeState) -> bool {
+    if st.destroy_delay > 0 { st.destroy_delay -= 1 }
+    if st.carried_slot != st.sent_carried_slot {
+        st.sent_carried_slot = st.carried_slot
+        return true
+    }
+    false
+}
+
 test "a mode sets the abilities it gives" {
     assert mode_abilities(MODE_CREATIVE, 2u8) == 15u8 && mode_abilities(MODE_SPECTATOR, 8u8) == 7u8 && mode_abilities(MODE_SURVIVAL, 15u8) == 0u8
+    let gm = GameModeState.create_player(MODE_SURVIVAL)
+    assert !gm.is_destroying() && gm.destroy_stage() == -1
+    gm.destroying = true
+    gm.destroy_progress = 0.45f32
+    gm.destroy_delay = 2
+    gm.carried_slot = 3u32
+    assert gm.is_destroying() && gm.destroy_stage() == 4
+    assert gm.tick() && gm.destroy_delay == 1 && !gm.tick()
 }

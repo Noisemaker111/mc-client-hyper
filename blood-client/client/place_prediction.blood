@@ -37,3 +37,53 @@ pub fn predict_place(mut world: VoxelWorld, item: i32, hit: RaycastHit, yaw: f32
     }
     placed
 }
+
+/// Direction string opposite to the player's look vector (nearest 6-way axis).
+priv fn nearest_look_facing(yaw: f32, pitch: f32) -> str {
+    if pitch < -45.0f32 { return "down" }
+    if pitch > 45.0f32 { return "up" }
+    let q = (floor_f32_to_i32(yaw * 4.0f32 / 360.0f32 + 0.5f32) & 3)
+    if q == 0 { "north" } else if q == 1 { "east" } else if q == 2 { "south" } else { "west" }
+}
+
+/// Horizontal facing string from yaw.
+priv fn horizontal_look_facing(yaw: f32) -> str {
+    let q = (floor_f32_to_i32(yaw * 4.0f32 / 360.0f32 + 0.5f32) & 3)
+    if q == 0 { "south" } else if q == 1 { "west" } else if q == 2 { "north" } else { "east" }
+}
+
+/// Computes placement state for growing-plant stems (`cave_vines_plant`, `kelp_plant`, `twisting_vines_plant`, `weeping_vines_plant`).
+/// @derived net/minecraft/world/level/block/GrowingPlantBlock.getStateForPlacement
+pub fn growing_plant_placement(world: VoxelWorld, block: str, x: i32, y: i32, z: i32) -> Option<u16> {
+    let dy = if block == "kelp_plant" || block == "twisting_vines_plant" { 1 } else { -1 }
+    let ahead = short_of(world.get_block(x, y + dy, z))
+    let head = if block == "cave_vines_plant" { "cave_vines" }
+        else if block == "kelp_plant" { "kelp" }
+        else if block == "twisting_vines_plant" { "twisting_vines" }
+        else { "weeping_vines" }
+    if ahead == head || ahead == block { default_of(block) } else { default_of(head) }
+}
+
+/// Computes placement state for `command_block`, `chain_command_block`, and `repeating_command_block`.
+/// @derived net/minecraft/world/level/block/CommandBlock.getStateForPlacement
+pub fn command_block_placement(block: str, yaw: f32, pitch: f32) -> Option<u16> {
+    let base = default_of(block)?
+    .Some(with(base, "facing", nearest_look_facing(yaw, pitch)))
+}
+
+/// Computes placement `orientation` for `jigsaw` from clicked face and player horizontal facing.
+/// @derived net/minecraft/world/level/block/JigsawBlock.getStateForPlacement
+pub fn jigsaw_placement(face_id: i32, yaw: f32) -> Option<u16> {
+    let base = default_of("jigsaw")?
+    let front = if face_id == 0 { "down" } else if face_id == 1 { "up" } else if face_id == 2 { "north" } else if face_id == 3 { "south" } else if face_id == 4 { "west" } else { "east" }
+    let top = if face_id <= 1 { horizontal_look_facing(yaw) } else { "up" }
+    .Some(with(base, "orientation", "${front}_${top}"))
+}
+
+/// Computes placement state for `tall_seagrass` (requires water in the cell above).
+/// @derived net/minecraft/world/level/block/TallSeagrassBlock.getStateForPlacement
+pub fn tall_seagrass_placement(world: VoxelWorld, x: i32, y: i32, z: i32) -> Option<u16> {
+    if short_of(world.get_block(x, y + 1, z)) != "water" { return .None }
+    let base = default_of("tall_seagrass")?
+    .Some(with(base, "half", "lower"))
+}
