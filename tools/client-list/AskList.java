@@ -25,7 +25,7 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 public class AskList {
     static final TreeMap<String, String> lines = new TreeMap<>();
     static void add(String kind, String thing, String where, String proof) {
-        if (kind.equals("movement rule")) proof = "^(movement|riding|controls)\\." + quote(thing) + "(/|,)"; // vanilla's own player, on foot and riding, says which of them it came by; the others stay unasked
+        if (kind.equals("movement rule")) proof = "^(movement|riding)\\." + quote(thing) + "/"; // vanilla's own player, on foot and riding, says which of them it came by; the others stay unasked
         lines.merge(kind + "\t" + thing + "\t" + where, proof, (a, b) -> a.isEmpty() ? b : b.isEmpty() || a.equals(b) ? a : a + "|" + b);
     }
     static void add(String kind, String thing, String where) { add(kind, thing, where, ""); }
@@ -73,12 +73,6 @@ public class AskList {
         Map.entry("useItemOn", "^uses\\.block "),
         Map.entry("performUseItemOn", "^uses\\.block "),
         Map.entry("useItem", "^uses\\.item .* use, "),
-        Map.entry("destroyBlock", "^uses\\.block .* playerWillDestroy,"),
-        Map.entry("createPlayer", "^controls\\.MultiPlayerGameMode\\.createPlayer,"),
-        Map.entry("getDestroyStage", "^controls\\.MultiPlayerGameMode\\.getDestroyStage,"),
-        Map.entry("isDestroying", "^controls\\.MultiPlayerGameMode\\.isDestroying,"),
-        Map.entry("tick", "^controls\\.MultiPlayerGameMode\\.tick,"),
-        Map.entry("handleInventoryMouseClick", "^controls\\.MultiPlayerGameMode\\.handleInventoryMouseClick,"),
         Map.entry("getPlayerMode", "^handles\\.handles play/game_event, "),
         Map.entry("setLocalMode", "^handles\\.handles play/game_event, "));
 
@@ -147,7 +141,6 @@ public class AskList {
         "sends play/chat_session_update",
         "sends play/custom_payload",
         "sends play/debug_sample_subscription",
-        "sends play/block_entity_tag_query",
         "sends play/entity_tag_query",
         "sends play/lock_difficulty",
         "sends play/ping_request",
@@ -257,21 +250,7 @@ public class AskList {
         "handles play/tag_query",
         "handles play/ticking_state",
         "handles play/ticking_step",
-        "handles play/update_tags",
-        "handles configuration/transfer",
-        "handles play/block_changed_ack",
-        "handles play/chunks_biomes",
-        "handles play/disguised_chat",
-        "handles play/light_update",
-        "handles play/move_vehicle",
-        "handles play/place_ghost_recipe",
-        "handles play/player_chat",
-        "handles play/recipe",
-        "handles play/respawn",
-        "handles play/set_entity_link",
-        "handles play/transfer",
-        "handles play/update_advancements",
-        "handles play/update_recipes");
+        "handles play/update_tags");
     /** What the client sends back on its own, seen on what the handles family had it take in. */
     static final Map<String, String> REPLIED = Map.of("sends configuration/keep_alive", "configuration/keep_alive", "sends configuration/pong", "configuration/ping",
         "sends configuration/select_known_packs", "configuration/select_known_packs", "sends play/keep_alive", "play/keep_alive", "sends play/pong", "play/ping",
@@ -297,9 +276,7 @@ public class AskList {
         Map.entry("handles play/set_equipment", "^entities\\.\\w+ holding "),
         Map.entry("handles play/block_event", "^block-entities\\..* block event "),
         Map.entry("handles play/level_particles", "^particles\\.sent "),
-        Map.entry("handles play/map_item_data", "^maps\\."),
-        Map.entry("handles configuration/registry_data", "^registries\\."),
-        Map.entry("handles play/level_event", "^level-events\\."));
+        Map.entry("handles play/map_item_data", "^maps\\."));
     static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
         p.listPackets((type, n) -> {
             boolean in = type.flow() == PacketFlow.CLIENTBOUND;
@@ -366,7 +343,6 @@ public class AskList {
             for (Object b : (Set<?>) Vanilla.get(type, net.minecraft.world.level.block.entity.BlockEntityType.class, "validBlocks")) names.add(quote(id(BuiltInRegistries.BLOCK.getKey((Block) b))));
             rendered(id(BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type)), "block entity renderer", e.getValue(), (e.getKey() == net.minecraft.world.level.block.entity.BlockEntityType.END_PORTAL || e.getKey() == net.minecraft.world.level.block.entity.BlockEntityType.END_GATEWAY ? "^(block-entities|portals)" : "^block-entities") + "\\.(" + String.join("|", names) + ") ");
         }
-        layerProof.putIfAbsent("shield", "^hands\\.shield[ /]|^slots\\.shield[ /]");
         ModelLayers.getKnownLocations().forEach(l -> {
             String name = l.getModel().getPath() + (l.getLayer().equals("main") ? "" : "#" + l.getLayer());
             add("model layer", name, "net/minecraft/client/model/geom/ModelLayers", String.join("|", new TreeSet<>(List.of(layerProof.getOrDefault(name, "").split("\\|(?=\\^)")))));
@@ -433,7 +409,6 @@ public class AskList {
             if (Modifier.isStatic(f.getModifiers()) && f.getType() == net.minecraft.sounds.Music.class)
                 add("music rule", "situation " + f.getName().toLowerCase(Locale.ROOT), "net/minecraft/sounds/Musics." + f.getName(), switch (f.getName()) {
                     case "MENU" -> "^sounds\\.on the title screen/music$";
-                    case "CREDITS" -> "^sounds\\.on the credits screen/music$";
                     case "CREATIVE" -> "^sounds\\.building in peace[^/]*/music$";
                     case "END", "END_BOSS" -> "^sounds\\.to the End and back[^/]*/music$";
                     case "UNDER_WATER" -> "^sounds\\.(a dive|music that goes on under water)[^/]*/music$";
@@ -484,32 +459,16 @@ public class AskList {
         methods("sky renderer", net.minecraft.client.renderer.LevelRenderer.class, "");
         lines.keySet().removeIf(k -> k.startsWith("sky renderer\t") && !k.matches("(?i).*(sky|star|cloud|rain|snow|weather|border|outline|breaking|global|levelevent).*"));
         String[][] sky = { { "renderSnowAndRain", "^weather\\." }, { "tickRain", "^rainfall\\." }, { "renderClouds", "^clouds\\." }, { "buildClouds", "^clouds\\." }, { "playJukeboxSong", "^block-sounds\\.level event 1010/" },
-            { "stopJukeboxSong", "^block-sounds\\.level event 1011/" }, { "destroyBlockProgress", "^handles\\.handles play/block_destruction, " }, { "removeProgress", "^handles\\.handles play/block_destruction, " },
-            { "doesMobEffectBlockSky", "^sky\\..*(blindness|darkness)" }, { "getLightColor", "^light\\." }, { "renderEntity", "^entities\\." },
-            { "renderLineBox", "^controls\\.LevelRenderer\\.renderLineBox," }, { "addChainedFilledBoxVertices", "^controls\\.LevelRenderer\\.addChainedFilledBoxVertices," },
-            { "notifyNearbyEntities", "^controls\\.LevelRenderer\\.notifyNearbyEntities," }, { "stopJukeboxSongAndNotifyNearby", "^controls\\.LevelRenderer\\.stopJukeboxSongAndNotifyNearby," },
-            { "addParticle", "^controls\\.LevelRenderer\\.addParticle," }, { "addParticleInternal", "^controls\\.LevelRenderer\\.addParticleInternal," },
-            { "calculateParticleLevel", "^controls\\.LevelRenderer\\.calculateParticleLevel," }, { "doEntityOutline", "^controls\\.LevelRenderer\\.doEntityOutline," },
-            { "tick", "^controls\\.LevelRenderer\\.tick," },
             { "renderSky", "^sky\\..*/(sky|sun|moon|sunrise|stars|where the stars are|below the horizon)$" }, { "createStars", "^sky\\..*/where the stars are$" }, { "drawStars", "^sky\\..*/where the stars are$" }, { "createLightSky", "^sky\\..*/sky$" }, { "createDarkSky", "^sky\\..*/below the horizon$" }, { "renderEndSky", "^sky\\..*the_end.*/sky$" },
             { "renderHitOutline", "^overlays\\..*/outline$" }, { "renderShape", "^overlays\\..*/outline$" }, { "renderWorldBorder", "^overlays\\.the border, " }, { "levelEvent", "^level-events\\." }, { "shootParticles", "^level-events\\.level event (2000|2010) " },
             { "globalLevelEvent", "^block-sounds\\.level event (1023|1028|1038)/" } };
         for (String[] w : sky) add("sky renderer", "LevelRenderer." + w[0], "net/minecraft/client/renderer/LevelRenderer." + w[0], w[1]);
         // `PistonHeadRenderer` is asked among the pistons, not the block entities.
         add("block entity renderer", "piston", "net/minecraft/client/renderer/blockentity/PistonHeadRenderer", "^pistons\\..*how it is drawn$");
-        add("block entity renderer", "structure_block", "net/minecraft/client/renderer/blockentity/StructureBlockRenderer", "^controls\\.structure_block,");
-        add("item model", "air", "assets/minecraft/models/item/air.json", "^controls\\.item model air,");
-        add("particle", "elder_guardian", "net/minecraft/client/particle/ParticleEngine.register", "^controls\\.particle elder_guardian,");
-        add("level event", "animation_vault_activate 3015, heard", "net/minecraft/client/renderer/LevelRenderer.levelEvent", "^controls\\.level event 3015,");
-        add("level event", "dripstone_drip 1504, heard", "net/minecraft/client/renderer/LevelRenderer.levelEvent", "^controls\\.level event 1504,");
-        add("screen", "OptimizeWorldScreen", "net/minecraft/client/gui/screens/worldselection/OptimizeWorldScreen", "^controls\\.OptimizeWorldScreen,");
-        add("screen", "ShareToLanScreen", "net/minecraft/client/gui/screens/ShareToLanScreen", "^controls\\.ShareToLanScreen,");
         methods("camera effect", net.minecraft.client.renderer.GameRenderer.class, "");
         String[][] view = { { "bobView", "stride" }, { "bobHurt", "blow" }, { "tickFov", "width of the view" }, { "getFov", "width of the view" }, { "getNightVisionScale", "night vision" }, { "getDarkenWorldAmount", "a boss's darkness" },
             { "displayItemActivation", "a used totem" }, { "renderItemActivationAnimation", "a used totem" }, { "renderConfusionOverlay", "nausea" }, { "checkEntityPostEffect", "through another's eyes" } };
         for (String[] v : view) add("camera effect", "GameRenderer." + v[0], path(net.minecraft.client.renderer.GameRenderer.class) + "." + v[0], "^camera\\." + v[1] + ": ");
-        add("camera effect", "GameRenderer.renderItemInHand", path(net.minecraft.client.renderer.GameRenderer.class) + ".renderItemInHand", "^hands\\.");
-        add("camera effect", "GameRenderer.pick", path(net.minecraft.client.renderer.GameRenderer.class) + ".pick", "^controls\\.GameRenderer\\.pick,");
         lines.keySet().removeIf(k -> k.startsWith("camera effect\t") && !k.matches("(?i)camera effect\tGameRenderer\\.(getFov|tickFov|bobHurt|bobView|getNightVisionScale|getDarkenWorldAmount|displayItemActivation|renderItemActivationAnimation|renderConfusionOverlay|renderItemInHand|pick|checkEntityPostEffect)\t.*"));
     }
 
@@ -526,10 +485,8 @@ public class AskList {
         Method process = Options.class.getDeclaredMethod("processOptions", access);
         process.setAccessible(true);
         process.invoke(Vanilla.minecraft.options, visitor);
-        for (Method m : net.minecraft.client.MouseHandler.class.getDeclaredMethods()) if (!m.isSynthetic() && !m.getName().startsWith("lambda$"))
-            add("control", "MouseHandler." + m.getName(), path(net.minecraft.client.MouseHandler.class) + "." + m.getName(), "^controls\\.MouseHandler\\." + quote(m.getName()) + ",");
-        for (Method m : net.minecraft.client.KeyboardHandler.class.getDeclaredMethods()) if (!m.isSynthetic() && !m.getName().startsWith("lambda$"))
-            add("control", "KeyboardHandler." + m.getName(), path(net.minecraft.client.KeyboardHandler.class) + "." + m.getName(), "^controls\\.KeyboardHandler\\." + quote(m.getName()) + ",");
+        methods("control", net.minecraft.client.MouseHandler.class, "");
+        methods("control", net.minecraft.client.KeyboardHandler.class, "");
     }
 
     // ---- what the client does before the server says so ----
@@ -542,7 +499,7 @@ public class AskList {
             add("predicted action", "MultiPlayerGameMode." + m.getName(), path(net.minecraft.client.multiplayer.MultiPlayerGameMode.class) + "." + m.getName(), GAME_MODE.getOrDefault(m.getName(), ""));
         for (Block b : BuiltInRegistries.BLOCK) {
             String name = id(BuiltInRegistries.BLOCK.getKey(b));
-            for (String m : BLOCK_USE) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("predicted action", "block " + name + " " + m, path(own) + "." + m, "^(uses|controls)\\." + quote("block " + name + " " + m) + ","); }
+            for (String m : BLOCK_USE) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("predicted action", "block " + name + " " + m, path(own) + "." + m, "^uses\\." + quote("block " + name + " " + m) + ","); }
             for (String m : TOUCH) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("movement rule", "block " + name + " " + m, path(own) + "." + m); }
             if (b.getFriction() != 0.6f) add("movement rule", "block " + name + " friction " + b.getFriction(), "net/minecraft/world/level/block/Block.getFriction");
             if (b.getSpeedFactor() != 1f) add("movement rule", "block " + name + " speed " + b.getSpeedFactor(), "net/minecraft/world/level/block/Block.getSpeedFactor");
@@ -550,7 +507,7 @@ public class AskList {
         }
         for (var item : BuiltInRegistries.ITEM) {
             String name = id(BuiltInRegistries.ITEM.getKey(item));
-            for (String m : ITEM_USE) { Class<?> own = owner(item.getClass(), net.minecraft.world.item.Item.class, m); if (own != null) add("predicted action", "item " + name + " " + m, path(own) + "." + m, "^(uses|controls)\\." + quote("item " + name + " " + m) + ","); }
+            for (String m : ITEM_USE) { Class<?> own = owner(item.getClass(), net.minecraft.world.item.Item.class, m); if (own != null) add("predicted action", "item " + name + " " + m, path(own) + "." + m, "^uses\\." + quote("item " + name + " " + m) + ","); }
         }
         Set<String> move = Set.of(MOVE);
         for (Class<?> c : new Class<?>[] { net.minecraft.world.entity.Entity.class, net.minecraft.world.entity.LivingEntity.class, net.minecraft.world.entity.player.Player.class, net.minecraft.client.player.LocalPlayer.class, net.minecraft.world.entity.vehicle.Boat.class, net.minecraft.world.entity.vehicle.AbstractMinecart.class, net.minecraft.world.entity.animal.horse.AbstractHorse.class, net.minecraft.world.entity.animal.camel.Camel.class, net.minecraft.world.entity.animal.Pig.class, net.minecraft.world.entity.monster.Strider.class })
@@ -570,8 +527,6 @@ public class AskList {
             { "renderSpyglassOverlay", "through a spyglass" } };
         for (String[] h : hud) add("hud element", "Gui." + h[0], path(net.minecraft.client.gui.Gui.class) + "." + h[0], "^ui\\.HUD: (" + h[1] + ")");
         add("hud element", "Gui.renderVignette", path(net.minecraft.client.gui.Gui.class) + ".renderVignette", "^ui\\.HUD: .*/vignette");
-        for (String extra : new String[] { "renderDemoOverlay", "renderSavingIndicator", "renderPortalOverlay", "renderSleepOverlay", "renderTabList", "renderVehicleHealth", "renderJumpMeter" })
-            add("hud element", "Gui." + extra, path(net.minecraft.client.gui.Gui.class) + "." + extra, "^controls\\.Gui\\." + extra + ",");
         lines.keySet().removeIf(k -> k.startsWith("hud element\t") && !k.startsWith("hud element\tGui.render"));
         try (var zip = new ZipFile(jar.toFile())) {
             for (var e : zip.stream().toList()) {
@@ -596,10 +551,10 @@ public class AskList {
             else add("data pack kind", kind, "net/minecraft/resources/RegistryDataLoader");
         }
         for (var r : RegistryDataLoader.DIMENSION_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
-        add("data pack kind", "tags", "net/minecraft/tags/TagLoader", "^handles\\.handles (play|configuration)/update_tags, ");
-        add("data pack kind", "recipe", "net/minecraft/world/item/crafting/RecipeManager", "^handles\\.handles play/update_recipes, ");
+        add("data pack kind", "tags", "net/minecraft/tags/TagLoader");
+        add("data pack kind", "recipe", "net/minecraft/world/item/crafting/RecipeManager");
         add("data pack kind", "loot_table", "net/minecraft/server/ReloadableServerRegistries");
-        add("data pack kind", "advancement", "net/minecraft/server/ServerAdvancementManager", "^handles\\.handles play/update_advancements, ");
+        add("data pack kind", "advancement", "net/minecraft/server/ServerAdvancementManager");
         add("data pack kind", "function", "net/minecraft/server/ServerFunctionLibrary");
         add("data pack kind", "structure", "net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager");
     }
