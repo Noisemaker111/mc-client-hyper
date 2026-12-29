@@ -822,11 +822,62 @@ priv fn append_gateway_beam(mut mesh: ChunkMesh, mut glow: ChunkMesh, world: Vox
     push_beacon_beam_segment(mut mesh, mut glow, x.to_f32() + 0.5f32, z.to_f32() + 0.5f32, y.to_f32() - reach, y.to_f32() + reach, 0.15f32, 0.175f32, part, GATEWAY_BEAM_AT, world.beam_ticks(), r, g, b)
 }
 
+priv fn append_one_beacon_or_gateway(mut mesh: ChunkMesh, mut glow: ChunkMesh, world: VoxelWorld, bx: i32, by: i32, bz: i32, blk_st: u16) {
+    if blk_st == STATE_END_GATEWAY {
+        append_gateway_beam(mut mesh, mut glow, world, bx, by, bz)
+        return
+    }
+    if blk_st != 7_918u16 { return }
+    let b_below = world.get_block(bx, by - 1, bz)
+    if b_below != 2_091u16 && b_below != 2_092u16 && b_below != 4_276u16 && b_below != 7_665u16 && b_below != 19_447u16 { return }
+    let wx = bx.to_f32() + 0.5f32
+    let wz = bz.to_f32() + 0.5f32
+    let seg_y0 = by
+    let cur_r: u8 = 255u8
+    let cur_g: u8 = 255u8
+    let cur_b: u8 = 255u8
+    let has_tinted = false
+    let scan_top = by + 384
+    let y = by + 1
+    while y < scan_top {
+        let st = world.get_block(bx, y, bz)
+        if st == 7_918u16 {
+            if y > seg_y0 {
+                push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), y.to_f32(), 0.2f32, 0.25f32, 1.0f32, BEACON_BEAM_AT, world.beam_ticks(), cur_r, cur_g, cur_b)
+            }
+            seg_y0 = y
+            cur_r = 255u8; cur_g = 255u8; cur_b = 255u8
+            has_tinted = false
+        } else if beacon_beam_dye_rgb(st) is .Some((dr, dg, db)) {
+            let nr: u8 = if !has_tinted { dr } else { ((cur_r.to_u32() + dr.to_u32()) / 2u32).to_u8() }
+            let ng: u8 = if !has_tinted { dg } else { ((cur_g.to_u32() + dg.to_u32()) / 2u32).to_u8() }
+            let nb: u8 = if !has_tinted { db } else { ((cur_b.to_u32() + db.to_u32()) / 2u32).to_u8() }
+            if !has_tinted || nr != cur_r || ng != cur_g || nb != cur_b {
+                if y > seg_y0 {
+                    push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), y.to_f32(), 0.2f32, 0.25f32, 1.0f32, BEACON_BEAM_AT, world.beam_ticks(), cur_r, cur_g, cur_b)
+                }
+                seg_y0 = y
+                cur_r = nr; cur_g = ng; cur_b = nb
+                has_tinted = true
+            }
+        }
+        y += 1
+    }
+    push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), (seg_y0 + 1_024).to_f32(), 0.2f32, 0.25f32, 1.0f32, BEACON_BEAM_AT, world.beam_ticks(), cur_r, cur_g, cur_b)
+}
+
 /// Emits vertical 3D Beacon Beams (`BeaconRenderer.renderBeaconBeam`, `entity/beacon_beam.png`)
 /// above any `beacon` block (`7918`) found in loaded world sections, tinted per-segment through
 /// stained glass blocks/panes per `BeaconBlockEntity.tick` (`FastColor$ARGB32.average`).
 /// @derived net/minecraft/client/renderer/blockentity/BeaconRenderer.renderBeaconBeam & net/minecraft/world/level/block/entity/BeaconBlockEntity.tick
 pub fn append_beacon_beams_mesh(mut mesh: ChunkMesh, mut glow: ChunkMesh, world: VoxelWorld) {
+    if world.special_sections_ready && world.special_sections_count == world.sections.len() {
+        for i in 0u64..world.beacon_blocks.len() {
+            let (bx, by, bz, st) = world.beacon_blocks[i]
+            append_one_beacon_or_gateway(mut mesh, mut glow, world, bx, by, bz, st)
+        }
+        return
+    }
     let skeys = world.sections.keys_view()
     for si in 0u64..skeys.len() {
         let sk = skeys[si]
@@ -847,53 +898,9 @@ pub fn append_beacon_beams_mesh(mut mesh: ChunkMesh, mut glow: ChunkMesh, world:
             for lz in 0i64..16i64 {
                 for lx in 0i64..16i64 {
                     let blk_st = sec.get(lx, ly, lz)
-                    if blk_st == STATE_END_GATEWAY {
-                        append_gateway_beam(mut mesh, mut glow, world, sk.cx * 16 + lx.to_i32(), sk.sy * 16 + ly.to_i32(), sk.cz * 16 + lz.to_i32())
-                        continue
+                    if blk_st == STATE_END_GATEWAY || blk_st == 7_918u16 {
+                        append_one_beacon_or_gateway(mut mesh, mut glow, world, sk.cx * 16 + lx.to_i32(), sk.sy * 16 + ly.to_i32(), sk.cz * 16 + lz.to_i32(), blk_st)
                     }
-                    if blk_st != 7_918u16 { continue }
-                    let bx = sk.cx * 16 + lx.to_i32()
-                    let by = sk.sy * 16 + ly.to_i32()
-                    let bz = sk.cz * 16 + lz.to_i32()
-                    let b_below = world.get_block(bx, by - 1, bz)
-                    if b_below != 2_091u16 && b_below != 2_092u16 && b_below != 4_276u16 && b_below != 7_665u16 && b_below != 19_447u16 { continue }
-                    let wx = bx.to_f32() + 0.5f32
-                    let wz = bz.to_f32() + 0.5f32
-                    // The first section starts at the beacon block itself.
-                    let seg_y0 = by
-                    let cur_r: u8 = 255u8
-                    let cur_g: u8 = 255u8
-                    let cur_b: u8 = 255u8
-                    let has_tinted = false
-                    let scan_top = by + 384
-                    let y = by + 1
-                    while y < scan_top {
-                        let st = world.get_block(bx, y, bz)
-                        if st == 7_918u16 {
-                            // `BeaconBlockEntity.tick`: a beacon above starts a fresh white section.
-                            if y > seg_y0 {
-                                push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), y.to_f32(), 0.2f32, 0.25f32, 1.0f32, BEACON_BEAM_AT, world.beam_ticks(), cur_r, cur_g, cur_b)
-                            }
-                            seg_y0 = y
-                            cur_r = 255u8; cur_g = 255u8; cur_b = 255u8
-                            has_tinted = false
-                        } else if beacon_beam_dye_rgb(st) is .Some((dr, dg, db)) {
-                            let nr: u8 = if !has_tinted { dr } else { ((cur_r.to_u32() + dr.to_u32()) / 2u32).to_u8() }
-                            let ng: u8 = if !has_tinted { dg } else { ((cur_g.to_u32() + dg.to_u32()) / 2u32).to_u8() }
-                            let nb: u8 = if !has_tinted { db } else { ((cur_b.to_u32() + db.to_u32()) / 2u32).to_u8() }
-                            if !has_tinted || nr != cur_r || ng != cur_g || nb != cur_b {
-                                if y > seg_y0 {
-                                    push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), y.to_f32(), 0.2f32, 0.25f32, 1.0f32, BEACON_BEAM_AT, world.beam_ticks(), cur_r, cur_g, cur_b)
-                                }
-                                seg_y0 = y
-                                cur_r = nr; cur_g = ng; cur_b = nb
-                                has_tinted = true
-                            }
-                        }
-                        y += 1
-                    }
-                    // `BeaconRenderer.MAX_RENDER_Y = 1024`: the top section extends 1024 blocks above its base.
-                    push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), (seg_y0 + 1_024).to_f32(), 0.2f32, 0.25f32, 1.0f32, BEACON_BEAM_AT, world.beam_ticks(), cur_r, cur_g, cur_b)
                 }
             }
         }
@@ -928,6 +935,26 @@ pub fn append_slime_outer_layer_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
 /// @derived net/minecraft/client/renderer/blockentity/ShulkerBoxRenderer.render
 pub fn append_open_shulker_lids_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     if !world.shulker_box_open { return }
+    if world.special_sections_ready && world.special_sections_count == world.sections.len() {
+        for i in 0u64..world.shulker_blocks.len() {
+            let (bx, by, bz, _) = world.shulker_blocks[i]
+            let (sl, bl) = world.get_light(bx, by + 1, bz)
+            let sky8 = vanilla_light_to_u8(sl.to_f32())
+            let blk8 = vanilla_light_to_u8(bl.to_f32())
+            let x0 = bx.to_f32(); let x1 = x0 + 1.0f32
+            let y0 = by.to_f32() + 0.75f32; let y1 = by.to_f32() + 1.5f32
+            let z0 = bz.to_f32(); let z1 = z0 + 1.0f32
+            let q: u64 = 0u64
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x0, y1, z0), (x1, y1, z0), (x1, y0, z0), (x0, y0, z0), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 0, 16, 16, 12, 0.8f32, sky8, blk8, false)
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x1, y1, z1), (x0, y1, z1), (x0, y0, z1), (x1, y0, z1), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 0, 16, 16, 12, 0.8f32, sky8, blk8, false)
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x0, y1, z1), (x0, y1, z0), (x0, y0, z0), (x0, y0, z1), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 0, 16, 16, 12, 0.6f32, sky8, blk8, false)
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x1, y1, z0), (x1, y1, z1), (x1, y0, z1), (x1, y0, z0), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 0, 16, 16, 12, 0.6f32, sky8, blk8, false)
+            q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 16, 0, 16, 16, 1.0f32, sky8, blk8, false)
+            mesh.raw_exposed_faces += q
+            mesh.greedy_quads += q
+        }
+        return
+    }
     let skeys = world.sections.keys_view()
     for si in 0u64..skeys.len() {
         let sk = skeys[si]

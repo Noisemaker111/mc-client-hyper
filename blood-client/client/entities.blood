@@ -1060,9 +1060,46 @@ pub fn emit_block_entity(
     emit_skull(mut verts, mut inds, state, bname, root, sky8, blk8)
 }
 
+priv fn append_one_block_entity(mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: i32, st: u16) {
+    if st == STATE_END_PORTAL || st == STATE_END_GATEWAY { append_end_portal(mut mesh, world, reg, st, bx, by, bz); return }
+    let ticks = (bx.to_i64() * 7i64 + by.to_i64() * 9i64 + bz.to_i64() * 13i64 + world.game_time) % 100i64
+    let phase = (if ticks < 0i64 { ticks + 100i64 } else { ticks }).to_i32().to_f32() / 100.0f32
+    let (sl, bl) = world.get_light(bx, by, bz)
+    let at = mc_pack_block_pos_1211(bx, by, bz)
+    let motion = world.block_motion(at)
+    let held = BlockEntityData {}
+    if world.block_entities.lookup(at) is .Some(told) { held = told }
+    let root = Pose4.translation(bx.to_f32(), by.to_f32(), bz.to_f32())
+    // `ConduitRenderer.render`: a conduit that has slept again keeps the turn it had come to.
+    // @derived net/minecraft/world/level/block/entity/ConduitBlockEntity.getActiveRotation
+    if is_conduit(st) && world.conduits.lookup(at) is .Some(c) && !c.awake && c.turned > 0i64 {
+        root = root.mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.rot_y(c.turned.to_i32().to_f32() * -0.0375f32 * 0.0174532925f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    }
+    let sky8 = vanilla_light_to_u8(sl.to_f32())
+    let glows = reg.model_for_state(st).light_emission
+    let blk8 = vanilla_light_to_u8((if glows > bl { glows } else { bl }).to_f32())
+    let q = if is_conduit(st) && world.conduits.lookup(at) is .Some(c) && c.awake {
+        emit_awake_conduit(mut mesh.vertices, mut mesh.indices, c, world.tick_part(), world.view_yaw_deg, world.view_pitch_deg, root, sky8, blk8)
+    } else {
+        emit_block_entity(mut mesh.vertices, mut mesh.indices, st, root, phase, motion, held, sky8, blk8)
+    }
+    mesh.raw_exposed_faces += q
+    mesh.greedy_quads += q
+    let l = emit_banner_patterns(mut layers.vertices, mut layers.indices, st, root, phase, held.patterns.view_of(), sky8, blk8)
+    layers.raw_exposed_faces += l
+    layers.greedy_quads += l
+}
+
 /// Every block entity in the loaded sections, a banner's flag swaying with the game time and its position.
 /// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.render & SkullBlockRenderer.render
 pub fn append_block_entities_mesh(mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    if world.special_sections_ready && world.special_sections_count == world.sections.len() {
+        for i in 0u64..world.be_blocks.len() {
+            let (bx, by, bz, st) = world.be_blocks[i]
+            append_one_block_entity(mut mesh, mut layers, world, reg, bx, by, bz, st)
+        }
+        return
+    }
     let skeys = world.sections.keys_view()
     for si in 0u64..skeys.len() {
         let sk = skeys[si]
@@ -1084,36 +1121,7 @@ pub fn append_block_entities_mesh(mut mesh: ChunkMesh, mut layers: ChunkMesh, wo
                 for lx in 0i64..16i64 {
                     let st = sec.get(lx, ly, lz)
                     if !reg.has_block_entity(st) { continue }
-                    let bx = sk.cx * 16 + lx.to_i32()
-                    let by = sk.sy * 16 + ly.to_i32()
-                    let bz = sk.cz * 16 + lz.to_i32()
-                    if st == STATE_END_PORTAL || st == STATE_END_GATEWAY { append_end_portal(mut mesh, world, reg, st, bx, by, bz); continue }
-                    let ticks = (bx.to_i64() * 7i64 + by.to_i64() * 9i64 + bz.to_i64() * 13i64 + world.game_time) % 100i64
-                    let phase = (if ticks < 0i64 { ticks + 100i64 } else { ticks }).to_i32().to_f32() / 100.0f32
-                    let (sl, bl) = world.get_light(bx, by, bz)
-                    let at = mc_pack_block_pos_1211(bx, by, bz)
-                    let motion = world.block_motion(at)
-                    let held = BlockEntityData {}
-                    if world.block_entities.lookup(at) is .Some(told) { held = told }
-                    let root = Pose4.translation(bx.to_f32(), by.to_f32(), bz.to_f32())
-                    // `ConduitRenderer.render`: a conduit that has slept again keeps the turn it had come to.
-                    // @derived net/minecraft/world/level/block/entity/ConduitBlockEntity.getActiveRotation
-                    if is_conduit(st) && world.conduits.lookup(at) is .Some(c) && !c.awake && c.turned > 0i64 {
-                        root = root.mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.rot_y(c.turned.to_i32().to_f32() * -0.0375f32 * 0.0174532925f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-                    }
-                    let sky8 = vanilla_light_to_u8(sl.to_f32())
-                    let glows = reg.model_for_state(st).light_emission
-                    let blk8 = vanilla_light_to_u8((if glows > bl { glows } else { bl }).to_f32())
-                    let q = if is_conduit(st) && world.conduits.lookup(at) is .Some(c) && c.awake {
-                        emit_awake_conduit(mut mesh.vertices, mut mesh.indices, c, world.tick_part(), world.view_yaw_deg, world.view_pitch_deg, root, sky8, blk8)
-                    } else {
-                        emit_block_entity(mut mesh.vertices, mut mesh.indices, st, root, phase, motion, held, sky8, blk8)
-                    }
-                    mesh.raw_exposed_faces += q
-                    mesh.greedy_quads += q
-                    let l = emit_banner_patterns(mut layers.vertices, mut layers.indices, st, root, phase, held.patterns.view_of(), sky8, blk8)
-                    layers.raw_exposed_faces += l
-                    layers.greedy_quads += l
+                    append_one_block_entity(mut mesh, mut layers, world, reg, sk.cx * 16 + lx.to_i32(), sk.sy * 16 + ly.to_i32(), sk.cz * 16 + lz.to_i32(), st)
                 }
             }
         }
