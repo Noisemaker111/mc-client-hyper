@@ -36,3 +36,26 @@ test("family keys follow input bytes even when sizes and timestamps are unchange
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("refreshing the client worktree cannot release a running build", async () => {
+  const { syncTree, takeBuildTurn } = await import("./score");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "client-build-"));
+  const src = path.join(root, "source");
+  const dst = path.join(root, "work");
+  try {
+    fs.mkdirSync(src);
+    fs.mkdirSync(dst);
+    fs.writeFileSync(path.join(dst, "retired.blood"), "obsolete");
+    const release = takeBuildTurn(dst);
+    try {
+      syncTree(src, dst);
+      expect(fs.existsSync(path.join(dst, "retired.blood"))).toBe(false);
+      expect(fs.readFileSync(dst + ".building.pid", "utf8")).toBe(String(process.pid));
+    } finally {
+      release();
+    }
+    expect(fs.existsSync(dst + ".building.pid")).toBe(false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

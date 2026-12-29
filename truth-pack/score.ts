@@ -1265,7 +1265,7 @@ function findClientJar(): string {
   throw new Error(`Real Minecraft 1.21.1 client.jar not found`);
 }
 
-function syncTree(src: string, dst: string) {
+export function syncTree(src: string, dst: string) {
   fs.mkdirSync(dst, { recursive: true });
   const keep = new Set<string>();
   for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
@@ -1348,6 +1348,7 @@ function pruneOldCachedBins(binsRoot: string, keep = 16) {
   try {
     const entries = fs
       .readdirSync(binsRoot, { withFileTypes: true })
+      .filter((e) => !e.name.endsWith(".pid") && !e.name.endsWith(".new") && !e.name.endsWith(".tmp"))
       .map((e) => {
         const full = path.join(binsRoot, e.name);
         return { full, mtime: fs.statSync(full).mtimeMs };
@@ -1362,12 +1363,12 @@ function pruneOldCachedBins(binsRoot: string, keep = 16) {
 /** A build takes one to three minutes, and several times that on a machine that builds for others too. */
 const BUILD_LIMIT_MS = 900_000;
 
-/**
- * Lock-free, content-addressed `blood-client` builder:
- *  - Reuses `~/.cache/truth-pack-build/bins/<srcHash>/mc-client[.exe]` with zero locks when sources match.
- *  - Isolates incremental `.blood` workspaces per worktree (and falls back to a private temp dir if
- *    a sibling process is actively compiling in the same worktree) so concurrent checks never block.
- */
+// syncTree deletes anything absent from the source. Keep ownership outside that tree.
+export function takeBuildTurn(buildDir: string) {
+  return turn(`${buildDir}.building.pid`, "another build of the client");
+}
+
+/** Reuse a finished client immediately. One process at a time updates each worktree's incremental store. */
 function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string; cached: boolean; cleanup: () => void } {
   const cacheRoot = path.join(os.homedir(), ".cache", "truth-pack-build");
   const binsRoot = path.join(cacheRoot, "bins");
@@ -1390,11 +1391,13 @@ function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string;
   // it built. A folder of its own for whoever came second compiled the whole client again.
   const buildDir = path.join(workRoot, `${slot}-${wtHash}`);
   fs.mkdirSync(buildDir, { recursive: true });
-  const done = turn(path.join(buildDir, ".building.pid"), "another build of the client");
-  if (fs.existsSync(finalExe)) { done(); return { exe: finalExe, cached: true, cleanup: () => {} }; }
+  const done = takeBuildTurn(buildDir);
 
   const tmpOut = path.join(binDir, `mc-client.${process.pid}.${Math.random().toString(36).slice(2, 7)}${ext}`).replace(/\\/g, "/");
   try {
+    if (fs.existsSync(finalExe) && fs.statSync(finalExe).size > 0) {
+      return { exe: finalExe, cached: true, cleanup: () => {} };
+    }
     syncTree(pkgDir, buildDir);
     addAnswerer(buildDir);
     const runBlood = (sub: string[]) => {
@@ -2648,7 +2651,7 @@ async function main() {
   }
 }
 
-main().catch((e) => {
+if (import.meta.main) main().catch((e) => {
   console.error(e);
   process.exit(1);
 });
