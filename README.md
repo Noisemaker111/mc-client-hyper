@@ -1,6 +1,6 @@
-# Hyper MC client: 115177 of 115338 recorded features match
+# Hyper MC client: 115285 of 115446 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`9ae5d9889`](https://github.com/Noisemaker111/mc-client-hyper/commit/9ae5d9889819bd0b2206591ceccf622b6c5d16ff), 2026-12-29 07:55 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`4200eee6c`](https://github.com/Noisemaker111/mc-client-hyper/commit/4200eee6c741562916998c662a2fcd51310ff583), 2026-12-29 08:03 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -11,7 +11,7 @@ Written by the merge queue from the locked scorer's own output at [`9ae5d9889`](
 | blocks | 12018 of 12018 |
 | camera | 275 of 275 |
 | clouds | 180 of 180 |
-| controls | 187 of 187 |
+| controls | 295 of 295 |
 | entities | 6963 of 6963 |
 | figures | 428 of 428 |
 | handles | 206 of 206 |
