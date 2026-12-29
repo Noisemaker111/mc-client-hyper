@@ -1,4 +1,5 @@
-/// Screens that ask or tell one thing: confirm, alert, disconnected, and the server address forms.
+/// Screens that ask or tell one thing: confirm, alert, disconnected, server address forms, world selection, world recovery, and social interactions.
+/// @derived net/minecraft/client/gui/screens/worldselection/SelectWorldScreen & net/minecraft/client/gui/screens/RecoverWorldDataScreen & net/minecraft/client/gui/screens/social/SocialInteractionsScreen
 namespace voxel_client
 
 /// `MultiLineLabel`: `text` broken into lines of at most `width` GUI pixels, at spaces and newlines.
@@ -142,14 +143,101 @@ pub fn dialog_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: Bake
     } else if name == "SelectWorldScreen" {
         out.push(centred(8, gui_w, ui_lang(reg, "selectWorld.title")))
         out.push(edit_box(cx - 100, 22, "", true))
+        for i in 0u64..words.len() {
+            let parts = words[i].split("|")
+            if parts.len() < 6u64 { continue }
+            let row_y = 52 + i.to_u32().to_i32() * 36
+            out.push(UiWidget { kind: WIDGET_ART, x: cx - 133, y: row_y, w: 32, h: 32, text: "", colour: ART_UNKNOWN_SERVER, listed: true })
+            out.push(UiWidget { kind: WIDGET_INK, x: cx - 98, y: row_y + 1, w: 0, h: 9, text: parts[1u64].clone(), colour: 0xFFFFFFu32, listed: true })
+            let ms = parse_i64_digits(parts[2u64])
+            let stamp = format_utc_stamp(ms)
+            out.push(UiWidget { kind: WIDGET_INK, x: cx - 98, y: row_y + 12, w: 0, h: 9, text: "${parts[0u64]} (${stamp})", colour: 0x808080u32, listed: true })
+            let hardcore = parts[4u64] == "true"
+            let cheats = parts[5u64] == "true"
+            let ver = ", ${ui_lang(reg, "selectWorld.version")} 1.21.1"
+            if hardcore {
+                let hc = ui_lang(reg, "gameMode.hardcore")
+                let hcw = ui_text_width(hc.clone(), reg)
+                out.push(UiWidget { kind: WIDGET_INK, x: cx - 98, y: row_y + 21, w: 0, h: 9, text: hc, colour: 0xFF0000u32, listed: true })
+                out.push(UiWidget { kind: WIDGET_INK, x: cx - 98 + hcw, y: row_y + 21, w: 0, h: 9, text: ver, colour: 0x808080u32, listed: true })
+            } else {
+                let mode_key = if parts[3u64] == "1" { "gameMode.creative" } else if parts[3u64] == "2" { "gameMode.adventure" } else if parts[3u64] == "3" { "gameMode.spectator" } else { "gameMode.survival" }
+                let info = ui_lang(reg, mode_key)
+                if cheats { info = "${info}, ${ui_lang(reg, "selectWorld.commands")}" }
+                info = "${info}${ver}"
+                out.push(UiWidget { kind: WIDGET_INK, x: cx - 98, y: row_y + 21, w: 0, h: 9, text: info, colour: 0x808080u32, listed: true })
+            }
+        }
         out.push(plain_button(cx - 154, gui_h - 52, 150, ui_lang(reg, "selectWorld.select"), false))
         out.push(UiWidget { kind: WIDGET_BUTTON, x: cx + 4, y: gui_h - 52, w: 150, h: 20, text: ui_lang(reg, "selectWorld.create"), action: ACTION_OPEN, opens: "CreateWorldScreen" })
         out.push(plain_button(cx - 154, gui_h - 28, 72, ui_lang(reg, "selectWorld.edit"), false))
         out.push(plain_button(cx - 76, gui_h - 28, 72, ui_lang(reg, "selectWorld.delete"), false))
         out.push(plain_button(cx + 4, gui_h - 28, 72, ui_lang(reg, "selectWorld.recreate"), false))
         out.push(plain_button(cx + 82, gui_h - 28, 72, ui_lang(reg, "gui.back"), true))
+    } else if name == "RecoverWorldDataScreen" {
+        let title = "§l${ui_lang(reg, "recover_world.title")}"
+        let tw = ui_text_width(title.clone(), reg)
+        out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx - tw / 2 - 1, y: 121, w: 0, h: 9, text: title })
+        let msg = ui_lang(reg, "recover_world.message").replace("%s", "§7a_world§r")
+        let lines = msg.split("\n")
+        for i in 0u64..lines.len() {
+            let lw = ui_text_width(lines[i].clone(), reg)
+            out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx - lw / 2 + 1, y: 138 + i.to_u32().to_i32() * 9, w: 0, h: 9, text: lines[i].clone() })
+        }
+        for i in 0u64..words.len() {
+            let parts = words[i].split("|")
+            if parts.len() < 3u64 { continue }
+            let stamp = format_utc_stamp(parse_i64_digits(parts[1u64]))
+            let prefix = ui_lang(reg, "recover_world.state_entry").replace("%s", "§7${stamp}§r")
+            let tail = if parts[2u64].is_empty() { "§a${ui_lang(reg, "recover_world.issue.none")}" } else { "§cjava.util.zip.ZipException: ${parts[2u64]}" }
+            out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx - 187, y: 164 + i.to_u32().to_i32() * 9, w: 0, h: 9, text: "${prefix}${tail}" })
+        }
+        out.push(plain_button(cx - 123, 190, 120, ui_lang(reg, "recover_world.bug_tracker"), true))
+        out.push(plain_button(cx + 2, 190, 120, ui_lang(reg, "recover_world.restore"), true))
+        out.push(plain_button(cx - 61, 218, 120, ui_lang(reg, "gui.back"), true))
+    } else if name == "SocialInteractionsScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "gui.socialInteractions.title"), reg))
+        let all_txt = ui_lang(reg, "gui.socialInteractions.tab_all")
+        let all_w = ui_text_width(all_txt.clone(), reg)
+        out.push(plain_button(cx - 108, 45, 73, all_txt, true))
+        out.push(UiWidget { kind: WIDGET_UNDERLINE, x: cx - 108 + (73 - all_w) / 2 - 1, y: 59, w: all_w + 1, h: 1, text: "" })
+        out.push(plain_button(cx - 34, 45, 73, ui_lang(reg, "gui.socialInteractions.tab_hidden"), true))
+        out.push(plain_button(cx + 40, 45, 73, ui_lang(reg, "gui.socialInteractions.tab_blocked"), true))
+        out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: cx - 91, y: 74, w: 200, h: 15, text: "", value: 1.0f32 })
+        out.push(plain_button(cx - 100, gui_h - 26, 200, ui_lang(reg, "gui.done"), true))
     } else {
         return .None
     }
     .Some(out)
+}
+
+priv fn parse_i64_digits(s: str) -> i64 {
+    let v = 0i64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { v = v * 10i64 + (b - 48u8).to_i64() }
+    }
+    v
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
+
+/// Formats UTC epoch milliseconds as `DD/MM/YYYY, HH:MM` (Howard Hinnant civil-from-days).
+priv fn format_utc_stamp(ms: i64) -> str {
+    let secs = ms / 1_000i64
+    let days = secs / 86_400i64
+    let rem = secs - days * 86_400i64
+    let hour = rem / 3_600i64
+    let minute = (rem - hour * 3_600i64) / 60i64
+    let z = days + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    "${two_digits(d)}/${two_digits(m)}/${year}, ${two_digits(hour)}:${two_digits(minute)}"
 }
