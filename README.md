@@ -42,4 +42,4 @@ Written by the merge queue from the locked scorer's own output at [`5fad8f08b`](
 
 Trunk is missing, and still expected to have:
 
-- framebuffer_color.spyglass_scope_overlay.fine_1x1_cell_min, since a merge that is being looked for
+- framebuffer_color.spyglass_scope_overlay.fine_1x1_cell_min, since #671
