@@ -25,13 +25,15 @@ const BESIDE = 4;
 async function compare(comparer: string, args: string[]) {
   const p = Bun.spawn(["bun", join(import.meta.dir, comparer), ...args], { stdout: "pipe", stderr: "pipe" });
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-  return { passed: (await p.exited) === 0, said: (err || out).trim().split("\n").at(-1)! };
+  const full = [out.trim(), err.trim()].filter(Boolean).join("\n");
+  const lines = full.split("\n").filter((l) => l.trim() && !/^Bun v\d/.test(l));
+  return { passed: (await p.exited) === 0, said: lines.at(-1) ?? "", full };
 }
 
 export async function run(list = steps()): Promise<Mark[]> {
   for (const comparer of new Set(list.map((s) => s.comparer).filter(Boolean))) {
     const built = await compare(comparer, ["build"]);
-    if (!built.passed) throw new Error(`${comparer} could not build: ${built.said}`);
+    if (!built.passed) throw new Error(`${comparer} could not build:\n${built.full || built.said}`);
   }
   const marks: Mark[] = list.flatMap((s) => SERVERS.map((server) => ({ step: s.step, server, passed: false, why: "nothing compares the whole step yet" })));
   const due = marks.map((m) => ({ m, comparer: list.find((s) => s.step === m.step)!.comparer })).filter((d) => d.comparer);
