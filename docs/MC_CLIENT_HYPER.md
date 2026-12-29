@@ -8,7 +8,7 @@ The Horizon Rust fork (`crates/`, `launcher/`) is frozen; what is kept, and why,
 
 Every visual check, interactive run, and benchmark runs on real Minecraft data from turn 1:
 
-- **Real JAR assets:** load official Mojang `client.jar` textures (`assets/minecraft/textures/block/*.png`, `steve.png`), `blockstates/*.json`, and `models/block/*.json` directly via `--assets <path/to/1.21.1.jar>`, `$MC_ASSETS_JAR`, or automatic local cache discovery (`~/.mmt/game/1.21.1/client.jar` and standard `.minecraft/versions/1.21.1/1.21.1.jar` paths). Keep the minimal solid-color atlas fallback strictly for isolated `blood test` runs with no JAR on disk; never present procedural placeholder textures as client visuals.
+- **Real JAR assets:** load official Mojang `client.jar` textures (`assets/minecraft/textures/block/*.png`, `steve.png`), `blockstates/*.json`, and `models/block/*.json` directly via `--assets <path/to/1.21.1.jar>`, `$MC_ASSETS_JAR`, or automatic local cache discovery (`~/.mmt/game/1.21.1/client.jar` and standard `.minecraft/versions/1.21.1/1.21.1.jar` paths). Zero procedural placeholder textures: the client fails cleanly if no real `1.21.1/client.jar` is found.
 - **Real `.mca` worlds:** connect to `mchyper-blood --world <real-world-dir>` serving real Vanilla 1.21.1 or ATM10 `.mca` region files. Verify screenshots, live DDA raycast break/place sync, and frame rates on those streamed multi-chunk worlds—never on generated fake islands or tiny mock grids.
 - **Keep proprietary data out of Git:** Mojang JARs, extracted assets, player worlds, and launcher credentials stay outside commits (`python tools/check_public_tree.py` enforces this). Keep the player's profiles and saves read-only.
 
@@ -69,4 +69,4 @@ blood build voxel_client.main -o build/voxel_client
 
 ## Horizon Rust (frozen)
 
-`crates/`, `launcher/` and `third_party/` hold the upstream Horizon client. It stays because Blood still lacks what it does: the launcher and updates, account sign-in, singleplayer, Linux and macOS, saved settings and keys, full audio, gamepads, shader and resource packs, and the mod API (see [Horizon architecture](architecture.md)). Do not add features to it. The Rust Java-mod runtime (`horizon-mmt*`, `third_party/mchyper`, `tools/hyper`) was deleted; `mc-hyper/blood-jvm/` and `blood-mod-aot/` do that work.
+`crates/`, `launcher/` and `third_party/` hold the upstream Horizon client. It stays because Blood still lacks what it does: the launcher and updates, account sign-in, singleplayer, Linux and macOS, saved settings and keys, full audio, gamepads, shader and resource packs, and the mod API. Do not add features to it. The Rust Java-mod runtime (`horizon-mmt*`, `third_party/mchyper`, `tools/hyper`) was deleted; `mc-hyper/blood-jvm/` and `blood-mod-aot/` do that work.
