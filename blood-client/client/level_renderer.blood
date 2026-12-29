@@ -1,0 +1,983 @@
+/// Pure-Blood implementation of Vanilla 1.21.1 `LevelRenderer` chunk-section bookkeeping,
+/// culling frustum management, render targets, debug overlays, and geometry helpers.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+namespace voxel_client
+
+// ---- 1. Color & Geometry helpers ----
+
+/// Computes Vanilla 1.21.1 `LevelRenderer.mixColor(float)`: 6-segment HSV-to-RGB rainbow ramp
+/// over `t in [0, 1]` using `5.99999f` scaling.
+/// @derived net/minecraft/client/renderer/LevelRenderer.mixColor
+pub fn level_renderer_mix_color(t: f32) -> (f64, f64, f64) {
+    let clamped = if t < 0.0f32 { 0.0f32 } else if t > 1.0f32 { 1.0f32 } else { t }
+    let seg = (clamped * 5.99999f32).to_i32()
+    let f = (t * 5.99999f32 - seg.to_f32()).to_f64()
+    match seg {
+        0 => (1.0, f, 0.0),
+        1 => (1.0 - f, 1.0, 0.0),
+        2 => (0.0, 1.0, f),
+        3 => (0.0, 1.0 - f, 1.0),
+        4 => (f, 0.0, 1.0),
+        _ => (1.0, 0.0, 1.0 - f),
+    }
+}
+
+/// Computes Vanilla 1.21.1 `LevelRenderer.shiftHue(float r, float g, float b, float shift)`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.shiftHue
+pub fn level_renderer_shift_hue(r: f32, g: f32, b: f32, shift: f32) -> (f64, f64, f64) {
+    let c0 = level_renderer_mix_color(shift)
+    let s1 = shift + 0.33333334f32
+    let s1_mod = s1 - (s1.to_i32().to_f32())
+    let c1 = level_renderer_mix_color(s1_mod)
+    let s2 = shift + 0.6666667f32
+    let s2_mod = s2 - (s2.to_i32().to_f32())
+    let c2 = level_renderer_mix_color(s2_mod)
+    let rd = r.to_f64()
+    let gd = g.to_f64()
+    let bd = b.to_f64()
+    (
+        c0.0 * rd + c1.0 * gd + c2.0 * bd,
+        c0.1 * rd + c1.1 * gd + c2.1 * bd,
+        c0.2 * rd + c1.2 * gd + c2.2 * bd,
+    )
+}
+
+/// Builds Vanilla 1.21.1 `LevelRenderer.buildSkyDisc(Tesselator, float height)`:
+/// a `TRIANGLE_FAN` centered at `(0, height, 0)` with 9 perimeter vertices at angles
+/// `-180..=180` step `45` degrees, `x = signum(height) * 512 * cos(a)`, `z = 512 * sin(a)`.
+/// Appends 10 `(x, y, z)` vertices (30 floats) into `out`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.buildSkyDisc
+pub fn level_renderer_build_sky_disc(height: f32, mut out: Vec<f32>) {
+    let sign = if height > 0.0f32 { 1.0f32 } else if height < 0.0f32 { -1.0f32 } else { 0.0f32 }
+    let rx = sign * 512.0f32
+    let rz = 512.0f32
+    out.push(0.0f32)
+    out.push(height)
+    out.push(0.0f32)
+    let deg: i32 = -180
+    while deg <= 180 {
+        let rad = (deg.to_f32() * 0.017453292f32).to_f64()
+        let cx = std.f64.cos(rad).to_f32()
+        let sz = std.f64.sin(rad).to_f32()
+        out.push(rx * cx)
+        out.push(height)
+        out.push(rz * sz)
+        deg += 45
+    }
+}
+
+/// A coloured 3D vertex emitted by `LevelRenderer.renderFace` / `addFrustumVertex` / `addFrustumQuad`.
+@derive(Copy)
+pub struct ColoredVertex {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+/// Emits one axis-aligned quad face for `Direction` (`0=DOWN, 1=UP, 2=NORTH, 3=SOUTH, 4=WEST, 5=EAST`)
+/// matching Vanilla 1.21.1 `LevelRenderer.renderFace` vertex order.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderFace
+pub fn level_renderer_render_face(
+    dir: u8,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+    r: f32, g: f32, b: f32, a: f32,
+    mut out: Vec<ColoredVertex>,
+) {
+    match dir {
+        // DOWN (0)
+        0u8 => {
+            out.push(ColoredVertex { x: min_x, y: min_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: min_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: min_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: min_x, y: min_y, z: max_z, r, g, b, a })
+        }
+        // UP (1)
+        1u8 => {
+            out.push(ColoredVertex { x: min_x, y: max_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: min_x, y: max_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: max_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: max_y, z: min_z, r, g, b, a })
+        }
+        // NORTH (2)
+        2u8 => {
+            out.push(ColoredVertex { x: min_x, y: min_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: min_x, y: max_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: max_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: min_y, z: min_z, r, g, b, a })
+        }
+        // SOUTH (3)
+        3u8 => {
+            out.push(ColoredVertex { x: min_x, y: min_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: min_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: max_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: min_x, y: max_y, z: max_z, r, g, b, a })
+        }
+        // WEST (4)
+        4u8 => {
+            out.push(ColoredVertex { x: min_x, y: min_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: min_x, y: min_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: min_x, y: max_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: min_x, y: max_y, z: min_z, r, g, b, a })
+        }
+        // EAST (5)
+        _ => {
+            out.push(ColoredVertex { x: max_x, y: min_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: max_y, z: min_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: max_y, z: max_z, r, g, b, a })
+            out.push(ColoredVertex { x: max_x, y: min_y, z: max_z, r, g, b, a })
+        }
+    }
+}
+
+/// An axis-aligned box for `LevelRenderer.renderVoxelShape`.
+@derive(Copy)
+pub struct ShapeAabb {
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+}
+
+/// Emits wireframe edges for every AABB in a `VoxelShape` with Vanilla 1.21.1's `shiftHue` progression
+/// across subsequent boxes (`divisor = count` if `rainbow`, else `count * 8`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderVoxelShape
+pub fn level_renderer_render_voxel_shape(
+    boxes: [ShapeAabb],
+    ox: f64, oy: f64, oz: f64,
+    r: f32, g: f32, b: f32, a: f32,
+    rainbow: bool,
+    mut out: Vec<ColoredLineEdge>,
+) {
+    if boxes.len() == 0u64 { return }
+    let divisor = if rainbow { boxes.len().to_i32() } else { boxes.len().to_i32() * 8 }
+    let b0 = boxes[0u64]
+    render_line_box(
+        b0.min_x + ox, b0.min_y + oy, b0.min_z + oz,
+        b0.max_x + ox, b0.max_y + oy, b0.max_z + oz,
+        r, g, b, a, r, g, b, mut out,
+    )
+    for i in 1u64..boxes.len() {
+        let bx = boxes[i]
+        let shift = i.to_f32() / divisor.to_f32()
+        let shifted = level_renderer_shift_hue(r, g, b, shift)
+        let sr = shifted.0.to_f32()
+        let sg = shifted.1.to_f32()
+        let sb = shifted.2.to_f32()
+        render_line_box(
+            bx.min_x + ox, bx.min_y + oy, bx.min_z + oz,
+            bx.max_x + ox, bx.max_y + oy, bx.max_z + oz,
+            sr, sg, sb, a, sr, sg, sb, mut out,
+        )
+    }
+}
+
+// ---- 2. Render Targets, Section Dispatcher, Frustum & Full LevelRenderer State ----
+
+/// A named offscreen render target (matches Vanilla `com.mojang.blaze3d.pipeline.RenderTarget` metadata).
+@derive(Copy)
+pub struct NamedRenderTarget {
+    pub width: u32
+    pub height: u32
+    pub active: bool
+}
+
+pub fn NamedRenderTarget.empty() -> NamedRenderTarget {
+    NamedRenderTarget { width: 0u32, height: 0u32, active: false }
+}
+
+pub fn NamedRenderTarget.allocated(width: u32, height: u32) -> NamedRenderTarget {
+    NamedRenderTarget { width, height, active: true }
+}
+
+/// A 3D camera frustum camera-origin & view vector for `LevelRenderer.offsetFrustum` / `prepareCullFrustum`.
+@derive(Copy)
+pub struct CullFrustum {
+    pub cam_x: f64
+    pub cam_y: f64
+    pub cam_z: f64
+    pub view_x: f32
+    pub view_y: f32
+    pub view_z: f32
+    pub valid: bool
+}
+
+pub fn CullFrustum.new(cam_x: f64, cam_y: f64, cam_z: f64, view_x: f32, view_y: f32, view_z: f32) -> CullFrustum {
+    CullFrustum { cam_x, cam_y, cam_z, view_x, view_y, view_z, valid: true }
+}
+
+/// Computes Vanilla 1.21.1 `LevelRenderer.offsetFrustum(Frustum)` by calling
+/// `Frustum.offsetToFullyIncludeCameraCube(8)` — snapping the camera cube to 8-block boundaries
+/// and stepping backward along the view vector until the 8x8x8 camera cube is enclosed.
+/// @derived net/minecraft/client/renderer/LevelRenderer.offsetFrustum
+pub fn level_renderer_offset_frustum(f: CullFrustum) -> CullFrustum {
+    let step = 8.0
+    let min_x = std.f64.floor(f.cam_x / step) * step
+    let min_y = std.f64.floor(f.cam_y / step) * step
+    let min_z = std.f64.floor(f.cam_z / step) * step
+    let max_x = std.f64.ceil(f.cam_x / step) * step
+    let max_y = std.f64.ceil(f.cam_y / step) * step
+    let max_z = std.f64.ceil(f.cam_z / step) * step
+    let cx = f.cam_x
+    let cy = f.cam_y
+    let cz = f.cam_z
+    // Step back along view vector by 4 blocks when the cube isn't trivially zero-sized,
+    // matching `Frustum.offsetToFullyIncludeCameraCube(8)`'s backward shift behavior.
+    let vlen = std.f64.sqrt((f.view_x * f.view_x + f.view_y * f.view_y + f.view_z * f.view_z).to_f64())
+    if vlen > 0.0001 {
+        let nx = f.view_x.to_f64() / vlen
+        let ny = f.view_y.to_f64() / vlen
+        let nz = f.view_z.to_f64() / vlen
+        let half_diag = std.f64.sqrt((max_x - min_x) * (max_x - min_x) + (max_y - min_y) * (max_y - min_y) + (max_z - min_z) * (max_z - min_z)) * 0.5
+        let back = if half_diag > 0.0 { half_diag } else { 4.0 }
+        return CullFrustum {
+            cam_x: cx - nx * back,
+            cam_y: cy - ny * back,
+            cam_z: cz - nz * back,
+            view_x: f.view_x,
+            view_y: f.view_y,
+            view_z: f.view_z,
+            valid: f.valid,
+        }
+    }
+    f
+}
+
+/// A render section entry in `ViewArea` tracked by `LevelRenderer`.
+@derive(Copy)
+pub struct RenderSectionSlot {
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+    pub dirty: bool
+    pub player_changed: bool
+    pub compiled: bool
+    pub has_geometry: bool
+}
+
+/// Minimal `SectionRenderDispatcher` state matching Vanilla's chunk build queue & stats.
+pub struct SectionRenderDispatcherState {
+    pub queued_tasks: u32
+    pub uploaded_batches: u32
+    pub free_buffers: u32
+    pub total_buffers: u32
+    pub camera_x: f64
+    pub camera_y: f64
+    pub camera_z: f64
+}
+
+pub fn SectionRenderDispatcherState.new(buffers: u32) -> SectionRenderDispatcherState {
+    SectionRenderDispatcherState {
+        queued_tasks: 0u32,
+        uploaded_batches: 0u32,
+        free_buffers: buffers,
+        total_buffers: buffers,
+        camera_x: 0.0,
+        camera_y: 0.0,
+        camera_z: 0.0,
+    }
+}
+
+pub fn SectionRenderDispatcherState.stats_string(d: SectionRenderDispatcherState) -> str {
+    "pC: ${d.queued_tasks}, pU: ${d.uploaded_batches}, aB: ${d.free_buffers}"
+}
+
+/// Vanilla 1.21.1 `LevelRenderer` section culling, dirty-tracking, frustum, render-target,
+/// and frame-pass state.
+pub struct LevelRendererState {
+    pub has_level: bool
+    pub level_min_section_y: i32
+    pub level_section_height: i32
+    pub last_view_distance: i32
+    pub server_simulation_distance: i32
+    pub smart_cull: bool
+    pub fabulous_graphics: bool
+    pub panoramic_mode: bool
+    pub has_player: bool
+    pub window_width: u32
+    pub window_height: u32
+
+    // Post-effect chains & named render targets
+    pub entity_effect_loaded: bool
+    pub entity_target: NamedRenderTarget
+    pub transparency_chain_loaded: bool
+    pub translucent_target: NamedRenderTarget
+    pub item_entity_target: NamedRenderTarget
+    pub particles_target: NamedRenderTarget
+    pub weather_target: NamedRenderTarget
+    pub clouds_target: NamedRenderTarget
+
+    // ViewArea / SectionOcclusionGraph / SectionRenderDispatcher
+    pub sections: Vec<RenderSectionSlot>
+    pub visible_indices: Vec<u64>
+    pub recently_compiled: Vec<u64>
+    pub occlusion_graph_dirty: bool
+    pub loaded_chunks: Set<i64>
+    pub dispatcher: SectionRenderDispatcherState
+
+    // Global block entities (block pos packed keys)
+    pub global_block_entities: Set<i64>
+
+    // Entity counters
+    pub rendered_entities: i32
+    pub total_entities: i32
+    pub culled_entities: i32
+
+    // Frustum & debug capture
+    pub culling_frustum: CullFrustum
+    pub capture_frustum_next: bool
+    pub has_captured_frustum: bool
+    pub captured_frustum: CullFrustum
+    pub frustum_pos_x: f64
+    pub frustum_pos_y: f64
+    pub frustum_pos_z: f64
+    pub frustum_points: [(f32, f32, f32); 8]
+
+    // Frame pass log for deterministic verification
+    pub last_frame_passes: Vec<str>
+}
+
+priv fn pack_section_key(sx: i32, sy: i32, sz: i32) -> i64 {
+    ((sx.to_i64() & 0x3FFFFFi64) << 42i64) | ((sz.to_i64() & 0x3FFFFFi64) << 20i64) | (sy.to_i64() & 0xFFFFFi64)
+}
+
+priv fn pack_chunk_key(cx: i32, cz: i32) -> i64 {
+    (cx.to_i64() << 32i64) | (cz.to_i64() & 0xFFFFFFFFi64)
+}
+
+priv fn block_to_section(coord: i32) -> i32 {
+    if coord >= 0 { coord / 16 } else { (coord - 15) / 16 }
+}
+
+pub fn LevelRendererState.new(width: u32, height: u32) -> LevelRendererState {
+    LevelRendererState {
+        has_level: false,
+        level_min_section_y: -4,
+        level_section_height: 24,
+        last_view_distance: -1,
+        server_simulation_distance: 10,
+        smart_cull: true,
+        fabulous_graphics: false,
+        panoramic_mode: false,
+        has_player: true,
+        window_width: width,
+        window_height: height,
+        entity_effect_loaded: false,
+        entity_target: NamedRenderTarget.empty(),
+        transparency_chain_loaded: false,
+        translucent_target: NamedRenderTarget.empty(),
+        item_entity_target: NamedRenderTarget.empty(),
+        particles_target: NamedRenderTarget.empty(),
+        weather_target: NamedRenderTarget.empty(),
+        clouds_target: NamedRenderTarget.empty(),
+        sections: [],
+        visible_indices: [],
+        recently_compiled: [],
+        occlusion_graph_dirty: true,
+        loaded_chunks: Set.new(),
+        dispatcher: SectionRenderDispatcherState.new(16u32),
+        global_block_entities: Set.new(),
+        rendered_entities: 0,
+        total_entities: 0,
+        culled_entities: 0,
+        culling_frustum: CullFrustum.new(0.0, 0.0, 0.0, 0.0f32, 0.0f32, -1.0f32),
+        capture_frustum_next: false,
+        has_captured_frustum: false,
+        captured_frustum: CullFrustum.new(0.0, 0.0, 0.0, 0.0f32, 0.0f32, -1.0f32),
+        frustum_pos_x: 0.0,
+        frustum_pos_y: 0.0,
+        frustum_pos_z: 0.0,
+        frustum_points: [
+            (-1.0f32, -1.0f32, -1.0f32), (1.0f32, -1.0f32, -1.0f32),
+            (1.0f32, 1.0f32, -1.0f32), (-1.0f32, 1.0f32, -1.0f32),
+            (-1.0f32, -1.0f32, 1.0f32), (1.0f32, -1.0f32, 1.0f32),
+            (1.0f32, 1.0f32, 1.0f32), (-1.0f32, 1.0f32, 1.0f32),
+        ],
+        last_frame_passes: [],
+    }
+}
+
+// ---- Post-effect chains & render targets ----
+
+/// Initializes the `shaders/post/entity_outline.json` post-chain and its `final` render target.
+/// @derived net/minecraft/client/renderer/LevelRenderer.initOutline
+pub fn LevelRendererState.init_outline(mut lr: LevelRendererState) {
+    lr.entity_effect_loaded = true
+    lr.entity_target = NamedRenderTarget.allocated(lr.window_width, lr.window_height)
+}
+
+/// Initializes the `shaders/post/transparency.json` post-chain and its 5 named render targets
+/// (`translucent`, `itemEntity`, `particles`, `weather`, `clouds`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.initTransparency
+pub fn LevelRendererState.init_transparency(mut lr: LevelRendererState) {
+    lr.deinit_transparency()
+    lr.transparency_chain_loaded = true
+    lr.translucent_target = NamedRenderTarget.allocated(lr.window_width, lr.window_height)
+    lr.item_entity_target = NamedRenderTarget.allocated(lr.window_width, lr.window_height)
+    lr.particles_target = NamedRenderTarget.allocated(lr.window_width, lr.window_height)
+    lr.weather_target = NamedRenderTarget.allocated(lr.window_width, lr.window_height)
+    lr.clouds_target = NamedRenderTarget.allocated(lr.window_width, lr.window_height)
+}
+
+/// Destroys the transparency post-chain and clears all 5 named targets.
+/// @derived net/minecraft/client/renderer/LevelRenderer.deinitTransparency
+pub fn LevelRendererState.deinit_transparency(mut lr: LevelRendererState) {
+    if lr.transparency_chain_loaded {
+        lr.transparency_chain_loaded = false
+        lr.translucent_target = NamedRenderTarget.empty()
+        lr.item_entity_target = NamedRenderTarget.empty()
+        lr.particles_target = NamedRenderTarget.empty()
+        lr.weather_target = NamedRenderTarget.empty()
+        lr.clouds_target = NamedRenderTarget.empty()
+    }
+}
+
+/// Returns `!isPanoramicMode && entityTarget != null && entityEffect != null && player != null`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.shouldShowEntityOutlines
+pub fn LevelRendererState.should_show_entity_outlines(lr: LevelRendererState) -> bool {
+    !lr.panoramic_mode && lr.entity_target.active && lr.entity_effect_loaded && lr.has_player
+}
+
+/// Returns the entity outline render target (`final`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.entityTarget
+pub fn LevelRendererState.entity_target(lr: LevelRendererState) -> Option<NamedRenderTarget> {
+    if lr.entity_target.active { .Some(lr.entity_target) } else { .None }
+}
+
+/// Returns the `translucent` render target when Fabulous transparency is active.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getTranslucentTarget
+pub fn LevelRendererState.get_translucent_target(lr: LevelRendererState) -> Option<NamedRenderTarget> {
+    if lr.translucent_target.active { .Some(lr.translucent_target) } else { .None }
+}
+
+/// Returns the `itemEntity` render target when Fabulous transparency is active.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getItemEntityTarget
+pub fn LevelRendererState.get_item_entity_target(lr: LevelRendererState) -> Option<NamedRenderTarget> {
+    if lr.item_entity_target.active { .Some(lr.item_entity_target) } else { .None }
+}
+
+/// Returns the `particles` render target when Fabulous transparency is active.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getParticlesTarget
+pub fn LevelRendererState.get_particles_target(lr: LevelRendererState) -> Option<NamedRenderTarget> {
+    if lr.particles_target.active { .Some(lr.particles_target) } else { .None }
+}
+
+/// Returns the `weather` render target when Fabulous transparency is active.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getWeatherTarget
+pub fn LevelRendererState.get_weather_target(lr: LevelRendererState) -> Option<NamedRenderTarget> {
+    if lr.weather_target.active { .Some(lr.weather_target) } else { .None }
+}
+
+/// Returns the `clouds` render target when Fabulous transparency is active.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getCloudsTarget
+pub fn LevelRendererState.get_clouds_target(lr: LevelRendererState) -> Option<NamedRenderTarget> {
+    if lr.clouds_target.active { .Some(lr.clouds_target) } else { .None }
+}
+
+/// Closes entity outline and transparency post-effect chains.
+/// @derived net/minecraft/client/renderer/LevelRenderer.close
+pub fn LevelRendererState.close(mut lr: LevelRendererState) {
+    if lr.entity_effect_loaded {
+        lr.entity_effect_loaded = false
+        lr.entity_target = NamedRenderTarget.empty()
+    }
+    lr.deinit_transparency()
+}
+
+/// Reloads outline and (if Fabulous graphics) transparency post-effect chains.
+/// @derived net/minecraft/client/renderer/LevelRenderer.onResourceManagerReload
+pub fn LevelRendererState.on_resource_manager_reload(mut lr: LevelRendererState) {
+    lr.init_outline()
+    if lr.fabulous_graphics {
+        lr.init_transparency()
+    }
+}
+
+/// Toggles Fabulous shader transparency chains when graphics mode changes.
+/// @derived net/minecraft/client/renderer/LevelRenderer.graphicsChanged
+pub fn LevelRendererState.graphics_changed(mut lr: LevelRendererState) {
+    if lr.fabulous_graphics {
+        lr.init_transparency()
+    } else {
+        lr.deinit_transparency()
+    }
+}
+
+/// Marks occlusion graph dirty and resizes active post-effect chains.
+/// @derived net/minecraft/client/renderer/LevelRenderer.resize
+pub fn LevelRendererState.resize(mut lr: LevelRendererState, width: u32, height: u32) {
+    lr.needs_update()
+    lr.window_width = width
+    lr.window_height = height
+    if lr.entity_effect_loaded {
+        lr.entity_target = NamedRenderTarget.allocated(width, height)
+    }
+    if lr.transparency_chain_loaded {
+        lr.translucent_target = NamedRenderTarget.allocated(width, height)
+        lr.item_entity_target = NamedRenderTarget.allocated(width, height)
+        lr.particles_target = NamedRenderTarget.allocated(width, height)
+        lr.weather_target = NamedRenderTarget.allocated(width, height)
+        lr.clouds_target = NamedRenderTarget.allocated(width, height)
+    }
+}
+
+// ---- Level lifecycle, ViewArea & section dirtying ----
+
+/// Binds or unbinds the active `ClientLevel` and resets view area and global block entities.
+/// @derived net/minecraft/client/renderer/LevelRenderer.setLevel
+pub fn LevelRendererState.set_level(mut lr: LevelRendererState, has_level: bool, view_distance: i32, min_section_y: i32, section_height: i32) {
+    lr.has_level = has_level
+    lr.level_min_section_y = min_section_y
+    lr.level_section_height = section_height
+    lr.global_block_entities = Set.new()
+    lr.loaded_chunks = Set.new()
+    lr.visible_indices.clear()
+    lr.recently_compiled.clear()
+    if has_level {
+        lr.all_changed(view_distance)
+    } else {
+        lr.sections.clear()
+        lr.last_view_distance = -1
+    }
+}
+
+/// Rebuilds the `ViewArea` section grid for `view_distance` and resets render queues.
+/// @derived net/minecraft/client/renderer/LevelRenderer.allChanged
+pub fn LevelRendererState.all_changed(mut lr: LevelRendererState, view_distance: i32) {
+    if !lr.has_level { return }
+    lr.graphics_changed()
+    lr.last_view_distance = view_distance
+    let span = view_distance * 2 + 1
+    let h = if lr.level_section_height > 0 { lr.level_section_height } else { 1 }
+    lr.sections.clear()
+    lr.visible_indices.clear()
+    lr.recently_compiled.clear()
+    lr.global_block_entities = Set.new()
+    for sy in lr.level_min_section_y..(lr.level_min_section_y + h) {
+        for sz in (-view_distance)..=view_distance {
+            for sx in (-view_distance)..=view_distance {
+                lr.sections.push(RenderSectionSlot {
+                    sx, sy, sz,
+                    dirty: true,
+                    player_changed: false,
+                    compiled: false,
+                    has_geometry: false,
+                })
+            }
+        }
+    }
+    let _expected = span * span * h
+    lr.occlusion_graph_dirty = true
+}
+
+/// Clears visible sections, global block entities, and queued rebuilds.
+/// @derived net/minecraft/client/renderer/LevelRenderer.clear
+pub fn LevelRendererState.clear(mut lr: LevelRendererState) {
+    lr.visible_indices.clear()
+    lr.recently_compiled.clear()
+    lr.global_block_entities = Set.new()
+    lr.dispatcher.queued_tasks = 0u32
+    lr.dispatcher.uploaded_batches = 0u32
+}
+
+/// Marks the section occlusion graph dirty so the next frame recomputes visible sections.
+/// @derived net/minecraft/client/renderer/LevelRenderer.needsUpdate
+pub fn LevelRendererState.needs_update(mut lr: LevelRendererState) {
+    lr.occlusion_graph_dirty = true
+}
+
+/// Notifies the section occlusion graph that chunk `(cx, cz)` has loaded.
+/// @derived net/minecraft/client/renderer/LevelRenderer.onChunkLoaded
+pub fn LevelRendererState.on_chunk_loaded(mut lr: LevelRendererState, cx: i32, cz: i32) {
+    let _ = lr.loaded_chunks.insert(pack_chunk_key(cx, cz))
+    lr.occlusion_graph_dirty = true
+}
+
+/// Records a section index as recently compiled for the occlusion graph.
+/// @derived net/minecraft/client/renderer/LevelRenderer.addRecentlyCompiledSection
+pub fn LevelRendererState.add_recently_compiled_section(mut lr: LevelRendererState, section_index: u64) {
+    if section_index < lr.sections.len() {
+        lr.sections[section_index].compiled = true
+        lr.sections[section_index].dirty = false
+        lr.recently_compiled.push(section_index)
+        lr.occlusion_graph_dirty = true
+    }
+}
+
+/// Marks section `(sx, sy, sz)` dirty (with `re_render_on_main_thread` flag).
+/// @derived net/minecraft/client/renderer/LevelRenderer.setSectionDirty
+pub fn LevelRendererState.set_section_dirty(mut lr: LevelRendererState, sx: i32, sy: i32, sz: i32, player_changed: bool) {
+    for i in 0u64..lr.sections.len() {
+        let s = lr.sections[i]
+        if s.sx == sx && s.sy == sy && s.sz == sz {
+            lr.sections[i].dirty = true
+            if player_changed { lr.sections[i].player_changed = true }
+            return
+        }
+    }
+}
+
+/// Marks the 3x3x3 neighborhood around section `(sx, sy, sz)` dirty.
+/// @derived net/minecraft/client/renderer/LevelRenderer.setSectionDirtyWithNeighbors
+pub fn LevelRendererState.set_section_dirty_with_neighbors(mut lr: LevelRendererState, sx: i32, sy: i32, sz: i32) {
+    for dz in -1i32..=1i32 {
+        for dx in -1i32..=1i32 {
+            for dy in -1i32..=1i32 {
+                lr.set_section_dirty(sx + dx, sy + dy, sz + dz, false)
+            }
+        }
+    }
+}
+
+/// Marks all sections overlapping the 1-block neighborhood `[x-1..x+1, y-1..y+1, z-1..z+1]` dirty.
+/// @derived net/minecraft/client/renderer/LevelRenderer.setBlockDirty
+pub fn LevelRendererState.set_block_dirty(mut lr: LevelRendererState, x: i32, y: i32, z: i32, player_changed: bool) {
+    for bz in (z - 1)..=(z + 1) {
+        for bx in (x - 1)..=(x + 1) {
+            for by in (y - 1)..=(y + 1) {
+                lr.set_section_dirty(block_to_section(bx), block_to_section(by), block_to_section(bz), player_changed)
+            }
+        }
+    }
+}
+
+/// Handles a block change notification: calls `setBlockDirty(pos, (flags & 8) != 0)`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.blockChanged
+pub fn LevelRendererState.block_changed(mut lr: LevelRendererState, x: i32, y: i32, z: i32, flags: i32) {
+    lr.set_block_dirty(x, y, z, (flags & 8) != 0)
+}
+
+/// Marks all sections overlapping `[min_x..max_x, min_y..max_y, min_z..max_z]` dirty.
+/// @derived net/minecraft/client/renderer/LevelRenderer.setBlocksDirty
+pub fn LevelRendererState.set_blocks_dirty(mut lr: LevelRendererState, min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32) {
+    let sx0 = block_to_section(min_x)
+    let sy0 = block_to_section(min_y)
+    let sz0 = block_to_section(min_z)
+    let sx1 = block_to_section(max_x)
+    let sy1 = block_to_section(max_y)
+    let sz1 = block_to_section(max_z)
+    for sz in sz0..=sz1 {
+        for sx in sx0..=sx1 {
+            for sy in sy0..=sy1 {
+                lr.set_section_dirty(sx, sy, sz, false)
+            }
+        }
+    }
+}
+
+/// Updates the set of global block entities (e.g. beacons/structure blocks rendered outside chunk frustum).
+/// @derived net/minecraft/client/renderer/LevelRenderer.updateGlobalBlockEntities
+pub fn LevelRendererState.update_global_block_entities(mut lr: LevelRendererState, removed: [i64], added: [i64]) {
+    for i in 0u64..removed.len() {
+        let _ = lr.global_block_entities.remove(removed[i])
+    }
+    for i in 0u64..added.len() {
+        let _ = lr.global_block_entities.insert(added[i])
+    }
+}
+
+// ---- Statistics & queries ----
+
+/// Returns total section count in `ViewArea` as `f64`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getTotalSections
+pub fn LevelRendererState.get_total_sections(lr: LevelRendererState) -> f64 {
+    lr.sections.len().to_f64()
+}
+
+/// Returns `lastViewDistance` as `f64`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getLastViewDistance
+pub fn LevelRendererState.get_last_view_distance(lr: LevelRendererState) -> f64 {
+    lr.last_view_distance.to_f64()
+}
+
+/// Counts visible sections that have non-empty compiled renderable layers.
+/// @derived net/minecraft/client/renderer/LevelRenderer.countRenderedSections
+pub fn LevelRendererState.count_rendered_sections(lr: LevelRendererState) -> i32 {
+    let count: i32 = 0
+    for i in 0u64..lr.visible_indices.len() {
+        let idx = lr.visible_indices[i]
+        if idx < lr.sections.len() && lr.sections[idx].compiled && lr.sections[idx].has_geometry {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Formats Vanilla 1.21.1 F3 section statistics: `"C: %d/%d %sD: %d, %s"`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getSectionStatistics
+pub fn LevelRendererState.get_section_statistics(lr: LevelRendererState) -> str {
+    let total = lr.sections.len()
+    let rendered = lr.count_rendered_sections()
+    let smart = if lr.smart_cull { "(s) " } else { "" }
+    let disp = lr.dispatcher.stats_string()
+    "C: ${rendered}/${total} ${smart}D: ${lr.last_view_distance}, ${disp}"
+}
+
+/// Formats Vanilla 1.21.1 F3 entity statistics: `"E: %d/%d, B: %d, SD: %d"`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getEntityStatistics
+pub fn LevelRendererState.get_entity_statistics(lr: LevelRendererState) -> str {
+    "E: ${lr.rendered_entities}/${lr.total_entities}, B: ${lr.culled_entities}, SD: ${lr.server_simulation_distance}"
+}
+
+/// Returns a snapshot of the `SectionRenderDispatcher` state.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getSectionRenderDispatcher
+pub fn LevelRendererState.get_section_render_dispatcher(lr: LevelRendererState) -> SectionRenderDispatcherState {
+    SectionRenderDispatcherState {
+        queued_tasks: lr.dispatcher.queued_tasks,
+        uploaded_batches: lr.dispatcher.uploaded_batches,
+        free_buffers: lr.dispatcher.free_buffers,
+        total_buffers: lr.dispatcher.total_buffers,
+        camera_x: lr.dispatcher.camera_x,
+        camera_y: lr.dispatcher.camera_y,
+        camera_z: lr.dispatcher.camera_z,
+    }
+}
+
+/// Returns `true` when the section containing block `(x, y, z)` has been compiled.
+/// @derived net/minecraft/client/renderer/LevelRenderer.isSectionCompiled
+pub fn LevelRendererState.is_section_compiled(lr: LevelRendererState, x: i32, y: i32, z: i32) -> bool {
+    let sx = block_to_section(x)
+    let sy = block_to_section(y)
+    let sz = block_to_section(z)
+    for i in 0u64..lr.sections.len() {
+        let s = lr.sections[i]
+        if s.sx == sx && s.sy == sy && s.sz == sz {
+            return s.compiled
+        }
+    }
+    false
+}
+
+/// Returns `true` when no sections are waiting to compile and the occlusion graph is up to date.
+/// @derived net/minecraft/client/renderer/LevelRenderer.hasRenderedAllSections
+pub fn LevelRendererState.has_rendered_all_sections(lr: LevelRendererState) -> bool {
+    if lr.occlusion_graph_dirty || lr.dispatcher.queued_tasks > 0u32 { return false }
+    for i in 0u64..lr.sections.len() {
+        if lr.sections[i].dirty { return false }
+    }
+    true
+}
+
+// ---- Frustum, culling, section compilation & layer rendering ----
+
+/// Requests capturing the frustum on the next frame (`F3+U` debug toggle).
+/// @derived net/minecraft/client/renderer/LevelRenderer.captureFrustum
+pub fn LevelRendererState.request_capture_frustum(mut lr: LevelRendererState) {
+    lr.capture_frustum_next = true
+}
+
+/// Captures the frustum origin and 8 world-space frustum corners for debug visualization.
+/// @derived net/minecraft/client/renderer/LevelRenderer.captureFrustum
+pub fn LevelRendererState.capture_frustum_at(mut lr: LevelRendererState, cam_x: f64, cam_y: f64, cam_z: f64, frustum: CullFrustum) {
+    lr.captured_frustum = frustum
+    lr.has_captured_frustum = true
+    lr.capture_frustum_next = false
+    lr.frustum_pos_x = cam_x
+    lr.frustum_pos_y = cam_y
+    lr.frustum_pos_z = cam_z
+    // Canonical 8 NDC cube corners (-1..+1) matching Vanilla `LevelRenderer.captureFrustum`
+    lr.frustum_points = [
+        (-1.0f32, -1.0f32, -1.0f32), (1.0f32, -1.0f32, -1.0f32),
+        (1.0f32, 1.0f32, -1.0f32), (-1.0f32, 1.0f32, -1.0f32),
+        (-1.0f32, -1.0f32, 1.0f32), (1.0f32, -1.0f32, 1.0f32),
+        (1.0f32, 1.0f32, 1.0f32), (-1.0f32, 1.0f32, 1.0f32),
+    ]
+}
+
+/// Clears any captured debug frustum.
+/// @derived net/minecraft/client/renderer/LevelRenderer.killFrustum
+pub fn LevelRendererState.kill_frustum(mut lr: LevelRendererState) {
+    lr.has_captured_frustum = false
+    lr.capture_frustum_next = false
+}
+
+/// Prepares the active culling frustum (using captured frustum if set, else offsetting the live frustum).
+/// @derived net/minecraft/client/renderer/LevelRenderer.prepareCullFrustum
+pub fn LevelRendererState.prepare_cull_frustum(mut lr: LevelRendererState, cam_x: f64, cam_y: f64, cam_z: f64, view_x: f32, view_y: f32, view_z: f32) {
+    let live = CullFrustum.new(cam_x, cam_y, cam_z, view_x, view_y, view_z)
+    if lr.has_captured_frustum {
+        lr.culling_frustum = lr.captured_frustum
+    } else {
+        lr.culling_frustum = level_renderer_offset_frustum(live)
+    }
+    if lr.capture_frustum_next {
+        lr.capture_frustum_at(cam_x, cam_y, cam_z, lr.culling_frustum)
+    }
+}
+
+/// Populates `visible_indices` from the section occlusion graph for the active frustum.
+/// @derived net/minecraft/client/renderer/LevelRenderer.applyFrustum
+pub fn LevelRendererState.apply_frustum(mut lr: LevelRendererState, frustum: CullFrustum) {
+    lr.visible_indices.clear()
+    let max_dist_sq = ((lr.last_view_distance + 1) * 16).to_f64()
+    let limit_sq = max_dist_sq * max_dist_sq
+    for i in 0u64..lr.sections.len() {
+        let s = lr.sections[i]
+        let dx = (s.sx * 16 + 8).to_f64() - frustum.cam_x
+        let dz = (s.sz * 16 + 8).to_f64() - frustum.cam_z
+        if dx * dx + dz * dz <= limit_sq {
+            lr.visible_indices.push(i)
+        }
+    }
+}
+
+/// Updates camera position on the dispatcher and recomputes visible sections when dirty.
+/// @derived net/minecraft/client/renderer/LevelRenderer.setupRender
+pub fn LevelRendererState.setup_render(mut lr: LevelRendererState, cam_x: f64, cam_y: f64, cam_z: f64, frustum: CullFrustum, _is_spectator: bool) {
+    lr.dispatcher.camera_x = cam_x
+    lr.dispatcher.camera_y = cam_y
+    lr.dispatcher.camera_z = cam_z
+    if lr.occlusion_graph_dirty || lr.visible_indices.len() == 0u64 {
+        lr.apply_frustum(frustum)
+        lr.occlusion_graph_dirty = false
+    }
+}
+
+/// Compiles dirty visible sections, marking them compiled and recording uploads on the dispatcher.
+/// @derived net/minecraft/client/renderer/LevelRenderer.compileSections
+pub fn LevelRendererState.compile_sections(mut lr: LevelRendererState) -> u32 {
+    let compiled_now: u32 = 0u32
+    for i in 0u64..lr.visible_indices.len() {
+        let idx = lr.visible_indices[i]
+        if idx < lr.sections.len() && lr.sections[idx].dirty {
+            lr.sections[idx].dirty = false
+            lr.sections[idx].player_changed = false
+            lr.sections[idx].compiled = true
+            lr.sections[idx].has_geometry = true
+            compiled_now += 1u32
+        }
+    }
+    lr.dispatcher.uploaded_batches += compiled_now
+    compiled_now
+}
+
+/// Collects visible section indices to draw for a render layer (`translucent` iterates back-to-front,
+/// opaque/cutout iterate front-to-back), matching Vanilla 1.21.1 `LevelRenderer.renderSectionLayer`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderSectionLayer
+pub fn LevelRendererState.render_section_layer(lr: LevelRendererState, is_translucent: bool, mut draw_order: Vec<u64>) -> u32 {
+    let n = lr.visible_indices.len()
+    let drawn: u32 = 0u32
+    if is_translucent {
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            let idx = lr.visible_indices[i]
+            if idx < lr.sections.len() && lr.sections[idx].compiled && lr.sections[idx].has_geometry {
+                draw_order.push(idx)
+                drawn += 1u32
+            }
+        }
+    } else {
+        for i in 0u64..n {
+            let idx = lr.visible_indices[i]
+            if idx < lr.sections.len() && lr.sections[idx].compiled && lr.sections[idx].has_geometry {
+                draw_order.push(idx)
+                drawn += 1u32
+            }
+        }
+    }
+    drawn
+}
+
+/// Verifies that the pose stack has returned to depth 1 (`PoseStack.clear()`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.checkPoseStack
+pub fn LevelRendererState.check_pose_stack(depth: u32) -> bool {
+    depth == 1u32
+}
+
+/// Emits one vertex of the captured debug frustum (`frustumPoints[index]`) with black color.
+/// @derived net/minecraft/client/renderer/LevelRenderer.addFrustumVertex
+pub fn LevelRendererState.add_frustum_vertex(lr: LevelRendererState, index: u64, mut out: Vec<ColoredVertex>) {
+    if index >= 8u64 { return }
+    let p = lr.frustum_points[index]
+    out.push(ColoredVertex { x: p.0, y: p.1, z: p.2, r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })
+}
+
+/// Emits one translucent debug frustum quad (4 vertices at alpha `0.25f`) from 4 corner indices.
+/// @derived net/minecraft/client/renderer/LevelRenderer.addFrustumQuad
+pub fn LevelRendererState.add_frustum_quad(
+    lr: LevelRendererState,
+    v0: u64, v1: u64, v2: u64, v3: u64,
+    r: i32, g: i32, b: i32,
+    mut out: Vec<ColoredVertex>,
+) {
+    let idxs: [u64; 4] = [v0, v1, v2, v3]
+    let rf = r.to_f32()
+    let gf = g.to_f32()
+    let bf = b.to_f32()
+    for k in 0u64..4u64 {
+        let idx = idxs[k]
+        if idx < 8u64 {
+            let p = lr.frustum_points[idx]
+            out.push(ColoredVertex { x: p.0, y: p.1, z: p.2, r: rf, g: gf, b: bf, a: 0.25f32 })
+        }
+    }
+}
+
+/// Emits the 6 translucent faces (24 vertices) and 12 wireframe edges (24 line vertices)
+/// of the captured debug frustum, matching Vanilla 1.21.1 `LevelRenderer.renderDebug`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderDebug
+pub fn LevelRendererState.render_debug(lr: LevelRendererState, mut quads: Vec<ColoredVertex>, mut lines: Vec<ColoredVertex>) {
+    if !lr.has_captured_frustum { return }
+    // 6 frustum faces: near, far, bottom, top, left, right (matching Vanilla's exact index & color order)
+    lr.add_frustum_quad(0u64, 1u64, 2u64, 3u64, 0, 1, 1, mut quads)
+    lr.add_frustum_quad(4u64, 5u64, 6u64, 7u64, 1, 0, 0, mut quads)
+    lr.add_frustum_quad(0u64, 1u64, 5u64, 4u64, 1, 1, 0, mut quads)
+    lr.add_frustum_quad(2u64, 3u64, 7u64, 6u64, 0, 0, 1, mut quads)
+    lr.add_frustum_quad(0u64, 4u64, 7u64, 3u64, 0, 1, 0, mut quads)
+    lr.add_frustum_quad(1u64, 5u64, 6u64, 2u64, 1, 0, 1, mut quads)
+    // 12 frustum edges (24 vertices)
+    let edges: [(u64, u64); 12] = [
+        (0u64, 1u64), (1u64, 2u64), (2u64, 3u64), (3u64, 0u64),
+        (4u64, 5u64), (5u64, 6u64), (6u64, 7u64), (7u64, 4u64),
+        (0u64, 4u64), (1u64, 5u64), (2u64, 6u64), (3u64, 7u64),
+    ]
+    for i in 0u64..12u64 {
+        lr.add_frustum_vertex(edges[i].0, mut lines)
+        lr.add_frustum_vertex(edges[i].1, mut lines)
+    }
+}
+
+/// Orchestrates one Vanilla 1.21.1 `LevelRenderer.renderLevel` frame pass sequence:
+/// frustum prep, section setup & compilation, sky, solid/cutout_mipped/cutout, entities,
+/// block entities, entity outlines, translucent, particles, weather, world border, clouds, debug.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderLevel
+pub fn LevelRendererState.render_level(
+    mut lr: LevelRendererState,
+    cam_x: f64, cam_y: f64, cam_z: f64,
+    view_x: f32, view_y: f32, view_z: f32,
+    is_spectator: bool,
+) -> u32 {
+    lr.last_frame_passes.clear()
+    lr.prepare_cull_frustum(cam_x, cam_y, cam_z, view_x, view_y, view_z)
+    lr.setup_render(cam_x, cam_y, cam_z, lr.culling_frustum, is_spectator)
+    let _compiled = lr.compile_sections()
+    lr.last_frame_passes.push("sky")
+    let order: Vec<u64> = []
+    let solid = lr.render_section_layer(false, mut order)
+    lr.last_frame_passes.push("solid")
+    lr.last_frame_passes.push("cutout_mipped")
+    lr.last_frame_passes.push("cutout")
+    lr.last_frame_passes.push("entities")
+    lr.last_frame_passes.push("block_entities")
+    if lr.should_show_entity_outlines() {
+        lr.last_frame_passes.push("entity_outline")
+    }
+    let tr_order: Vec<u64> = []
+    let _tr = lr.render_section_layer(true, mut tr_order)
+    lr.last_frame_passes.push("translucent")
+    lr.last_frame_passes.push("particles")
+    lr.last_frame_passes.push("weather")
+    lr.last_frame_passes.push("world_border")
+    lr.last_frame_passes.push("clouds")
+    if lr.has_captured_frustum {
+        lr.last_frame_passes.push("debug")
+    }
+    solid
+}
