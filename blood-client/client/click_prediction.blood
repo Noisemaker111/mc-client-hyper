@@ -279,7 +279,7 @@ pub fn predict_block_click(mut world: VoxelWorld, mut st: ContainerScreenState, 
 }
 
 /// Where a fire lit at `(x, y, z)` goes, if anywhere.
-/// @derived net/minecraft/world/level/block/BaseFireBlock.canBePlacedAt
+/// @derived net/minecraft/world/level/block/BaseFireBlock.canBePlacedAt & net/minecraft/world/level/block/BaseFireBlock.getStateForPlacement
 /// @derived net/minecraft/world/level/block/FireBlock.getStateForPlacement
 priv fn fire_at(world: VoxelWorld, x: i32, y: i32, z: i32) -> Option<u16> {
     if world.get_block(x, y, z) != STATE_AIR { return .None }
@@ -317,7 +317,7 @@ priv fn axed(block: str) -> str {
 
 /// What `name` in `slot` does to the block it is used on, when it does something there on the client: `true` when the
 /// use ends here.
-/// @derived net/minecraft/world/item/Item.useOn
+/// @derived net/minecraft/world/item/Item.useOn & net/minecraft/world/item/HangingEntityItem.useOn
 pub fn predict_item_on(mut world: VoxelWorld, mut st: ContainerScreenState, slot: u64, name: str, hit: RaycastHit, creative: bool) -> bool {
     let (x, y, z) = (hit.bx, hit.by, hit.bz)
     let state = world.get_block(x, y, z)
@@ -394,10 +394,11 @@ priv fn looked_at(world: VoxelWorld, feet: math.Vec3, yaw: f32, pitch: f32, flui
 }
 
 /// What using `slot`'s item by itself spends, fills, pours or wears.
-/// @derived net/minecraft/world/item/Item.use
+/// @derived net/minecraft/world/item/Item.use & net/minecraft/world/item/WritableBookItem.use
 pub fn predict_use(mut world: VoxelWorld, mut st: ContainerScreenState, slot: u64, hotbar: u32, hand: u64, yaw: f32, pitch: f32, feet: math.Vec3, creative: bool) -> bool {
     if slot >= st.player_slots.len() { return true }
     let name = item_name_of(st.player_slots[slot])
+    if name == "writable_book" { return true }
     if among(" snowball egg ender_pearl experience_bottle wind_charge splash_potion lingering_potion knowledge_book ", name) {
         st.spend(slot, creative)
         return true
@@ -449,6 +450,46 @@ pub fn predict_use(mut world: VoxelWorld, mut st: ContainerScreenState, slot: u6
     }
     st.wear_used(hotbar, hand)
     true
+}
+
+/// Per-tick brush dust/sound cadence (`remaining_ticks % 10 == 5` when brushing within reach).
+/// @derived net/minecraft/world/item/BrushItem.onUseTick
+pub fn brush_use_tick_triggers(remaining_ticks: i32, has_block_hit: bool) -> bool {
+    has_block_hit && remaining_ticks >= 0 && (remaining_ticks % 10 == 5)
+}
+
+/// Per-tick crossbow loading milestone: returns `1` at 20%, `2` at 50%, `3` at 90%, else `0`.
+/// @derived net/minecraft/world/item/CrossbowItem.onUseTick
+pub fn crossbow_use_tick_stage(use_duration: i32, remaining_ticks: i32, charge_duration: i32) -> u8 {
+    if charge_duration <= 0 { return 0u8 }
+    let elapsed = use_duration - remaining_ticks
+    let frac = elapsed.to_f32() / charge_duration.to_f32()
+    if frac >= 0.9f32 { 3u8 } else if frac >= 0.5f32 { 2u8 } else if frac >= 0.2f32 { 1u8 } else { 0u8 }
+}
+
+/// Bundle item weight (`64 / max_stack`, with bundles costing `4 + inner_weight`).
+priv fn bundle_item_weight(max_stack: i32) -> i32 {
+    if max_stack <= 1 { 64 } else { 64 / max_stack }
+}
+
+/// Right-clicking a bundle onto another slot inserts up to capacity or extracts the top stack.
+/// @derived net/minecraft/world/item/BundleItem.overrideStackedOnOther
+pub fn bundle_stacked_on_other(bundle_weight: i32, slot_count: i32, slot_max_stack: i32, right_click: bool) -> i32 {
+    if !right_click { return 0 }
+    if slot_count <= 0 { return if bundle_weight > 0 { -1 } else { 0 } }
+    let each = bundle_item_weight(slot_max_stack)
+    let room = (64 - bundle_weight) / each
+    if room <= 0 { 0 } else if room < slot_count { room } else { slot_count }
+}
+
+/// Right-clicking another item onto a bundle slot inserts up to capacity or extracts when carried is empty.
+/// @derived net/minecraft/world/item/BundleItem.overrideOtherStackedOnMe
+pub fn bundle_other_stacked_on_me(bundle_weight: i32, carried_count: i32, carried_max_stack: i32, right_click: bool) -> i32 {
+    if !right_click { return 0 }
+    if carried_count <= 0 { return if bundle_weight > 0 { -1 } else { 0 } }
+    let each = bundle_item_weight(carried_max_stack)
+    let room = (64 - bundle_weight) / each
+    if room <= 0 { 0 } else if room < carried_count { room } else { carried_count }
 }
 
 test "a poppy goes into an empty pot and comes back out into the hand" {
