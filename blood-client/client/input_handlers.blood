@@ -1,0 +1,310 @@
+/// Pure-Blood client keyboard and mouse input handlers derived from Vanilla 1.21.1
+/// `KeyboardHandler` and `MouseHandler`.
+/// @derived net/minecraft/client/KeyboardHandler & net/minecraft/client/MouseHandler
+namespace voxel_client
+
+/// Client keyboard handler state: clipboard, F3 debug toggles, and F3+C crash-key timer.
+pub struct KeyboardState {
+    pub window_id: u64 = 0u64
+    pub clipboard: str = ""
+    pub debug_crash_key_time: i64 = -1i64
+    pub debug_crash_key_reported_time: i64 = -1i64
+    pub debug_crash_key_reported_count: i64 = 0i64
+    pub handled_debug_key: bool = false
+    pub show_hitboxes: bool = false
+    pub show_chunk_borders: bool = false
+    pub advanced_item_tooltips: bool = false
+    pub pause_on_lost_focus: bool = true
+    pub feedback: Vec<str> = []
+}
+
+/// Binds the keyboard handler to a native window handle.
+/// @derived net/minecraft/client/KeyboardHandler.setup
+pub fn KeyboardState.setup(mut kb: KeyboardState, window_id: u64) {
+    kb.window_id = window_id
+    kb.handled_debug_key = false
+}
+
+/// Returns the current clipboard string.
+/// @derived net/minecraft/client/KeyboardHandler.getClipboard
+pub fn KeyboardState.get_clipboard(kb: KeyboardState) -> str { kb.clipboard.clone() }
+
+/// Replaces the current clipboard string.
+/// @derived net/minecraft/client/KeyboardHandler.setClipboard
+pub fn KeyboardState.set_clipboard(mut kb: KeyboardState, text: str) { kb.clipboard = text.clone() }
+
+/// Formats a `[Debug]: ...` line with the given formatting code (`§e` yellow feedback, `§c` red warning).
+/// @derived net/minecraft/client/KeyboardHandler.debugComponent
+pub fn debug_component(color_code: str, message: str) -> str {
+    "${color_code}[Debug]: §r${message}"
+}
+
+/// Appends a pre-formatted debug feedback line to the client feedback log.
+/// @derived net/minecraft/client/KeyboardHandler.debugFeedbackComponent
+pub fn KeyboardState.debug_feedback_component(mut kb: KeyboardState, message: str) {
+    kb.feedback.push(debug_component("§e", message))
+}
+
+/// Appends a plain debug feedback line (`ChatFormatting.YELLOW`).
+/// @derived net/minecraft/client/KeyboardHandler.debugFeedback
+pub fn KeyboardState.debug_feedback(mut kb: KeyboardState, message: str) {
+    kb.debug_feedback_component(message)
+}
+
+/// Appends a translated debug feedback line (`debug.prefix` in yellow).
+/// @derived net/minecraft/client/KeyboardHandler.debugFeedbackTranslated
+pub fn KeyboardState.debug_feedback_translated(mut kb: KeyboardState, key: str) {
+    kb.debug_feedback_component(key)
+}
+
+/// Appends a translated debug warning line (`debug.prefix` in red).
+/// @derived net/minecraft/client/KeyboardHandler.debugWarningTranslated
+pub fn KeyboardState.debug_warning_translated(mut kb: KeyboardState, key: str) {
+    kb.feedback.push(debug_component("§c", key))
+}
+
+/// Builds a `/setblock x y z <block>` recreate command and copies it to the clipboard.
+/// @derived net/minecraft/client/KeyboardHandler.copyCreateBlockCommand
+pub fn KeyboardState.copy_create_block_command(mut kb: KeyboardState, block_name: str, x: i32, y: i32, z: i32) -> str {
+    let cmd = "/setblock ${x} ${y} ${z} ${block_name}"
+    kb.set_clipboard(cmd.clone())
+    cmd
+}
+
+/// Builds a `/summon <entity> x y z` recreate command and copies it to the clipboard.
+/// @derived net/minecraft/client/KeyboardHandler.copyCreateEntityCommand
+pub fn KeyboardState.copy_create_entity_command(mut kb: KeyboardState, entity_id: str, x: f64, y: f64, z: f64) -> str {
+    let cmd = "/summon ${entity_id} ${x} ${y} ${z}"
+    kb.set_clipboard(cmd.clone())
+    cmd
+}
+
+/// Copies either a block or entity recreate command (F3+I) depending on target kind.
+/// @derived net/minecraft/client/KeyboardHandler.copyRecreateCommand
+pub fn KeyboardState.copy_recreate_command(mut kb: KeyboardState, is_block: bool, name: str, x: i32, y: i32, z: i32) -> bool {
+    if name.is_empty() { return false }
+    if is_block {
+        let _ = kb.copy_create_block_command(name, x, y, z)
+        kb.debug_feedback_translated("debug.inspect.client.block")
+    } else {
+        let _ = kb.copy_create_entity_command(name, x.to_f64(), y.to_f64(), z.to_f64())
+        kb.debug_feedback_translated("debug.inspect.client.entity")
+    }
+    true
+}
+
+/// Handles F3 + debug key chords (A reload chunks, B hitboxes, D clear chat, G chunk borders, H tooltips, P pause on lost focus).
+/// @derived net/minecraft/client/KeyboardHandler.handleDebugKeys
+pub fn KeyboardState.handle_debug_keys(mut kb: KeyboardState, key: i32) -> bool {
+    if key == 65 { // 'A'
+        kb.debug_feedback_translated("debug.reload_chunks.message")
+        kb.handled_debug_key = true
+        return true
+    } else if key == 66 { // 'B'
+        kb.show_hitboxes = !kb.show_hitboxes
+        kb.debug_feedback_translated(if kb.show_hitboxes { "debug.show_hitboxes.on" } else { "debug.show_hitboxes.off" })
+        kb.handled_debug_key = true
+        return true
+    } else if key == 68 { // 'D'
+        kb.feedback = []
+        kb.handled_debug_key = true
+        return true
+    } else if key == 71 { // 'G'
+        kb.show_chunk_borders = !kb.show_chunk_borders
+        kb.debug_feedback_translated(if kb.show_chunk_borders { "debug.chunk_boundaries.on" } else { "debug.chunk_boundaries.off" })
+        kb.handled_debug_key = true
+        return true
+    } else if key == 72 { // 'H'
+        kb.advanced_item_tooltips = !kb.advanced_item_tooltips
+        kb.debug_feedback_translated(if kb.advanced_item_tooltips { "debug.advanced_tooltips.on" } else { "debug.advanced_tooltips.off" })
+        kb.handled_debug_key = true
+        return true
+    } else if key == 80 { // 'P'
+        kb.pause_on_lost_focus = !kb.pause_on_lost_focus
+        kb.debug_feedback_translated(if kb.pause_on_lost_focus { "debug.pause_focus.on" } else { "debug.pause_focus.off" })
+        kb.handled_debug_key = true
+        return true
+    }
+    false
+}
+
+/// Handles chunk-debug F3 chords (F3+L profiling, F3+U frustum update).
+/// @derived net/minecraft/client/KeyboardHandler.handleChunkDebugKeys
+pub fn KeyboardState.handle_chunk_debug_keys(mut kb: KeyboardState, key: i32) -> bool {
+    if key == 76 { // 'L'
+        kb.debug_feedback_translated("debug.profiling.start")
+        kb.handled_debug_key = true
+        return true
+    } else if key == 85 { // 'U'
+        kb.debug_feedback_translated("debug.frustum.capture")
+        kb.handled_debug_key = true
+        return true
+    }
+    false
+}
+
+/// Advances the F3+C held-key countdown; returns `true` when 10 seconds have elapsed.
+/// @derived net/minecraft/client/KeyboardHandler.tick
+pub fn KeyboardState.tick(mut kb: KeyboardState, now_ms: i64) -> bool {
+    if kb.debug_crash_key_time <= 0i64 { return false }
+    let elapsed = now_ms - kb.debug_crash_key_time
+    if elapsed >= 10_000i64 { return true }
+    let since_report = now_ms - kb.debug_crash_key_reported_time
+    if kb.debug_crash_key_reported_count == 0i64 || since_report >= 1_000i64 {
+        kb.debug_crash_key_reported_time = now_ms
+        kb.debug_crash_key_reported_count += 1i64
+        kb.debug_warning_translated("debug.crash.warning")
+    }
+    false
+}
+
+/// Client mouse handler state: cursor position, button state, grab lock, accumulated deltas, scroll, and file drops.
+pub struct MouseState {
+    pub window_id: u64 = 0u64
+    pub mouse_grabbed: bool = false
+    pub ignore_first_move: bool = true
+    pub left_pressed: bool = false
+    pub middle_pressed: bool = false
+    pub right_pressed: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub accumulated_dx: f64 = 0.0
+    pub accumulated_dy: f64 = 0.0
+    pub accumulated_scroll_x: f64 = 0.0
+    pub accumulated_scroll_y: f64 = 0.0
+    pub dropped_files: Vec<str> = []
+}
+
+/// Binds the mouse handler to a native window handle and initializes cursor position.
+/// @derived net/minecraft/client/MouseHandler.setup
+pub fn MouseState.setup(mut m: MouseState, window_id: u64, x: f64, y: f64) {
+    m.window_id = window_id
+    m.x = x
+    m.y = y
+    m.ignore_first_move = true
+}
+
+/// Locks the cursor for first-person look and ignores the first synthetic move jump.
+/// @derived net/minecraft/client/MouseHandler.grabMouse
+pub fn MouseState.grab_mouse(mut m: MouseState) {
+    if m.mouse_grabbed { return }
+    m.mouse_grabbed = true
+    m.ignore_first_move = true
+    m.accumulated_dx = 0.0
+    m.accumulated_dy = 0.0
+}
+
+/// Returns whether the cursor is currently captured for camera look.
+/// @derived net/minecraft/client/MouseHandler.isMouseGrabbed
+pub fn MouseState.is_mouse_grabbed(m: MouseState) -> bool { m.mouse_grabbed }
+
+/// Marks the next cursor movement delta to be discarded (e.g. after window focus or recenter).
+/// @derived net/minecraft/client/MouseHandler.setIgnoreFirstMove
+pub fn MouseState.set_ignore_first_move(mut m: MouseState) { m.ignore_first_move = true }
+
+/// Resets first-move suppression when the cursor enters the client window.
+/// @derived net/minecraft/client/MouseHandler.cursorEntered
+pub fn MouseState.cursor_entered(mut m: MouseState) { m.ignore_first_move = true }
+
+/// Current cursor X coordinate in window pixels.
+/// @derived net/minecraft/client/MouseHandler.xpos
+pub fn MouseState.xpos(m: MouseState) -> f64 { m.x }
+
+/// Current cursor Y coordinate in window pixels.
+/// @derived net/minecraft/client/MouseHandler.ypos
+pub fn MouseState.ypos(m: MouseState) -> f64 { m.y }
+
+/// Whether the left mouse button is currently held.
+/// @derived net/minecraft/client/MouseHandler.isLeftPressed
+pub fn MouseState.is_left_pressed(m: MouseState) -> bool { m.left_pressed }
+
+/// Whether the middle mouse button is currently held.
+/// @derived net/minecraft/client/MouseHandler.isMiddlePressed
+pub fn MouseState.is_middle_pressed(m: MouseState) -> bool { m.middle_pressed }
+
+/// Whether the right mouse button is currently held.
+/// @derived net/minecraft/client/MouseHandler.isRightPressed
+pub fn MouseState.is_right_pressed(m: MouseState) -> bool { m.right_pressed }
+
+/// Updates button pressed state (`button`: 0=left, 1=right, 2=middle; `action`: 1=press, 0=release).
+/// @derived net/minecraft/client/MouseHandler.onPress
+pub fn MouseState.on_press(mut m: MouseState, button: i32, action: i32) {
+    let down = action == 1
+    if button == 0 { m.left_pressed = down }
+    else if button == 1 { m.right_pressed = down }
+    else if button == 2 { m.middle_pressed = down }
+}
+
+/// Records cursor movement and accumulates raw camera deltas when grabbed.
+/// @derived net/minecraft/client/MouseHandler.onMove
+pub fn MouseState.on_move(mut m: MouseState, new_x: f64, new_y: f64) {
+    if m.ignore_first_move {
+        m.x = new_x
+        m.y = new_y
+        m.ignore_first_move = false
+        return
+    }
+    if m.mouse_grabbed {
+        m.accumulated_dx += new_x - m.x
+        m.accumulated_dy += new_y - m.y
+    }
+    m.x = new_x
+    m.y = new_y
+}
+
+/// Consumes accumulated mouse deltas since the last frame and resets the accumulators.
+/// @derived net/minecraft/client/MouseHandler.handleAccumulatedMovement
+pub fn MouseState.handle_accumulated_movement(mut m: MouseState) -> (f64, f64) {
+    let dx = m.accumulated_dx
+    let dy = m.accumulated_dy
+    m.accumulated_dx = 0.0
+    m.accumulated_dy = 0.0
+    (dx, dy)
+}
+
+/// Accumulates scroll wheel input scaled by `wheel_sensitivity` and returns whole discrete scroll steps.
+/// @derived net/minecraft/client/MouseHandler.onScroll
+pub fn MouseState.on_scroll(mut m: MouseState, x_offset: f64, y_offset: f64, wheel_sensitivity: f64, discrete: bool) -> (i32, i32) {
+    let sx = if discrete { if x_offset > 0.0 { 1.0 } else if x_offset < 0.0 { -1.0 } else { 0.0 } } else { x_offset * wheel_sensitivity }
+    let sy = if discrete { if y_offset > 0.0 { 1.0 } else if y_offset < 0.0 { -1.0 } else { 0.0 } } else { y_offset * wheel_sensitivity }
+    m.accumulated_scroll_x += sx
+    m.accumulated_scroll_y += sy
+    let ix = m.accumulated_scroll_x.to_i32()
+    let iy = m.accumulated_scroll_y.to_i32()
+    m.accumulated_scroll_x -= ix.to_f64()
+    m.accumulated_scroll_y -= iy.to_f64()
+    (ix, iy)
+}
+
+/// Records file paths dragged and dropped onto the game window (e.g. resource packs).
+/// @derived net/minecraft/client/MouseHandler.onDrop
+pub fn MouseState.on_drop(mut m: MouseState, paths: [str]) {
+    m.dropped_files = []
+    for i in 0u64..paths.len() { m.dropped_files.push(paths[i].clone()) }
+}
+
+test "keyboard and mouse handlers match vanilla state transitions" {
+    let kb = KeyboardState {}
+    kb.setup(1u64)
+    assert kb.handle_debug_keys(66) && kb.show_hitboxes
+    assert kb.handle_debug_keys(71) && kb.show_chunk_borders
+    assert kb.copy_recreate_command(true, "minecraft:stone", 1, 64, -2)
+    assert kb.get_clipboard() == "/setblock 1 64 -2 minecraft:stone"
+    kb.debug_crash_key_time = 1_000i64
+    assert !kb.tick(5_000i64) && kb.tick(11_000i64)
+
+    let m = MouseState {}
+    m.setup(1u64, 320.0, 180.0)
+    m.grab_mouse()
+    assert m.is_mouse_grabbed()
+    m.on_move(330.0, 185.0) // first move ignored
+    m.on_move(345.0, 195.0)
+    let (dx, dy) = m.handle_accumulated_movement()
+    assert dx == 15.0 && dy == 10.0
+    m.on_press(0, 1); m.on_press(1, 1); m.on_press(2, 1)
+    assert m.is_left_pressed() && m.is_right_pressed() && m.is_middle_pressed()
+    let (_sx, sy) = m.on_scroll(0.0, 1.5, 1.0, false)
+    assert sy == 1
+    m.on_drop(["pack.zip"])
+    assert m.dropped_files.len() == 1u64 && m.dropped_files[0u64] == "pack.zip"
+}
