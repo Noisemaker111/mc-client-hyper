@@ -1,12 +1,12 @@
-# Hyper MC client: 114477 of 115076 recorded features match
+# Hyper MC client: 114805 of 115076 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`49082f832`](https://github.com/Noisemaker111/mc-client-hyper/commit/49082f832db34598ee4355f6ba3fff22efa551f7), 2026-12-28 23:44 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`6fe3b979f`](https://github.com/Noisemaker111/mc-client-hyper/commit/6fe3b979f31a810fbc54b94fdd0b395ea0c66438), 2026-12-29 00:03 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
 | framebuffer_color | 180 of 181 |
 | multiplayer_wire_actions | 15 of 15 |
-| block-entities | 5409 of 5670 |
+| block-entities | 5670 of 5670 |
 | block-sounds | 17161 of 17161 |
 | blocks | 12018 of 12018 |
 | camera | 275 of 275 |
@@ -22,7 +22,7 @@ Written by the merge queue from the locked scorer's own output at [`49082f832`](
 | moving-sounds | 66 of 66 |
 | options | 8260 of 8260 |
 | overlays | 2003 of 2003 |
-| packs | 280 of 302 |
+| packs | 298 of 302 |
 | particles | 1384 of 1384 |
 | pistons | 8406 of 8406 |
 | portals | 198 of 198 |
@@ -36,6 +36,6 @@ Written by the merge queue from the locked scorer's own output at [`49082f832`](
 | soundevents | 8011 of 8011 |
 | sounds | 461 of 461 |
 | textures | 1950 of 1950 |
-| ui | 6556 of 6871 |
+| ui | 6605 of 6871 |
 | uses | 12106 of 12106 |
 | weather | 876 of 876 |
