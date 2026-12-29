@@ -1,0 +1,578 @@
+/// Protocol 767 (Minecraft 1.21.1) configuration and play packet handlers and encoders for server metadata,
+/// tags, resource packs, ticking rate, world border warnings, commands, combat state, debug samples, and
+/// clientbound/serverbound common & play packets.
+/// @derived net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl & net/minecraft/client/multiplayer/ClientConfigurationPacketListenerImpl & net/minecraft/client/multiplayer/ClientPacketListener
+namespace voxel_client
+
+// Configuration S2C packet IDs (1.21.1 / protocol 767)
+pub const S2C_CONFIG_CUSTOM_PAYLOAD: i32 = 0x01
+pub const S2C_CONFIG_FINISH_CONFIGURATION: i32 = 0x03
+pub const S2C_CONFIG_RESET_CHAT: i32 = 0x06
+pub const S2C_CONFIG_REGISTRY_DATA: i32 = 0x07
+pub const S2C_CONFIG_RESOURCE_PACK_POP: i32 = 0x08
+pub const S2C_CONFIG_RESOURCE_PACK_PUSH: i32 = 0x09
+pub const S2C_CONFIG_TRANSFER: i32 = 0x0b
+pub const S2C_CONFIG_UPDATE_ENABLED_FEATURES: i32 = 0x0c
+pub const S2C_CONFIG_UPDATE_TAGS: i32 = 0x0d
+pub const S2C_CONFIG_CUSTOM_REPORT_DETAILS: i32 = 0x0f
+pub const S2C_CONFIG_SERVER_LINKS: i32 = 0x10
+
+// Configuration C2S packet IDs (1.21.1 / protocol 767)
+pub const C2S_CONFIG_FINISH_CONFIGURATION: i32 = 0x03
+pub const C2S_CONFIG_RESOURCE_PACK: i32 = 0x06
+
+// Play S2C packet IDs (1.21.1 / protocol 767)
+pub const S2C_BUNDLE_DELIMITER: i32 = 0x00
+pub const S2C_COMMANDS: i32 = 0x11
+pub const S2C_CUSTOM_CHAT_COMPLETIONS: i32 = 0x18
+pub const S2C_CUSTOM_PAYLOAD: i32 = 0x19
+pub const S2C_DEBUG_SAMPLE: i32 = 0x1b
+pub const S2C_DELETE_CHAT: i32 = 0x1c
+pub const S2C_PONG_RESPONSE: i32 = 0x36
+pub const S2C_PLAYER_COMBAT_END: i32 = 0x3a
+pub const S2C_PLAYER_COMBAT_ENTER: i32 = 0x3b
+pub const S2C_RESOURCE_PACK_POP: i32 = 0x45
+pub const S2C_RESOURCE_PACK_PUSH: i32 = 0x46
+pub const S2C_SELECT_ADVANCEMENTS_TAB: i32 = 0x4a
+pub const S2C_SERVER_DATA: i32 = 0x4b
+pub const S2C_SET_BORDER_WARNING_DELAY: i32 = 0x50
+pub const S2C_SET_BORDER_WARNING_DISTANCE: i32 = 0x51
+pub const S2C_TAG_QUERY: i32 = 0x6e
+pub const S2C_TICKING_STATE: i32 = 0x71
+pub const S2C_TICKING_STEP: i32 = 0x72
+pub const S2C_TRANSFER: i32 = 0x73
+pub const S2C_UPDATE_TAGS: i32 = 0x78
+pub const S2C_PROJECTILE_POWER: i32 = 0x79
+pub const S2C_CUSTOM_REPORT_DETAILS: i32 = 0x7a
+pub const S2C_SERVER_LINKS: i32 = 0x7b
+
+// Play C2S packet IDs (1.21.1 / protocol 767)
+pub const C2S_CHANGE_DIFFICULTY: i32 = 0x02
+pub const C2S_CHAT_ACK: i32 = 0x03
+pub const C2S_CHAT_COMMAND_SIGNED: i32 = 0x05
+pub const C2S_CHAT_SESSION_UPDATE: i32 = 0x07
+pub const C2S_CUSTOM_PAYLOAD: i32 = 0x12
+pub const C2S_DEBUG_SAMPLE_SUBSCRIPTION: i32 = 0x13
+pub const C2S_ENTITY_TAG_QUERY: i32 = 0x15
+pub const C2S_LOCK_DIFFICULTY: i32 = 0x19
+pub const C2S_PING_REQUEST: i32 = 0x21
+pub const C2S_RECIPE_BOOK_SEEN_RECIPE: i32 = 0x29
+pub const C2S_RESOURCE_PACK: i32 = 0x2b
+pub const C2S_SEEN_ADVANCEMENTS: i32 = 0x2c
+pub const C2S_TELEPORT_TO_ENTITY: i32 = 0x37
+
+/// A server-pushed resource pack entry from `ClientboundResourcePackPushPacket`.
+pub struct ServerResourcePack {
+    pub uuid_hi: u64
+    pub uuid_lo: u64
+    pub url: str
+    pub hash: str
+    pub required: bool
+}
+
+/// Extended protocol state updated by configuration and play packets.
+pub struct ProtocolExtState {
+    pub server_brand: str = ""
+    pub enabled_features: Vec<str> = []
+    pub tags: Map<str, Map<str, Vec<i32>>> = Map.new()
+    pub report_details: Vec<(str, str)> = []
+    pub server_links: Vec<(str, str)> = []
+    pub resource_packs: Vec<ServerResourcePack> = []
+    pub in_bundle: bool = false
+    pub commands: Vec<str> = []
+    pub custom_chat_completions: Vec<str> = []
+    pub debug_samples: Vec<i64> = []
+    pub debug_sample_type: i32 = 0
+    pub deleted_chat_count: u64 = 0u64
+    pub in_combat: bool = false
+    pub last_combat_duration: i32 = 0
+    pub selected_advancements_tab: str = ""
+    pub server_motd: str = ""
+    pub border_warning_delay: i32 = 15
+    pub border_warning_distance: i32 = 5
+    pub last_tag_query_id: i32 = -1
+    pub tick_rate: f32 = 20.0f32
+    pub tick_frozen: bool = false
+    pub tick_steps: i32 = 0
+    pub projectile_powers: Map<i32, f64> = Map.new()
+}
+
+/// Canonical data-pack resource paths for client-synced registries (`tags`, `recipe`, `advancement`).
+/// @derived net/minecraft/tags/TagLoader & net/minecraft/world/item/crafting/RecipeManager & net/minecraft/server/ServerAdvancementManager
+pub fn data_pack_resource_path(kind: str, name: str) -> str {
+    let bare = if name.starts_with("minecraft:") { name[10u64..name.len()].clone() } else { name.clone() }
+    if kind == "tags" { "data/minecraft/tags/${bare}.json" }
+    else if kind == "recipe" { "data/minecraft/recipe/${bare}.json" }
+    else if kind == "advancement" { "data/minecraft/advancement/${bare}.json" }
+    else { "data/minecraft/${kind}/${bare}.json" }
+}
+
+priv fn read_u64_be(buf: [u8], pos: u64) -> (u64, u64) fails { NetError } {
+    let (v, next) = mc_read_i64_be(buf, pos)?
+    (v.to_u64(), next)
+}
+
+/// Decodes `ClientboundUpdateTagsPacket` (shared by configuration `0x0d` and play `0x78`).
+/// @derived net/minecraft/network/protocol/common/ClientboundUpdateTagsPacket
+pub fn decode_update_tags(raw: [u8], mut tags: Map<str, Map<str, Vec<i32>>>) fails { NetError } {
+    let (reg_count, p) = mc_read_varint(raw, 0u64)?
+    if reg_count < 0 { fail .InvalidData }
+    for _r in 0i32..reg_count {
+        let (reg_name, p1) = mc_read_string(raw, p)?
+        let (tag_count, p2) = mc_read_varint(raw, p1)?
+        p = p2
+        if tag_count < 0 { fail .InvalidData }
+        let reg_tags: Map<str, Vec<i32>> = Map.new()
+        for _t in 0i32..tag_count {
+            let (tag_name, p3) = mc_read_string(raw, p)?
+            let (id_count, p4) = mc_read_varint(raw, p3)?
+            p = p4
+            if id_count < 0 { fail .InvalidData }
+            let ids: Vec<i32> = Vec.with_capacity(id_count.to_u64())
+            for _i in 0i32..id_count {
+                let (id, p5) = mc_read_varint(raw, p)?
+                ids.push(id)
+                p = p5
+            }
+            reg_tags.insert(tag_name, move ids)
+        }
+        tags.insert(reg_name, move reg_tags)
+    }
+}
+
+/// Decodes `ClientboundCustomPayloadPacket` (`minecraft:brand` updates `server_brand`).
+/// @derived net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket
+priv fn decode_custom_payload(raw: [u8], mut proto: ProtocolExtState) fails { NetError } {
+    let (channel, p) = mc_read_string(raw, 0u64)?
+    if channel == "minecraft:brand" {
+        let (brand, _) = mc_read_string(raw, p)?
+        proto.server_brand = brand
+    }
+}
+
+/// Decodes `ClientboundResourcePackPushPacket` and returns the pack UUID.
+/// @derived net/minecraft/network/protocol/common/ClientboundResourcePackPushPacket
+priv fn decode_resource_pack_push(raw: [u8], mut proto: ProtocolExtState) -> (u64, u64) fails { NetError } {
+    let (hi, p1) = read_u64_be(raw, 0u64)?
+    let (lo, p2) = read_u64_be(raw, p1)?
+    let (url, p3) = mc_read_string(raw, p2)?
+    let (hash, p4) = mc_read_string(raw, p3)?
+    let (req_b, _p5) = mc_read_u8(raw, p4)?
+    proto.resource_packs.push(ServerResourcePack { uuid_hi: hi, uuid_lo: lo, url, hash, required: req_b != 0u8 })
+    (hi, lo)
+}
+
+/// Decodes `ClientboundResourcePackPopPacket` (clears all packs if UUID absent, else removes matching UUID).
+/// @derived net/minecraft/network/protocol/common/ClientboundResourcePackPopPacket
+priv fn decode_resource_pack_pop(raw: [u8], mut proto: ProtocolExtState) fails { NetError } {
+    let (present, p1) = mc_read_u8(raw, 0u64)?
+    if present == 0u8 {
+        proto.resource_packs = []
+        return
+    }
+    let (hi, p2) = read_u64_be(raw, p1)?
+    let (lo, _p3) = read_u64_be(raw, p2)?
+    let kept: Vec<ServerResourcePack> = []
+    for i in 0u64..proto.resource_packs.len() {
+        let pk = proto.resource_packs[i]
+        if pk.uuid_hi != hi || pk.uuid_lo != lo {
+            kept.push(ServerResourcePack { uuid_hi: pk.uuid_hi, uuid_lo: pk.uuid_lo, url: pk.url.clone(), hash: pk.hash.clone(), required: pk.required })
+        }
+    }
+    proto.resource_packs = move kept
+}
+
+/// Decodes `ClientboundCustomReportDetailsPacket`.
+/// @derived net/minecraft/network/protocol/common/ClientboundCustomReportDetailsPacket
+priv fn decode_custom_report_details(raw: [u8], mut proto: ProtocolExtState) fails { NetError } {
+    let (count, p) = mc_read_varint(raw, 0u64)?
+    if count < 0 { fail .InvalidData }
+    proto.report_details = []
+    for _i in 0i32..count {
+        let (k, p1) = mc_read_string(raw, p)?
+        let (v, p2) = mc_read_string(raw, p1)?
+        proto.report_details.push((k, v))
+        p = p2
+    }
+}
+
+/// Decodes `ClientboundServerLinksPacket`.
+/// @derived net/minecraft/network/protocol/common/ClientboundServerLinksPacket
+priv fn decode_server_links(raw: [u8], mut proto: ProtocolExtState) fails { NetError } {
+    let (count, p) = mc_read_varint(raw, 0u64)?
+    if count < 0 { fail .InvalidData }
+    proto.server_links = []
+    for _i in 0i32..count {
+        let (is_known, p1) = mc_read_u8(raw, p)?
+        let label = ""
+        if is_known != 0u8 {
+            let (kind, p2) = mc_read_varint(raw, p1)?
+            label = "known:${kind}"
+            p = p2
+        } else {
+            if p1 >= raw.len() { fail .Truncated }
+            let (txt, p2) = extract_nbt_component_payload(raw, p1 + 1u64, raw[p1], 0u32)?
+            label = txt
+            p = p2
+        }
+        let (url, p3) = mc_read_string(raw, p)?
+        proto.server_links.push((label, url))
+        p = p3
+    }
+}
+
+/// Decodes `ClientboundUpdateEnabledFeaturesPacket`.
+/// @derived net/minecraft/network/protocol/configuration/ClientboundUpdateEnabledFeaturesPacket
+priv fn decode_enabled_features(raw: [u8], mut proto: ProtocolExtState) fails { NetError } {
+    let (count, p) = mc_read_varint(raw, 0u64)?
+    if count < 0 { fail .InvalidData }
+    proto.enabled_features = []
+    for _i in 0i32..count {
+        let (feat, p1) = mc_read_string(raw, p)?
+        proto.enabled_features.push(feat)
+        p = p1
+    }
+}
+
+/// Decodes `ClientboundCommandsPacket` literal command names from the Brigadier node graph.
+/// @derived net/minecraft/network/protocol/game/ClientboundCommandsPacket
+priv fn decode_commands_packet(raw: [u8], mut proto: ProtocolExtState) fails { NetError } {
+    let (count, p) = mc_read_varint(raw, 0u64)?
+    if count < 0 { fail .InvalidData }
+    proto.commands = []
+    // Extract literal node names; argument parsers vary in width so stop cleanly if an unknown node appears.
+    for _i in 0i32..count {
+        let (flags, p1) = mc_read_u8(raw, p)?
+        let (children, p2) = mc_read_varint(raw, p1)?
+        p = p2
+        for _c in 0i32..children {
+            let (_, p3) = mc_read_varint(raw, p)?
+            p = p3
+        }
+        if (flags & 0x08u8) != 0u8 {
+            let (_, p4) = mc_read_varint(raw, p)?
+            p = p4
+        }
+        let node_type = flags & 0x03u8
+        if node_type == 1u8 {
+            let (name, p5) = mc_read_string(raw, p)?
+            proto.commands.push(name)
+            p = p5
+        } else if node_type == 2u8 {
+            // Argument nodes carry parser-specific payloads; stop walking after recording literals seen so far.
+            break
+        }
+    }
+}
+
+/// Decodes `ClientboundCustomChatCompletionsPacket`.
+/// @derived net/minecraft/network/protocol/game/ClientboundCustomChatCompletionsPacket
+priv fn decode_custom_chat_completions(raw: [u8], mut proto: ProtocolExtState) fails { NetError } {
+    let (action, p1) = mc_read_varint(raw, 0u64)?
+    let (count, p) = mc_read_varint(raw, p1)?
+    if count < 0 { fail .InvalidData }
+    let entries: Vec<str> = []
+    for _i in 0i32..count {
+        let (s, p2) = mc_read_string(raw, p)?
+        entries.push(s)
+        p = p2
+    }
+    if action == 2 {
+        proto.custom_chat_completions = move entries
+    } else if action == 0 {
+        for i in 0u64..entries.len() { proto.custom_chat_completions.push(entries[i].clone()) }
+    } else if action == 1 {
+        let kept: Vec<str> = []
+        for i in 0u64..proto.custom_chat_completions.len() {
+            let cur = proto.custom_chat_completions[i].clone()
+            let drop = false
+            for j in 0u64..entries.len() { if entries[j] == cur { drop = true; break } }
+            if !drop { kept.push(cur) }
+        }
+        proto.custom_chat_completions = move kept
+    }
+}
+
+/// Builds `ServerboundResourcePackPacket` payload (shared by config `0x06` and play `0x2b`).
+/// @derived net/minecraft/network/protocol/common/ServerboundResourcePackPacket
+pub fn build_resource_pack_response_payload(uuid_hi: u64, uuid_lo: u64, action: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(21u64)
+    mc_write_i64_be(mut b, uuid_hi.to_i64())
+    mc_write_i64_be(mut b, uuid_lo.to_i64())
+    mc_write_varint(mut b, action)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Handles extended Configuration S2C packets. Returns `true` if `packet_id` was handled.
+/// @derived net/minecraft/client/multiplayer/ClientConfigurationPacketListenerImpl
+pub fn McClientConn.apply_config_ext_packet(mut conn: McClientConn, packet_id: i32, raw: [u8]) -> bool {
+    if packet_id == S2C_CONFIG_CUSTOM_PAYLOAD {
+        let _ = try decode_custom_payload(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_CONFIG_RESET_CHAT {
+        conn.chat_messages = []
+        return true
+    } else if packet_id == S2C_CONFIG_RESOURCE_PACK_POP {
+        let _ = try decode_resource_pack_pop(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_CONFIG_RESOURCE_PACK_PUSH {
+        if (try decode_resource_pack_push(raw, mut conn.proto)) is .Ok((hi, lo)) {
+            let body = build_resource_pack_response_payload(hi, lo, 1) // DECLINED
+            queue_packet(mut conn.tx, C2S_CONFIG_RESOURCE_PACK, body.view_of(), conn.threshold, mut conn.packets_out)
+        }
+        return true
+    } else if packet_id == S2C_CONFIG_UPDATE_ENABLED_FEATURES {
+        let _ = try decode_enabled_features(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_CONFIG_UPDATE_TAGS {
+        let _ = try decode_update_tags(raw, mut conn.proto.tags)
+        return true
+    } else if packet_id == S2C_CONFIG_CUSTOM_REPORT_DETAILS {
+        let _ = try decode_custom_report_details(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_CONFIG_SERVER_LINKS {
+        let _ = try decode_server_links(raw, mut conn.proto)
+        return true
+    }
+    false
+}
+
+/// Handles extended Play S2C packets. Returns `true` if `packet_id` was handled.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+pub fn McClientConn.apply_play_ext_packet(mut conn: McClientConn, packet_id: i32, raw: [u8]) -> bool {
+    if packet_id == S2C_BUNDLE_DELIMITER {
+        conn.proto.in_bundle = !conn.proto.in_bundle
+        return true
+    } else if packet_id == S2C_COMMANDS {
+        let _ = try decode_commands_packet(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_CUSTOM_CHAT_COMPLETIONS {
+        let _ = try decode_custom_chat_completions(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_CUSTOM_PAYLOAD {
+        let _ = try decode_custom_payload(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_DEBUG_SAMPLE {
+        let _ = try {
+            let (count, p) = mc_read_varint(raw, 0u64)?
+            if count < 0 { fail NetError.InvalidData }
+            conn.proto.debug_samples = []
+            for _i in 0i32..count {
+                let (v, p1) = mc_read_i64_be(raw, p)?
+                conn.proto.debug_samples.push(v)
+                p = p1
+            }
+            let (kind, _) = mc_read_varint(raw, p)?
+            conn.proto.debug_sample_type = kind
+        }
+        return true
+    } else if packet_id == S2C_DELETE_CHAT {
+        conn.proto.deleted_chat_count += 1u64
+        return true
+    } else if packet_id == S2C_PONG_RESPONSE {
+        if (try mc_read_i64_be(raw, 0u64)) is .Ok((_stamp, _)) {
+            conn.ping_answered = true
+        }
+        return true
+    } else if packet_id == S2C_PLAYER_COMBAT_ENTER {
+        conn.proto.in_combat = true
+        return true
+    } else if packet_id == S2C_PLAYER_COMBAT_END {
+        conn.proto.in_combat = false
+        if (try mc_read_varint(raw, 0u64)) is .Ok((dur, _)) { conn.proto.last_combat_duration = dur }
+        return true
+    } else if packet_id == S2C_RESOURCE_PACK_POP {
+        let _ = try decode_resource_pack_pop(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_RESOURCE_PACK_PUSH {
+        if (try decode_resource_pack_push(raw, mut conn.proto)) is .Ok((hi, lo)) {
+            let body = build_resource_pack_response_payload(hi, lo, 1) // DECLINED
+            queue_packet(mut conn.tx, C2S_RESOURCE_PACK, body.view_of(), conn.threshold, mut conn.packets_out)
+        }
+        return true
+    } else if packet_id == S2C_SELECT_ADVANCEMENTS_TAB {
+        let _ = try {
+            let (present, p1) = mc_read_u8(raw, 0u64)?
+            if present != 0u8 {
+                let (tab, _) = mc_read_string(raw, p1)?
+                conn.proto.selected_advancements_tab = tab
+            } else {
+                conn.proto.selected_advancements_tab = ""
+            }
+        }
+        return true
+    } else if packet_id == S2C_SERVER_DATA {
+        conn.proto.server_motd = component_said(raw)
+        return true
+    } else if packet_id == S2C_SET_BORDER_WARNING_DELAY {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((sec, _)) { conn.proto.border_warning_delay = sec }
+        return true
+    } else if packet_id == S2C_SET_BORDER_WARNING_DISTANCE {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((blocks, _)) { conn.proto.border_warning_distance = blocks }
+        return true
+    } else if packet_id == S2C_TAG_QUERY {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((tx_id, _)) { conn.proto.last_tag_query_id = tx_id }
+        return true
+    } else if packet_id == S2C_TICKING_STATE {
+        let _ = try {
+            let (rate, p1) = mc_read_f32_be(raw, 0u64)?
+            let (frozen, _) = mc_read_u8(raw, p1)?
+            conn.proto.tick_rate = rate
+            conn.proto.tick_frozen = frozen != 0u8
+        }
+        return true
+    } else if packet_id == S2C_TICKING_STEP {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((steps, _)) { conn.proto.tick_steps = steps }
+        return true
+    } else if packet_id == S2C_UPDATE_TAGS {
+        let _ = try decode_update_tags(raw, mut conn.proto.tags)
+        return true
+    } else if packet_id == S2C_PROJECTILE_POWER {
+        let _ = try {
+            let (eid, p1) = mc_read_varint(raw, 0u64)?
+            let (power, _) = mc_read_f64_be(raw, p1)?
+            conn.proto.projectile_powers.insert(eid, power)
+        }
+        return true
+    } else if packet_id == S2C_CUSTOM_REPORT_DETAILS {
+        let _ = try decode_custom_report_details(raw, mut conn.proto)
+        return true
+    } else if packet_id == S2C_SERVER_LINKS {
+        let _ = try decode_server_links(raw, mut conn.proto)
+        return true
+    }
+    false
+}
+
+/// Sends Play C2S `ChangeDifficulty (0x02)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundChangeDifficultyPacket
+pub fn McClientConn.send_change_difficulty(mut conn: McClientConn, difficulty: u8) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let body: [u8; 1] = [difficulty]
+    queue_packet(mut conn.tx, C2S_CHANGE_DIFFICULTY, body, conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `ChatAck (0x03)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundChatAckPacket
+pub fn McClientConn.send_chat_ack(mut conn: McClientConn, offset: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(5u64)
+    mc_write_varint(mut b, offset)
+    queue_packet(mut conn.tx, C2S_CHAT_ACK, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `ChatCommandSigned (0x05)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundChatCommandSignedPacket
+pub fn McClientConn.send_chat_command_signed(mut conn: McClientConn, command: str, timestamp: i64, salt: i64) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(command.len() + 32u64)
+    mc_write_string(mut b, command)
+    mc_write_i64_be(mut b, timestamp)
+    mc_write_i64_be(mut b, salt)
+    mc_write_varint(mut b, 0) // argument signatures
+    mc_write_varint(mut b, 0) // last seen message count
+    b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8) // 20-bit acknowledged bitset
+    queue_packet(mut conn.tx, C2S_CHAT_COMMAND_SIGNED, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `ChatSessionUpdate (0x07)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundChatSessionUpdatePacket
+pub fn McClientConn.send_chat_session_update(mut conn: McClientConn, session_hi: u64, session_lo: u64, expires_at: i64, pub_key: [u8], key_sig: [u8]) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(32u64 + pub_key.len() + key_sig.len())
+    mc_write_i64_be(mut b, session_hi.to_i64())
+    mc_write_i64_be(mut b, session_lo.to_i64())
+    mc_write_i64_be(mut b, expires_at)
+    mc_write_varint(mut b, pub_key.len().to_i32())
+    for i in 0u64..pub_key.len() { b.push_byte(pub_key[i]) }
+    mc_write_varint(mut b, key_sig.len().to_i32())
+    for i in 0u64..key_sig.len() { b.push_byte(key_sig[i]) }
+    queue_packet(mut conn.tx, C2S_CHAT_SESSION_UPDATE, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `CustomPayload (0x12)`.
+/// @derived net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket
+pub fn McClientConn.send_custom_payload(mut conn: McClientConn, channel: str, data: [u8]) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(channel.len() + data.len() + 8u64)
+    mc_write_string(mut b, channel)
+    for i in 0u64..data.len() { b.push_byte(data[i]) }
+    queue_packet(mut conn.tx, C2S_CUSTOM_PAYLOAD, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `DebugSampleSubscription (0x13)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundDebugSampleSubscriptionPacket
+pub fn McClientConn.send_debug_sample_subscription(mut conn: McClientConn, sample_type: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(5u64)
+    mc_write_varint(mut b, sample_type)
+    queue_packet(mut conn.tx, C2S_DEBUG_SAMPLE_SUBSCRIPTION, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `EntityTagQuery (0x15)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundEntityTagQueryPacket
+pub fn McClientConn.send_entity_tag_query(mut conn: McClientConn, transaction_id: i32, entity_id: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(10u64)
+    mc_write_varint(mut b, transaction_id)
+    mc_write_varint(mut b, entity_id)
+    queue_packet(mut conn.tx, C2S_ENTITY_TAG_QUERY, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `LockDifficulty (0x19)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundLockDifficultyPacket
+pub fn McClientConn.send_lock_difficulty(mut conn: McClientConn, locked: bool) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let body: [u8; 1] = [if locked { 1u8 } else { 0u8 }]
+    queue_packet(mut conn.tx, C2S_LOCK_DIFFICULTY, body, conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `PingRequest (0x21)`.
+/// @derived net/minecraft/network/protocol/ping/ServerboundPingRequestPacket
+pub fn McClientConn.send_play_ping_request(mut conn: McClientConn, stamp: i64) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_i64_be(mut b, stamp)
+    queue_packet(mut conn.tx, C2S_PING_REQUEST, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `RecipeBookSeenRecipe (0x29)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundRecipeBookSeenRecipePacket
+pub fn McClientConn.send_recipe_book_seen_recipe(mut conn: McClientConn, recipe_id: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(recipe_id.len() + 5u64)
+    mc_write_string(mut b, recipe_id)
+    queue_packet(mut conn.tx, C2S_RECIPE_BOOK_SEEN_RECIPE, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `SeenAdvancements (0x2c)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundSeenAdvancementsPacket
+pub fn McClientConn.send_seen_advancements(mut conn: McClientConn, action: i32, tab_id: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(tab_id.len() + 10u64)
+    mc_write_varint(mut b, action)
+    if action == 0 { mc_write_string(mut b, tab_id) }
+    queue_packet(mut conn.tx, C2S_SEEN_ADVANCEMENTS, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `TeleportToEntity (0x37)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundTeleportToEntityPacket
+pub fn McClientConn.send_teleport_to_entity(mut conn: McClientConn, target_hi: u64, target_lo: u64) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_i64_be(mut b, target_hi.to_i64())
+    mc_write_i64_be(mut b, target_lo.to_i64())
+    queue_packet(mut conn.tx, C2S_TELEPORT_TO_ENTITY, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
