@@ -2,12 +2,18 @@ name: lists
 # Marks the whole list of what the game does against the newest trunk: the score, which HQ reads from a branch of its own.
 on:
   workflow_dispatch: # queue.yml starts it when a merge touched what the list is made from, at most every ten minutes
+    inputs:
+      which:
+        description: "What to run: list, playable, or both"
+        default: "both"
+        required: false
 permissions:
   contents: read
 jobs:
   # The totals of the whole list of what vanilla's client does (tools/client-list), on a branch of their own where HQ
   # reads them, beside the recorded score (`score` branch) and never mixed with it.
   list:
+    if: ${{ (inputs.which || 'both') != 'playable' }}
     concurrency: # on the job: an evening takes longer than a list, and neither waits for the other
       group: lists
       cancel-in-progress: false
@@ -37,11 +43,24 @@ jobs:
             ~/.mmt/game/1.21.1
           key: score-client-v2-${{ env.score_key }}
           restore-keys: score-client-v2-
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/truth-pack-build/family-scores
+          key: family-scores-${{ github.sha }}
+          restore-keys: family-scores-
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
       - run: bash .github/score-setup.sh
-      - run: bun tools/client-list/list.ts --json "$RUNNER_TEMP/totals.json" --marks "$RUNNER_TEMP/marks.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: |
+          commit=$(git rev-parse HEAD)
+          scores_arg=()
+          if git fetch -q origin score && git show origin/score:score.json >"$RUNNER_TEMP/trunk-score.json" 2>/dev/null; then
+            if [ "$(jq -r .commit "$RUNNER_TEMP/trunk-score.json")" = "$commit" ]; then
+              scores_arg=(--scores "$RUNNER_TEMP/trunk-score.json")
+            fi
+          fi
+          bun tools/client-list/list.ts "${scores_arg[@]}" --json "$RUNNER_TEMP/totals.json" --marks "$RUNNER_TEMP/marks.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
       - run: |
           commit=$(git rev-parse HEAD)
           said=$(jq -r '"\(.matched) of \(.total) proven, \(.present) there"' "$RUNNER_TEMP/totals.json")
@@ -53,6 +72,7 @@ jobs:
 
   # Which steps of an evening of survival pass (tools/playable), on a branch of their own.
   playable:
+    if: ${{ (inputs.which || 'both') != 'list' }}
     concurrency:
       group: playable
       cancel-in-progress: false
@@ -76,6 +96,8 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
+            blood-client/client/.blood
+            blood-client-runtime/.blood
           key: blood-${{ hashFiles('blood-client/**', 'blood-client-runtime/**', '.github/blood-tests.sh') }}
           restore-keys: blood-
       - uses: actions/cache@v4
