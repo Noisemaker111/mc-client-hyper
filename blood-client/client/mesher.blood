@@ -29,10 +29,29 @@ pub const TILE_CLOUD_SENTINEL: u32 = 0xffff_fffeu32
 ///   - bits 25..27: a block's sky light past full, in eighths of a level (an entity's quad has marks of its own there)
 ///   - bits 28..30: the same for block light
 /// Back from `vanilla_light_to_u8` to eighths of a level, as the graphics card gets it.
+/// Precomputed `(480 * c + (255 + 3*c)/2) / (255 + 3*c)` for `c in 0..256`, avoiding two integer divisions per vertex.
+const LIGHT_EIGHTHS_LUT: [u8; 256] = [
+    0u8, 2u8, 4u8, 5u8, 7u8, 9u8, 11u8, 12u8, 14u8, 15u8, 17u8, 18u8, 20u8, 21u8, 23u8, 24u8,
+    25u8, 27u8, 28u8, 29u8, 30u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 39u8, 40u8, 41u8, 42u8, 43u8,
+    44u8, 45u8, 46u8, 47u8, 48u8, 49u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 55u8, 56u8, 57u8,
+    58u8, 59u8, 59u8, 60u8, 61u8, 61u8, 62u8, 63u8, 64u8, 64u8, 65u8, 66u8, 66u8, 67u8, 67u8, 68u8,
+    69u8, 69u8, 70u8, 71u8, 71u8, 72u8, 72u8, 73u8, 73u8, 74u8, 74u8, 75u8, 76u8, 76u8, 77u8, 77u8,
+    78u8, 78u8, 79u8, 79u8, 80u8, 80u8, 80u8, 81u8, 81u8, 82u8, 82u8, 83u8, 83u8, 84u8, 84u8, 84u8,
+    85u8, 85u8, 86u8, 86u8, 86u8, 87u8, 87u8, 88u8, 88u8, 88u8, 89u8, 89u8, 90u8, 90u8, 90u8, 91u8,
+    91u8, 91u8, 92u8, 92u8, 92u8, 93u8, 93u8, 93u8, 94u8, 94u8, 94u8, 95u8, 95u8, 95u8, 96u8, 96u8,
+    96u8, 96u8, 97u8, 97u8, 97u8, 98u8, 98u8, 98u8, 98u8, 99u8, 99u8, 99u8, 100u8, 100u8, 100u8, 100u8,
+    101u8, 101u8, 101u8, 101u8, 102u8, 102u8, 102u8, 102u8, 103u8, 103u8, 103u8, 103u8, 104u8, 104u8, 104u8, 104u8,
+    104u8, 105u8, 105u8, 105u8, 105u8, 106u8, 106u8, 106u8, 106u8, 106u8, 107u8, 107u8, 107u8, 107u8, 107u8, 108u8,
+    108u8, 108u8, 108u8, 108u8, 109u8, 109u8, 109u8, 109u8, 109u8, 110u8, 110u8, 110u8, 110u8, 110u8, 111u8, 111u8,
+    111u8, 111u8, 111u8, 111u8, 112u8, 112u8, 112u8, 112u8, 112u8, 112u8, 113u8, 113u8, 113u8, 113u8, 113u8, 113u8,
+    114u8, 114u8, 114u8, 114u8, 114u8, 114u8, 115u8, 115u8, 115u8, 115u8, 115u8, 115u8, 115u8, 116u8, 116u8, 116u8,
+    116u8, 116u8, 116u8, 116u8, 117u8, 117u8, 117u8, 117u8, 117u8, 117u8, 117u8, 118u8, 118u8, 118u8, 118u8, 118u8,
+    118u8, 118u8, 118u8, 119u8, 119u8, 119u8, 119u8, 119u8, 119u8, 119u8, 119u8, 120u8, 120u8, 120u8, 120u8, 120u8,
+]
+
 @inline
 priv fn light_eighths(curve: u32) -> u32 {
-    let whole = 255u32 + 3u32 * curve
-    (480u32 * curve + whole / 2u32) / whole
+    LIGHT_EIGHTHS_LUT[(curve & 255u32).to_u64()].to_u32()
 }
 
 /// How far light, in sixteenths of a level, lies past level 15, in eighths. A corner reaching out of its cell can be
@@ -467,26 +486,28 @@ pub const OPACITY_TILE: u32 = 2_816u32
 
 pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(verts.len() * 24u64)
+    let ah_f = ATLAS_HEIGHT.to_f32()
     for i in 0u64..verts.len() {
         let v = verts[i]
         let tile12: u32 = if v.tile_id == TILE_CLOUD_SENTINEL { 4_095u32 } else { v.tile_id & 4_095u32 }
-        let ndir: u32 = v.packed_meta & 7u32
+        let meta = v.packed_meta
+        let ndir: u32 = meta & 7u32
         // The GPU word has no bit to spare: raw without direct, which no other quad says, stands for `META_CULL_BACK`.
-        let culled: bool = (v.packed_meta & META_CULL_BACK) != 0u32
-        let direct_bit: u32 = if culled { 0u32 } else { (v.packed_meta >> 5u32) & 1u32 }
-        let raw_bit: u32 = if culled { 1u32 } else { (v.packed_meta >> 6u32) & 1u32 }
+        let culled: bool = (meta & META_CULL_BACK) != 0u32
+        let direct_bit: u32 = if culled { 0u32 } else { (meta >> 5u32) & 1u32 }
+        let raw_bit: u32 = if culled { 1u32 } else { (meta >> 6u32) & 1u32 }
         let uv_scale: f32 = if raw_bit != 0u32 { 4096.0f32 } else { 2048.0f32 }
         // Bit 15 of a raw coordinate carries `ENTITY_HURT_META` to the shader.
-        let hurt_bit: u32 = if raw_bit != 0u32 && (v.packed_meta & ENTITY_HURT_META) != 0u32 { 0x8000u32 } else { 0u32 }
+        let hurt_bit: u32 = if raw_bit != 0u32 && (meta & ENTITY_HURT_META) != 0u32 { 0x8000u32 } else { 0u32 }
         // Bits 13..15 of the other carry the white wash.
-        let white_bits: u32 = if raw_bit != 0u32 { ((v.packed_meta >> ENTITY_WHITE_SHIFT) & 7u32) << 29u32 } else { 0u32 }
+        let white_bits: u32 = if raw_bit != 0u32 { ((meta >> ENTITY_WHITE_SHIFT) & 7u32) << 29u32 } else { 0u32 }
         // A raw `v` is kept in the atlas's own pixels: any coarser step samples beside the texel.
-        let v_scale: f32 = if raw_bit != 0u32 { ATLAS_HEIGHT.to_f32() } else { uv_scale }
+        let v_scale: f32 = if raw_bit != 0u32 { ah_f } else { uv_scale }
         let uv_p = pack_uv_scaled(v.u, uv_scale) | hurt_bit | (pack_uv_scaled(v.v, v_scale) << 16u32) | white_bits
-        let nosh_bit: u32 = (v.packed_meta >> 7u32) & 1u32
-        let is_block: bool = (v.packed_meta & UV_MODE_RAW_ATLAS) != UV_MODE_RAW_ATLAS
-        let sky7 = light_eighths((v.packed_meta >> 8u32) & 255u32) + (if is_block { (v.packed_meta >> 25u32) & 7u32 } else { 0u32 })
-        let blk7 = light_eighths((v.packed_meta >> 16u32) & 255u32) + (if is_block { (v.packed_meta >> 28u32) & 7u32 } else { 0u32 })
+        let nosh_bit: u32 = (meta >> 7u32) & 1u32
+        let is_block: bool = (meta & UV_MODE_RAW_ATLAS) != UV_MODE_RAW_ATLAS
+        let sky7 = light_eighths((meta >> 8u32) & 255u32) + (if is_block { (meta >> 25u32) & 7u32 } else { 0u32 })
+        let blk7 = light_eighths((meta >> 16u32) & 255u32) + (if is_block { (meta >> 28u32) & 7u32 } else { 0u32 })
         let tm: u32 = tile12
             | (ndir << 12u32)
             | (direct_bit << 15u32)
@@ -494,12 +515,9 @@ pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
             | (nosh_bit << 17u32)
             | (sky7 << 18u32)
             | (blk7 << 25u32)
-        b.push_u32_le(v.x.to_bits())
-        b.push_u32_le(v.y.to_bits())
-        b.push_u32_le(v.z.to_bits())
-        b.push_u32_le(uv_p)
-        b.push_u32_le(v.packed_color)
-        b.push_u32_le(tm)
+        b.push_u64_le(v.x.to_bits().to_u64() | (v.y.to_bits().to_u64() << 32u64))
+        b.push_u64_le(v.z.to_bits().to_u64() | (uv_p.to_u64() << 32u64))
+        b.push_u64_le(v.packed_color.to_u64() | (tm.to_u64() << 32u64))
     }
     std.bytes.Bytes.into_vec(move b)
 }

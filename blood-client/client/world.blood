@@ -487,6 +487,13 @@ pub struct VoxelWorld {
     /// The clock the border's picture slides by, in milliseconds.
     pub clock_ms: i32
     pub shulker_box_open: bool
+    /// Cached block-entity / beacon / shulker coordinates across loaded sections; invalidated on chunk/block mutation.
+    pub special_sections_ready: bool = false
+    pub special_sections_count: u64 = 0u64
+    pub be_blocks: Vec<(i32, i32, i32, u16)> = Vec.new()
+    pub beacon_blocks: Vec<(i32, i32, i32, u16)> = Vec.new()
+    pub shulker_blocks: Vec<(i32, i32, i32, u16)> = Vec.new()
+    pub world_border_active: bool = false
 }
 pub fn VoxelWorld.new() -> VoxelWorld {
     VoxelWorld {
@@ -719,6 +726,7 @@ pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk)
     world.column_ys.insert(col, move new_ys)
     let _ = world.loaded_chunks.insert(col)
     let _ = world.dirty_chunks.insert(col)
+    world.special_sections_ready = false
     if !dc.has_varied_wire_light {
         let _ = world.light_dirty_chunks.insert(col)
     }
@@ -728,6 +736,7 @@ pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk)
 
     world.total_chunks_applied += 1u64
     world.total_sections_decoded += dc.sections_decoded
+    world.special_sections_ready = false
     world.total_wire_sky_sections += dc.sky_light_sections
     world.total_wire_block_sections += dc.block_light_sections
 }
@@ -1022,6 +1031,7 @@ pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, st
 
     let _ = world.loaded_chunks.insert(col)
     let _ = world.dirty_chunks.insert(col)
+    world.special_sections_ready = false
     if world.moving_blocks.len() > 0u64 && !is_moving_piston(state_id) { let _ = world.moving_blocks.remove(mc_pack_block_pos_1211(wx, wy, wz)) }
     world.light_checks.push(LightCheck { x: wx, y: wy, z: wz, was: prev, now: state_id })
     mark_columns_touching_dirty(mut world, cx, cz, lx, lz)
@@ -1916,21 +1926,132 @@ pub struct EntityMeshes {
     pub see_through: ChunkMesh
 }
 
+/// Rebuilds the cached block-entity, beacon/gateway, and shulker-box coordinate lists from loaded sections
+/// once after any chunk load or block edit so per-frame entity rendering never scans all loaded sections.
+pub fn VoxelWorld.refresh_special_sections(mut world: VoxelWorld, reg: BakedRegistry) {
+    let n_sec = world.sections.len()
+    if world.special_sections_ready && world.special_sections_count == n_sec { return }
+    world.be_blocks.clear()
+    world.beacon_blocks.clear()
+    world.shulker_blocks.clear()
+    let skeys = world.sections.keys_view()
+    for si in 0u64..skeys.len() {
+        let sk = skeys[si]
+        let .Some(sec) = world.sections.lookup(sk) else { continue }
+        let has_be = false
+        let has_beacon = false
+        let has_shulker = false
+        if sec.pal_bits == 0u8 {
+            let st = sec.fill_block
+            if reg.has_block_entity(st) { has_be = true }
+            if st == 7_918u16 || st == STATE_END_GATEWAY { has_beacon = true }
+            if st >= 12_562u16 && st <= 12_663u16 { has_shulker = true }
+        } else if sec.pal_bits == 16u8 {
+            if sec.blocks.len() == 4_096u64 { has_be = true; has_beacon = true; has_shulker = true }
+        } else {
+            for pi in 0u64..sec.palette.len() {
+                let st = sec.palette[pi]
+                if !has_be && reg.has_block_entity(st) { has_be = true }
+                if !has_beacon && (st == 7_918u16 || st == STATE_END_GATEWAY) { has_beacon = true }
+                if !has_shulker && st >= 12_562u16 && st <= 12_663u16 { has_shulker = true }
+            }
+        }
+        if !has_be && !has_beacon && !has_shulker { continue }
+        let base_x = sk.cx * 16
+        let base_y = sk.sy * 16
+        let base_z = sk.cz * 16
+        for ly in 0i64..16i64 {
+            for lz in 0i64..16i64 {
+                for lx in 0i64..16i64 {
+                    let st = sec.get(lx, ly, lz)
+                    if st == 0u16 { continue }
+                    let bx = base_x + lx.to_i32()
+                    let by = base_y + ly.to_i32()
+                    let bz = base_z + lz.to_i32()
+                    if has_be && reg.has_block_entity(st) { world.be_blocks.push((bx, by, bz, st)) }
+                    if has_beacon && (st == 7_918u16 || st == STATE_END_GATEWAY) { world.beacon_blocks.push((bx, by, bz, st)) }
+                    if has_shulker && st >= 12_562u16 && st <= 12_663u16 { world.shulker_blocks.push((bx, by, bz, st)) }
+                }
+            }
+        }
+    }
+    world.special_sections_ready = true
+    world.special_sections_count = n_sec
+}
+
 /// Every entity's and block entity's quads. The scorer asks this same function (`truth-pack/numbers`), so each new kind of
 /// entity is added here and nowhere else.
 /// @derived net/minecraft/client/renderer/LevelRenderer.renderLevel
 pub fn build_entity_meshes(world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> EntityMeshes {
-    let avatar_mesh = build_entities_mob_mesh(world, reg, anim_time_sec); append_nether_mobs_mesh(mut avatar_mesh, world); append_extra_mobs_mesh(mut avatar_mesh, world); append_more_mobs_mesh(mut avatar_mesh, world); append_paintings_mesh(mut avatar_mesh, world, reg); append_minecart_contents_mesh(mut avatar_mesh, world, reg); append_open_shulker_lids_mesh(mut avatar_mesh, world)
+    // Single pre-scan over loaded entities to skip specialized passes whose entity types are absent.
+    let has_ent = world.entities.len() > 0u64
+    let has_wither_skel = false
+    let has_non_model = false
+    let has_painting = false
+    let has_minecart = false
+    let has_equipped = false
+    let has_crystal = false
+    let has_slime = false
+    let has_horse = false
+    let has_breeze = false
+    let has_allay = false
+    let has_xp_orb = false
+    let has_vex = false
+    let has_warden = false
+    let has_boat = false
+    let has_charged_creeper = false
+    let has_text_display = false
+    if has_ent {
+        let ekeys = world.entities.keys_view()
+        for ei in 0u64..ekeys.len() {
+            let .Some(ent) = world.entities.lookup(ekeys[ei]) else { continue }
+            let et = ent.entity_type
+            if et == ENTITY_TYPE_WITHER_SKELETON { has_wither_skel = true }
+            if !is_model_mob(et) { has_non_model = true }
+            if et == ENTITY_TYPE_PAINTING { has_painting = true }
+            if et == ENTITY_TYPE_MINECART || et == ENTITY_TYPE_CHEST_MINECART || et == ENTITY_TYPE_FURNACE_MINECART || et == ENTITY_TYPE_HOPPER_MINECART || et == ENTITY_TYPE_TNT_MINECART || et == ENTITY_TYPE_SPAWNER_MINECART || et == ENTITY_TYPE_COMMAND_BLOCK_MINECART || et == ENTITY_TYPE_BLOCK_DISPLAY || et == ENTITY_TYPE_ITEM_DISPLAY || et == ENTITY_TYPE_ENDERMAN { has_minecart = true }
+            if ent.gear != 0u16 || ent.item_state != 0u16 || ent.main_item != 0u16 || ent.off_item != 0u16 || ent.head_item != 0u16 || et == ENTITY_TYPE_SNOW_GOLEM { has_equipped = true }
+            if et == ENTITY_TYPE_END_CRYSTAL { has_crystal = true }
+            if et == ENTITY_TYPE_SLIME { has_slime = true }
+            if et == ENTITY_TYPE_HORSE { has_horse = true }
+            if et == ENTITY_TYPE_BREEZE || et == ENTITY_TYPE_WIND_CHARGE || et == ENTITY_TYPE_BREEZE_WIND_CHARGE || et == ENTITY_TYPE_SHULKER_BULLET { has_breeze = true }
+            if et == ENTITY_TYPE_ALLAY { has_allay = true }
+            if et == ENTITY_TYPE_EXPERIENCE_ORB { has_xp_orb = true }
+            if et == ENTITY_TYPE_VEX { has_vex = true }
+            if et == ENTITY_TYPE_WARDEN { has_warden = true }
+            if et == ENTITY_TYPE_BOAT || et == ENTITY_TYPE_CHEST_BOAT { has_boat = true }
+            if et == ENTITY_TYPE_CREEPER || et == ENTITY_TYPE_WITHER { has_charged_creeper = true }
+            if et == ENTITY_TYPE_TEXT_DISPLAY { has_text_display = true }
+        }
+    }
+    let avatar_mesh = if has_ent { build_entities_mob_mesh(world, reg, anim_time_sec) } else { ChunkMesh.empty() }
+    if has_wither_skel { append_nether_mobs_mesh(mut avatar_mesh, world) }
+    if has_non_model {
+        append_extra_mobs_mesh(mut avatar_mesh, world)
+        append_more_mobs_mesh(mut avatar_mesh, world)
+    }
+    if has_painting { append_paintings_mesh(mut avatar_mesh, world, reg) }
+    if has_minecart { append_minecart_contents_mesh(mut avatar_mesh, world, reg) }
+    if world.shulker_box_open { append_open_shulker_lids_mesh(mut avatar_mesh, world) }
     let block_layers = ChunkMesh.empty()
     append_block_entities_mesh(mut avatar_mesh, mut block_layers, world, reg)
-    append_block_contents(mut avatar_mesh, mut block_layers, world, reg)
+    if world.block_entities.len() > 0u64 { append_block_contents(mut avatar_mesh, mut block_layers, world, reg) }
     if world.dimension == DIM_NETHER { relight_quads_for_nether(mut avatar_mesh); relight_quads_for_nether(mut block_layers) }
-    apply_entity_eye_light_and_equipment(mut avatar_mesh, world, reg)
-    append_moving_blocks(mut avatar_mesh, mut block_layers, world, reg)
-    let beam_mesh = build_crystal_beams_mesh(world, anim_time_sec); append_entity_ground_shadows(mut beam_mesh, world, reg); append_slime_outer_layer_mesh(mut beam_mesh, world); append_horse_markings_mesh(mut beam_mesh, world); append_breeze_mesh(mut avatar_mesh, mut beam_mesh, world, anim_time_sec); append_beacon_beams_mesh(mut avatar_mesh, mut beam_mesh, world); append_allay_mesh(mut beam_mesh, world, anim_time_sec); append_experience_orbs_mesh(mut beam_mesh, world); append_vex_mesh(mut beam_mesh, world, anim_time_sec); append_warden_glow_mesh(mut beam_mesh, world, anim_time_sec)
-    append_boat_masks_mesh(mut beam_mesh, world)
-    append_creeper_power_mesh(mut beam_mesh, world)
-    append_text_displays(mut beam_mesh, world, reg)
+    if has_equipped { apply_entity_eye_light_and_equipment(mut avatar_mesh, world, reg) }
+    if world.moving_blocks.len() > 0u64 { append_moving_blocks(mut avatar_mesh, mut block_layers, world, reg) }
+    let beam_mesh = if has_crystal { build_crystal_beams_mesh(world, anim_time_sec) } else { ChunkMesh.empty() }
+    if has_ent { append_entity_ground_shadows(mut beam_mesh, world, reg) }
+    if has_slime { append_slime_outer_layer_mesh(mut beam_mesh, world) }
+    if has_horse { append_horse_markings_mesh(mut beam_mesh, world) }
+    if has_breeze { append_breeze_mesh(mut avatar_mesh, mut beam_mesh, world, anim_time_sec) }
+    append_beacon_beams_mesh(mut avatar_mesh, mut beam_mesh, world)
+    if has_allay { append_allay_mesh(mut beam_mesh, world, anim_time_sec) }
+    if has_xp_orb { append_experience_orbs_mesh(mut beam_mesh, world) }
+    if has_vex { append_vex_mesh(mut beam_mesh, world, anim_time_sec) }
+    if has_warden { append_warden_glow_mesh(mut beam_mesh, world, anim_time_sec) }
+    if has_boat { append_boat_masks_mesh(mut beam_mesh, world) }
+    if has_charged_creeper { append_creeper_power_mesh(mut beam_mesh, world) }
+    if has_text_display { append_text_displays(mut beam_mesh, world, reg) }
     append_mesh_into(mut beam_mesh.vertices, mut beam_mesh.indices, block_layers)
     beam_mesh.raw_exposed_faces += block_layers.raw_exposed_faces
     beam_mesh.greedy_quads += block_layers.greedy_quads
@@ -1997,6 +2118,7 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
     }
 
     if world.entities_dirty {
+        world.refresh_special_sections(reg)
         // Whoever's eyes one looks through is not seen (`LevelRenderer.renderLevel`).
         let unseen = world.entities.remove(world.watched)
         let EntityMeshes { solid: avatar_mesh, see_through: beam_mesh } = build_entity_meshes(world, reg, anim_time_sec)
@@ -2030,7 +2152,10 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
     let wb_mesh = build_world_border_mesh(world)
     append_creeper_power_mesh(mut wb_mesh, world)
     append_lightning_mesh(mut wb_mesh, world)
-    upload_or_clear_slot(WORLD_BORDER_GPU_SLOT, wb_mesh)
+    if wb_mesh.indices.len() > 0u64 || world.world_border_active {
+        world.world_border_active = wb_mesh.indices.len() > 0u64
+        upload_or_clear_slot(WORLD_BORDER_GPU_SLOT, wb_mesh)
+    }
 
     (uploaded, sections_meshed)
 }
