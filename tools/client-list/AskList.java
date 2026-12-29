@@ -132,22 +132,7 @@ public class AskList {
         "sends play/sign_update",
         "sends play/swing",
         "sends play/use_item",
-        "sends play/use_item_on",
-        "sends configuration/finish_configuration",
-        "sends configuration/resource_pack",
-        "sends play/change_difficulty",
-        "sends play/chat_ack",
-        "sends play/chat_command_signed",
-        "sends play/chat_session_update",
-        "sends play/custom_payload",
-        "sends play/debug_sample_subscription",
-        "sends play/entity_tag_query",
-        "sends play/lock_difficulty",
-        "sends play/ping_request",
-        "sends play/recipe_book_seen_recipe",
-        "sends play/resource_pack",
-        "sends play/seen_advancements",
-        "sends play/teleport_to_entity");
+        "sends play/use_item_on");
     /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
     static final Set<String> HANDLED = Set.of("handles status/status_response", "handles status/pong_response",
         "handles play/sound",
@@ -220,37 +205,7 @@ public class AskList {
         "handles play/set_time",
         "handles play/set_title_text",
         "handles play/set_titles_animation",
-        "handles play/tab_list",
-        "handles configuration/custom_payload",
-        "handles configuration/custom_report_details",
-        "handles configuration/reset_chat",
-        "handles configuration/resource_pack_pop",
-        "handles configuration/resource_pack_push",
-        "handles configuration/server_links",
-        "handles configuration/update_enabled_features",
-        "handles configuration/update_tags",
-        "handles play/bundle_delimiter",
-        "handles play/commands",
-        "handles play/container_close",
-        "handles play/custom_chat_completions",
-        "handles play/custom_payload",
-        "handles play/custom_report_details",
-        "handles play/debug_sample",
-        "handles play/delete_chat",
-        "handles play/open_book",
-        "handles play/pong_response",
-        "handles play/projectile_power",
-        "handles play/resource_pack_pop",
-        "handles play/resource_pack_push",
-        "handles play/select_advancements_tab",
-        "handles play/server_data",
-        "handles play/server_links",
-        "handles play/set_border_warning_delay",
-        "handles play/set_border_warning_distance",
-        "handles play/tag_query",
-        "handles play/ticking_state",
-        "handles play/ticking_step",
-        "handles play/update_tags");
+        "handles play/tab_list");
     /** What the client sends back on its own, seen on what the handles family had it take in. */
     static final Map<String, String> REPLIED = Map.of("sends configuration/keep_alive", "configuration/keep_alive", "sends configuration/pong", "configuration/ping",
         "sends configuration/select_known_packs", "configuration/select_known_packs", "sends play/keep_alive", "play/keep_alive", "sends play/pong", "play/ping",
@@ -258,7 +213,6 @@ public class AskList {
         "sends play/chunk_batch_received", "play/chunk_batch_finished");
     /** Messages another family hands the client as the server sends them, and compares what comes of it. */
     static final Map<String, String> SEEN = Map.ofEntries(Map.entry("handles play/start_configuration", "^sends\\.sends play/configuration_acknowledged, "),
-        Map.entry("handles configuration/finish_configuration", "^sends\\.sends configuration/finish_configuration, "),
         Map.entry("handles play/open_screen", "^ui\\.ContainerScreen: generic_9x3/"),
         Map.entry("handles play/merchant_offers", "^ui\\.MerchantScreen: merchant at"),
         Map.entry("handles play/horse_screen_open", "^ui\\.HorseInventoryScreen: horse/"),
@@ -523,8 +477,7 @@ public class AskList {
         String[][] hud = { { "render", "" }, { "renderArmor", "armour at " }, { "renderFood", "food " }, { "renderHeart", hearts }, { "renderHearts", hearts }, { "renderPlayerHealth", hearts + "|armour at |food |air at " }, { "renderEffects", "effects? " },
             { "renderExperienceBar", "level " }, { "renderExperienceLevel", "level " }, { "renderChat", "(a long line of |[0-9]+ lines of )?chat" }, { "renderScoreboardSidebar", "[0-9]+ scores" }, { "renderOverlayMessage", "word over the bar " },
             { "renderTitle", "title " }, { "renderSelectedItemName", "name (of|given) " }, { "renderHotbarAndDecorations", "full bar|slot |level |survival|creative|spectator" }, { "renderItemHotbar", "full bar|slot |(something|many) in the other hand" }, { "renderSlot", "full bar|cooling down |worn by " },
-            { "renderTextureOverlay", "through a pumpkin|freezing " }, { "renderCameraOverlays", "through a pumpkin|through a spyglass|freezing " }, { "renderCrosshair", "survival|creative|spectator|cooling down " },
-            { "renderSpyglassOverlay", "through a spyglass" } };
+            { "renderTextureOverlay", "through a pumpkin|freezing " }, { "renderCameraOverlays", "through a pumpkin|freezing " }, { "renderCrosshair", "survival|creative|spectator|cooling down " } };
         for (String[] h : hud) add("hud element", "Gui." + h[0], path(net.minecraft.client.gui.Gui.class) + "." + h[0], "^ui\\.HUD: (" + h[1] + ")");
         add("hud element", "Gui.renderVignette", path(net.minecraft.client.gui.Gui.class) + ".renderVignette", "^ui\\.HUD: .*/vignette");
         lines.keySet().removeIf(k -> k.startsWith("hud element\t") && !k.startsWith("hud element\tGui.render"));

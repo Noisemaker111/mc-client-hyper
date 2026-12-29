@@ -71,7 +71,7 @@ export function sources(files: Map<string, string>) {
   }
   // A packet is handled or sent when its number's name is used, or its number is compared or queued in its phase's branch.
   const packets = new Set<string>();
-  for (const c of constants) if (new RegExp(`\\b${c.name}\\b`).test(code)) packets.add(`${/CONFIG/.test(c.name) ? "configuration" : /LOGIN_/.test(c.name) ? "login" : /STATUS_/.test(c.name) ? "status" : "play"} ${c.way === "S" ? "in" : "out"} ${c.id}`);
+  for (const c of constants) if (new RegExp(`\\b${c.name}\\b`).test(code)) packets.add(`${/CONFIG/.test(c.name) ? "configuration" : /LOGIN_/.test(c.name) ? "login" : "play"} ${c.way === "S" ? "in" : "out"} ${c.id}`);
   const net = [...files].find(([f]) => f.endsWith("net_mc.blood"))?.[1] ?? "";
   const branch = /conn\.phase == ClientPhase\.(Login|Config|Play)\b \{/g;
   const starts = [...net.matchAll(branch)];
@@ -158,11 +158,7 @@ if (import.meta.main) {
   const kind = args.find((a) => !a.startsWith("--"));
   const scored = scores ? readFileSync(scores, "utf8")
     : spawnSync("bun", ["truth-pack/score.ts", "--family", FAMILIES, "--json"], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "inherit"] }).stdout;
-  const parsed = JSON.parse(scored) as { features?: Feature[]; passed?: string[]; missing?: { ids?: string[] }[] };
-  const features: Feature[] = parsed.features ?? [
-    ...(parsed.passed ?? []).map((id) => ({ id, pass: true })),
-    ...(parsed.missing ?? []).flatMap((m) => (m.ids ?? []).map((id) => ({ id, pass: false }))),
-  ];
+  const features = (JSON.parse(scored) as { features: Feature[] }).features;
   if (!features?.length) throw new Error("the scorer gave no checks: nothing can be proven or told apart");
   let marked = mark(things(), ourSources(), features);
   if (narrow) marked = marked.filter((t) => NETHER_END_CAVES.test(`${t.name} ${t.where.split("/").pop()}`));
